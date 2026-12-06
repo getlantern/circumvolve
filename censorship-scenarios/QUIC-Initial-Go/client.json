@@ -1,0 +1,4 @@
+{
+  "note": "The baseline: hysteria2x as it ships, nothing re-framed. quic-go's own slicing of the server name across two datagrams is the only evasion.",
+  "chrome_parrot": false
+}

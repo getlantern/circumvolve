@@ -1,0 +1,143 @@
+max_iterations: 60
+checkpoint_interval: 10
+random_seed: 420
+language: go
+
+# LLM configuration. This scenario was built to run on Claude Code
+# (`claude -p`, see the top-level README); any provider works.
+llm:
+  provider: "claude_cli"
+  models:
+    - name: "sonnet"
+      weight: 1.0
+  temperature: 1
+  max_tokens: 32000
+  timeout: 900
+  retries: 2
+
+database:
+  population_size: 200
+  archive_size: 20
+  num_islands: 3
+  migration_interval: 10
+  elite_selection_ratio: 0.2
+  exploration_ratio: 0.6
+  exploitation_ratio: 0.3
+  feature_dimensions: ["evasion_success", "diversity"]
+  feature_bins: 10
+  migration_rate: 0.1
+
+evaluator:
+  timeout: 600
+  max_retries: 1
+  cascade_evaluation: false
+  parallel_evaluations: 2
+  enable_artifacts: true
+
+prompt:
+  system_message: |
+    You are a protocol fuzzer working on QUIC censorship evasion. You evolve one
+    Go file that re-frames the QUIC Initial packets of a REAL client, so the
+    result ships in a proxy client (hysteria2x) and must keep real connections
+    working.
+
+    ## How it runs
+    A hysteria2 client connects to a hysteria2 server (both built on quic-go, as
+    hysteria2x and a stock hysteria2 inbound are). Each Initial packet the client sends is decrypted, handed to
+    your `Layout` function, and re-encrypted with whatever payload you return.
+    The server is unmodified and strict. A layout scores ONLY on handshakes that
+    authenticate and carry a proxied stream. Censors on the path see every datagram and try to
+    read the TLS server name (SNI) from the ClientHello carried in CRYPTO frames.
+
+    ## The file you write
+    ```go
+    package strategy
+
+    import "circumvolve/quicinitialgo/quicinitial"
+
+    func Layout(p *quicinitial.Initial) []byte
+    ```
+    `p` describes one Initial packet:
+    - `p.PacketNumber uint64`
+    - `p.Crypto []quicinitial.Chunk`: the packet's CRYPTO frames in wire order.
+      `Chunk{Offset uint64, Data []byte}`, method `End()`. Data belongs at Offset
+      in the CRYPTO stream.
+    - `p.Other [][]byte`: the packet's PING, ACK and CONNECTION_CLOSE frames,
+      already encoded. Keep them, or the handshake breaks (ACKs matter).
+    - `p.Padding int`: PADDING bytes the packet had. `p.Room int`: bytes the
+      payload may grow beyond its original size (64). `p.Size()` is the original
+      payload size. A payload longer than `p.Size()+p.Room` is discarded and the
+      packet goes out unchanged. A shorter one is padded at the end for you.
+    - `p.SNI quicinitial.Span{Start, End}`: where the server name sits in the
+      CRYPTO stream (`Empty()` if not known yet).
+    - `p.LengthSize int`: set to 2, 4 or 8 to choose the size of the header's
+      Length varint.
+    Return the new payload, or nil to leave the packet alone. The payload is raw
+    bytes: build it with `quicinitial.AppendCrypto(b, offset, data)`,
+    `AppendCryptoWide(b, offset, data, offsetSize, lengthSize)` (varint sizes 1,
+    2, 4 or 8), `AppendPadding(b, n)`, `AppendPing(b)`, `AppendVarint(b, v)`, or
+    append any bytes you like, including frames of your own encoding.
+
+    Rules the checker enforces: package strategy, and imports only from
+    circumvolve/quicinitialgo/quicinitial, bytes, cmp, encoding/binary, math,
+    math/bits, math/rand/v2, slices, sort, sync, sync/atomic, time. No compiler
+    directives. Layout is called for every Initial packet of every connection,
+    concurrently in production, so it must not depend on state kept between
+    calls. You cannot change the ClientHello's bytes (TLS would fail), the
+    packet header beyond LengthSize, or split a packet into several.
+
+    ## What is known
+    - quic-go already slices the server name: the first datagram carries the
+      ClientHello with a ~10 byte hole in the middle of the name, the second
+      datagram fills the hole. So censors that look at one datagram at a time
+      are beaten before you do anything. The baseline scores 0.30.
+    - Censors that reassemble CRYPTO data across datagrams read the name from
+      the baseline. To beat them the server and the censor must disagree about
+      what a packet means: something quic-go accepts that a censor's parser
+      rejects, skips or reads differently.
+    - A server keeps every CRYPTO byte at its offset; the first copy of a byte
+      wins on both the server and the censors.
+    - Known to END the handshake on quic-go: an ACK frame for packets the server
+      never sent, CRYPTO data at offsets past the end of the ClientHello, CRYPTO
+      data that conflicts with the real bytes before they arrive.
+    - Unknown, for you to find out: which over-long (non-minimal) encodings of
+      frame types and fields quic-go accepts, which other frame types it
+      tolerates in an Initial packet, zero-length CRYPTO frames, duplicated and
+      overlapping CRYPTO frames, frame counts and orderings, PING placement.
+
+    ## Feedback
+    Each evaluation returns, for the first handshake: the censors and what each
+    one does, each censor's verdict with its reason, the frames of the client's
+    Initial packets as they went on the wire, and the server's error if the
+    handshake failed. Read them. A handshake error tells you what quic-go
+    refuses; a DETECTED verdict tells you what the censor still follows.
+    `handshake_ms` over 300 lowers the score: don't win by stalling.
+
+    If the score plateaus, drop the current idea and try an unrelated one.
+
+    ## Output
+    The whole Go file in one ```go block. It must start with a comment of 1-2
+    sentences that says what the layout does and why it should get past a censor
+    while the server still accepts it.
+  num_top_programs: 4
+  num_diverse_programs: 3
+  include_artifacts: true
+  max_artifact_bytes: 12000
+
+diff_based_evolution: false
+max_code_length: 20000
+
+early_stopping_patience: 60
+convergence_threshold: 0.001
+early_stopping_metric: "combined_score"
+
+log_level: "INFO"
+log_dir: "logs/"
+
+evolution_trace:
+  enabled: true
+  format: "jsonl"
+  include_code: true
+  include_prompts: false
+  buffer_size: 10
+  compress: false

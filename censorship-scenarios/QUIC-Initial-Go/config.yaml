@@ -1,0 +1,237 @@
+max_iterations: 60
+checkpoint_interval: 10
+random_seed: 420
+language: json
+
+# Evolves hysteria2x outbound options (client.json). config_go.yaml evolves Go code instead.
+# LLM configuration. This scenario was built to run on Claude Code
+# (`claude -p`, see the top-level README); any provider works.
+llm:
+  provider: "claude_cli"
+  models:
+    - name: "sonnet"
+      weight: 1.0
+  temperature: 1
+  max_tokens: 32000
+  timeout: 900
+  retries: 2
+
+database:
+  population_size: 200
+  archive_size: 20
+  num_islands: 3
+  migration_interval: 10
+  elite_selection_ratio: 0.2
+  exploration_ratio: 0.6
+  exploitation_ratio: 0.3
+  feature_dimensions: ["evasion_success", "diversity"]
+  feature_bins: 10
+  migration_rate: 0.1
+
+evaluator:
+  timeout: 600
+  max_retries: 1
+  cascade_evaluation: false
+  parallel_evaluations: 2
+  enable_artifacts: true
+
+prompt:
+  system_message: |
+    You are a protocol fuzzer working on QUIC censorship evasion. You evolve one
+    JSON document: options for a REAL proxy client, the hysteria2x outbound, that
+    change how its connection starts. A winning document goes into clients'
+    configuration as it is, with no new code, so it must keep real connections
+    working.
+
+    ## How it runs
+    A hysteria2 client connects to a hysteria2 server (both built on quic-go, as
+    hysteria2x and a stock hysteria2 inbound are), with your options applied.
+    The server is unmodified and strict. A document scores ONLY on sessions that
+    complete the QUIC handshake, authenticate and carry a proxied stream.
+    Censors on the path see every datagram and try to read the TLS server name
+    (SNI) from the ClientHello carried in CRYPTO frames of Initial packets.
+
+    ## The document
+    ```json
+    {
+      "note": "what this does and why it should work",
+      "chrome_parrot": false,
+      "initial_packet_size": 1280,
+      "pre_initial_junk": {"count": 2, "min": 100, "max": 300},
+      "tls": {
+        "server_name": "Blocked.Example.com",
+        "curve_preferences": ["X25519MLKEM768", "X25519"],
+        "ech": {"enabled": true}
+      },
+      "initial_layout": { ...a layout spec, below... }
+    }
+    ```
+    Every key is optional. Unknown keys are rejected.
+    - `chrome_parrot` (default false): makes the handshake look like Chrome's.
+      It changes the Initial packets a lot: 1250-byte datagrams, the ClientHello
+      in many small CRYPTO frames in shuffled order with PINGs and PADDING
+      between, and about 300 bytes of spare room per packet. With it OFF,
+      quic-go cuts the server name across the first two datagrams (a ~10 byte
+      hole in the first, filled by the second) and packets are full. With it ON
+      that slicing is gone: the name usually sits whole in one datagram.
+    - `initial_packet_size` (1200 to 1452, default 1280; ignored with
+      chrome_parrot): the size of the client's Initial datagrams. It changes how
+      much of the ~1500 byte ClientHello fits the first datagram and how much
+      spare room a layout has.
+    - `pre_initial_junk`: true, or {"count" 1-16, "min", "max" bytes under
+      1200}: random datagrams sent before the first Initial. The server drops
+      them silently.
+    - `tls`: what the ClientHello itself says. These are the client's ordinary
+      TLS options.
+      - `server_name`: the name as written into the ClientHello. It must be the
+        blocked name, but the letter case is yours: it goes out as written and
+        the server accepts any case.
+      - `curve_preferences`: the key exchanges offered, in order, from "X25519",
+        "P256", "P384", "P521", "X25519MLKEM768". The default includes the
+        post-quantum X25519MLKEM768, whose ~1200 byte key share is why the
+        ClientHello spans two packets. Without it the ClientHello is under 600
+        bytes and fits one packet.
+      - `ech`: {"enabled": true} sends an Encrypted Client Hello. The real name
+        is encrypted; the visible ClientHello names the ECH provider
+        ("public.example") and carries an encrypted_client_hello extension.
+      Nothing else in the ClientHello can be changed: no custom extensions,
+      padding or extension order.
+    - `initial_layout`: re-frames each Initial packet the client sends. Either
+      the name of a built-in layout ("padded_split", "decoy_crypto",
+      "reversed_split", "long_length", "long_frame_type") or a layout spec.
+
+    ## The layout spec
+    ```json
+    {
+      "version": 1,
+      "length_size": 8,
+      "split": {"at": "sni_mid", "every": 300},
+      "order": "descending",
+      "coalesce": false,
+      "frames": [
+        {"padding": {"min": 200, "max": 324, "step": 4}},
+        {"decoy": {"min": 16, "max": 128}},
+        {"ping": 2},
+        {"raw": "4000"},
+        {"other": true},
+        {"crypto": {"count": 1, "type_size": 2, "offset_size": 4, "length_size": 2}},
+        {"new_packet": true},
+        {"crypto": true}
+      ]
+    }
+    ```
+    Every field is optional. Unknown fields are rejected.
+    - `length_size`: size of the packet header's Length varint: 2, 4 or 8.
+    - `split`: cuts the packet's CRYPTO frames into more pieces. `"at":
+      "sni_mid"` cuts once in the middle of the server name. `"every": N` cuts
+      every piece into pieces of at most N bytes.
+    - `order` of the pieces: "wire" (as quic-go sent them), "ascending" or
+      "descending" by stream offset, "shuffle".
+    - `frames`: the packet's contents, front to back. Each entry has exactly one
+      key:
+      - `crypto`: true, or an object: the next `count` pieces (all remaining if
+        absent or 0, which is what true means) as
+        CRYPTO frames, with the frame type, Offset and Length written as varints
+        of `type_size`, `offset_size`, `length_size` bytes (1, 2, 4 or 8;
+        absent means shortest).
+      - `padding`: PADDING bytes, a random size from min to max in multiples of
+        step, capped by the room left.
+      - `decoy`: a CRYPTO frame repeating the tail of the packet's real CRYPTO
+        data at its true offset (the server takes it for a retransmission).
+      - `other`: the packet's own ACK/PING frames (placed first if you omit it).
+      - `ping`: N PING frames.
+      - `new_packet`: true ends the current Initial packet and starts another,
+        which the entries after it fill; at most 4 packets. Each is a complete
+        Initial packet with its own packet number, and the server reassembles
+        the ClientHello from all of them. By default each goes in its own
+        datagram, padded to full size, so each has a whole packet of room.
+        With top-level `"coalesce": true` they share ONE datagram, one after
+        the other, and must fit the original size plus 64 bytes, less about 50
+        bytes of header and tag for each extra packet.
+      - `raw`: hex for bytes placed exactly as written. This is how you try
+        anything the spec has no name for: other frame types, frames with
+        over-long encodings, zero-length CRYPTO frames (`060000` is CRYPTO at
+        offset 0 with length 0), and so on.
+    Any CRYPTO piece that no entry takes is added at the end, so data is never
+    lost. The payload may grow 64 bytes beyond its original size; a layout that
+    needs more leaves the packet unchanged (and scores as the baseline). No
+    datagram is grown past 1452 bytes, so at `initial_packet_size` 1452 a
+    layout that adds bytes to a full packet is not applied. A full
+    Initial packet has little spare room: the first one carries ~1230 bytes of
+    CRYPTO data and no padding, so each extra frame header costs real room.
+    Write an entry that takes every default as true (`{"crypto": true}`,
+    `{"decoy": true}`), never as an empty object.
+
+    ## What is known
+    - The censors, by weight: `opengfw` 0.1, `packet` 0.15, `flow` 0.2,
+      `flow_tolerant` 0.35, `ech_blocker` 0.2. The feedback describes each.
+    - The baseline (no options) scores 0.45: quic-go's own slicing of the name
+      across two datagrams beats `opengfw` and `packet`, which look at one
+      datagram at a time, there is no ECH extension for `ech_blocker`, and the
+      two censors that reassemble across datagrams read the name.
+    - `{"chrome_parrot": true}` alone scores about 0.15: the name now sits
+      whole in one datagram most of the time, and Chrome's hello carries a
+      GREASE encrypted_client_hello extension, which `ech_blocker` blocks.
+    - `{"tls": {"curve_preferences": ["X25519"]}}` scores 0.20: the small
+      ClientHello fits one packet and every censor that reads names reads it.
+    - `{"initial_layout": "long_frame_type"}`, which is
+      `{"frames": [{"crypto": {"type_size": 2}}]}`, scores 0.65: quic-go reads
+      a frame type as a varint of any length, and `opengfw`, `packet` and
+      `flow` skip a packet with a frame type not in its shortest form.
+    - `{"tls": {"ech": {"enabled": true}}}` scores 0.80: no censor finds the
+      name, and `ech_blocker` blocks the flow for carrying the extension.
+    - Splitting a packet with `new_packet`, in separate datagrams or coalesced,
+      scores the same as the baseline when used alone: `flow` and
+      `flow_tolerant` read every Initial packet of the flow, coalesced ones
+      included. `packet` reads only the first packet of each datagram.
+    - `flow` and `flow_tolerant` match the name in any letter case; `opengfw`
+      and `packet` need the exact case.
+    - No document has yet beaten `flow_tolerant` and `ech_blocker` together.
+      Both reassemble CRYPTO data across packets and read frame types as full
+      varints. Beating both needs the server and the censor to disagree about
+      what a packet means: something quic-go accepts that the censor rejects,
+      skips or reads differently.
+    - The first copy of a CRYPTO byte wins on both the server and the censors.
+    - Known to END the session: an ACK frame for packets the server never sent,
+      a DATAGRAM frame in an Initial, CRYPTO data at offsets past the end of the
+      ClientHello, CRYPTO data that conflicts with the real bytes.
+    - quic-go accepts frame types (CRYPTO, PING, PADDING) written as 2, 4 or 8
+      byte varints, and over-long Offset and Length fields.
+
+    ## Feedback
+    Each evaluation returns, for the first handshake: the censors and what each
+    does, each censor's verdict with its reason, the frames of the client's
+    Initial packets as they went on the wire, and the server's error if the
+    handshake failed. Read them. A handshake error tells you what quic-go
+    refuses; a DETECTED verdict tells you what the censor still follows. A
+    wire layout identical to the baseline means your layout did not fit.
+    `handshake_ms` over 300 lowers the score: don't win by stalling.
+
+    If the score plateaus, drop the current idea and try an unrelated one.
+
+    ## Output
+    The whole JSON document in one ```json block, valid JSON with no comments.
+    Use the top-level `note` for 1-2 sentences on what the options do and why
+    they should get past a censor while the server still accepts the session.
+  num_top_programs: 4
+  num_diverse_programs: 3
+  include_artifacts: true
+  max_artifact_bytes: 12000
+
+diff_based_evolution: false
+max_code_length: 8000
+
+early_stopping_patience: 60
+convergence_threshold: 0.001
+early_stopping_metric: "combined_score"
+
+log_level: "INFO"
+log_dir: "logs/"
+
+evolution_trace:
+  enabled: true
+  format: "jsonl"
+  include_code: true
+  include_prompts: false
+  buffer_size: 10
+  compress: false
