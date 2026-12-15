@@ -30,6 +30,7 @@ stage scored it.
 Every result, failures included, carries an explicit combined_score.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -128,12 +129,23 @@ def compile_spec(s: Settings, spec_path: str) -> gs.CompileResult:
             capture_output=True, text=True, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
-        return gs.CompileResult(ok=False, error=f"running glamour check: {e}")
+        raise InfraError(f"running glamour check: {e}") from e
+    if p.returncode not in (0, 1) or len([l for l in p.stdout.splitlines() if l.strip()]) != 1:
+        raise InfraError(f"glamour check exited {p.returncode} without one result: {p.stderr.strip()[-500:]}")
     return gs.parse_check(p.stdout, p.returncode, p.stderr)
 
 
+class InfraError(Exception):
+    """The evaluation couldn't run, through no fault of the candidate: a
+    binary that won't launch, a harness that hangs past its own timeout or
+    dies without a result, docker failing. Such a result is void: zero,
+    never cached, so a retry runs it again."""
+
+
 def loopback(s: Settings, spec_path: str) -> list:
-    """Runs glamour-loop's loopback transfer loopback_runs times."""
+    """Runs glamour-loop's loopback transfer loopback_runs times. A run that
+    reports its result, failed or not, is the candidate's; one that doesn't
+    raises InfraError."""
     runs = []
     for _ in range(s.loopback_runs):
         try:
@@ -142,11 +154,38 @@ def loopback(s: Settings, spec_path: str) -> list:
                  "--bytes", str(s.transfer_bytes), "--timeout", f"{s.run_timeout_s}s"],
                 capture_output=True, text=True, timeout=s.run_timeout_s + 15,
             )
-            got = gs.parse_runs(p.stdout)
-            runs.append(got[0] if got else {"stage": "none", "error": p.stderr.strip()[-500:] or f"exit {p.returncode}"})
         except (OSError, subprocess.TimeoutExpired) as e:
-            runs.append({"stage": "none", "error": str(e)})
+            raise InfraError(f"glamour-loop: {e}") from e
+        got = gs.parse_runs(p.stdout)
+        if len(got) != 1 or p.returncode not in (0, 1):
+            raise InfraError(f"glamour-loop exited {p.returncode} with {len(got)} results: {p.stderr.strip()[-500:]}")
+        runs.append(got[0])
     return runs
+
+
+_file_hashes: dict = {}
+
+
+def file_hash(path: str) -> str:
+    """The SHA-256 of a file, remembered while its size and mtime hold."""
+    st = os.stat(path)
+    k = (path, st.st_size, st.st_mtime_ns)
+    if k not in _file_hashes:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        _file_hashes[k] = h.hexdigest()
+    return _file_hashes[k]
+
+
+def loopback_scope(s: Settings) -> dict:
+    """What a loopback result depends on: the harness and its settings."""
+    return {
+        "glamour_loop": file_hash(s.path(s.harness_bin)),
+        "sni": s.forbidden_domain, "transfer_bytes": s.transfer_bytes,
+        "loopback_runs": s.loopback_runs, "run_timeout_s": s.run_timeout_s,
+    }
 
 
 def passed(runs: list) -> bool:
@@ -169,13 +208,13 @@ def _with_spec(data: bytes, fn):
 
 def baseline_wire(s: Settings, cache: gs.ResultCache) -> float:
     """The empty spec's median loopback wire bytes, once per run and day."""
-    key = f"baseline-{s.transfer_bytes}"
+    key = "baseline-" + gs.cache_key(hashlib.sha256(EMPTY_SPEC).hexdigest(), loopback_scope(s))
     hit = cache.get(key)
     if hit:
         return hit["wire_bytes"]
     runs = _with_spec(EMPTY_SPEC, lambda p: loopback(s, p))
     if not passed(runs):
-        raise RuntimeError(f"the empty spec failed loopback: {runs}")
+        raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
     w = median_wire(runs)
     cache.put(key, {"wire_bytes": w, "runs": runs})
     return w
@@ -211,8 +250,7 @@ def control_void(label: str, result: dict, k: int) -> Optional[str]:
 def opengfw_batch(s: Settings, data: bytes) -> dict:
     """The controls and the candidate through one middlebox, controls first;
     a control going the wrong way stops the batch."""
-    with open(s.path(s.positive_control), encoding="utf-8") as f:
-        positive = gs.strip_markers(f.read()).encode()
+    positive = positive_control(s)
     voids = []
 
     def proceed(label, result):
@@ -248,6 +286,8 @@ def _summary(runs: list) -> str:
 def evaluate(program_path: str, settings: Optional[Settings] = None) -> EvaluationResult:
     try:
         return _evaluate(program_path, settings)
+    except (InfraError, opengfw.StageError) as e:
+        return _zero("void", f"the evaluation couldn't run, so it isn't scored or cached: {e}")
     except Exception as e:
         logger.exception("evaluating %s", program_path)
         return _zero("error", f"the evaluator failed: {e!r}")
@@ -269,15 +309,29 @@ def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResu
     return _with_spec(data, lambda path: _evaluate_spec(s, path, data))
 
 
+def positive_control(s: Settings) -> bytes:
+    with open(s.path(s.positive_control), encoding="utf-8") as f:
+        return gs.strip_markers(f.read()).encode()
+
+
 def scoring_scope(s: Settings) -> dict:
-    """The settings that change what a score means, for the cache key."""
-    return {
+    """Everything that changes what a score means, for the cache key: the
+    settings, and the identities of what produced it, by content (the
+    glamour CLI, glamour-loop, the positive control's bytes and, for
+    OpenGFW, the docker images)."""
+    scope = {
         "scenario": s.scenario, "max_level": s.max_level, "fitness": s.fitness,
-        "forbidden_domain": s.forbidden_domain, "transfer_bytes": s.transfer_bytes,
-        "loopback_runs": s.loopback_runs, "opengfw_runs": s.opengfw_runs,
-        "run_timeout_s": s.run_timeout_s, "positive_control": s.positive_control,
-        "weights": asdict(s.weights),
+        "opengfw_runs": s.opengfw_runs, "weights": asdict(s.weights),
+        "glamour": file_hash(s.path(s.glamour_bin)),
+        "loopback": loopback_scope(s),
     }
+    if s.fitness != "loopback":
+        scope["positive_control"] = hashlib.sha256(positive_control(s)).hexdigest()
+        try:
+            scope["images"] = opengfw.image_ids()
+        except opengfw.StageError as e:
+            raise InfraError(str(e)) from e
+    return scope
 
 
 def _evaluate_spec(s: Settings, path: str, data: bytes) -> EvaluationResult:
@@ -309,18 +363,12 @@ def _evaluate_spec(s: Settings, path: str, data: bytes) -> EvaluationResult:
         r = _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam, loopback=_summary(runs), **info)
         cache.put(key, {"metrics": r.metrics, "artifacts": r.artifacts})
         return r
-    try:
-        ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(s, cache))
-    except RuntimeError as e:
-        return _zero("baseline", str(e), fam, **info)
+    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(s, cache))
 
     if s.fitness == "loopback":
         rate, stage, extra = 1.0, "loopback", {"fitness": "loopback only: no censor, for testing the pipeline"}
     else:
-        try:
-            batch = opengfw_batch(s, data)
-        except opengfw.StageError as e:
-            return _zero("opengfw", str(e), fam, **info)
+        batch = opengfw_batch(s, data)
         if batch["void"]:
             return _zero("void", batch["void"], fam, **info)
         og = batch["results"][CANDIDATE]

@@ -131,35 +131,109 @@ def test_config_bins_family_by_its_index():
 
 @built
 def test_family_table_covers_vocab():
-    schema = subprocess.run([GLAMOUR, "vocab"], capture_output=True, text=True, check=True).stdout
-    # Every vocab entry name appears in the schema's descriptions; the
-    # table must know each, or specs using it land in unknown.
-    for e in families.FAMILY_OF:
-        assert e in schema, e
+    # Every entry the newest vocabulary has is classified, so no spec lands
+    # in unknown, and the table names no entry the vocabulary lacks.
+    out = subprocess.run([GLAMOUR, "vocab"], capture_output=True, text=True, check=True).stdout
+    names = {e["name"] for e in json.loads(out)["x-glamour"]["entries"]}
+    assert names, "no entries in the schema"
+    assert sorted(names - set(families.FAMILY_OF)) == []
+    assert sorted(set(families.FAMILY_OF) - names) == []
+
+
+IMAGES = {"opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb"}
+
+
+@pytest.fixture(autouse=True)
+def fake_images(request):
+    """Image IDs without docker, except where image_ids itself is tested."""
+    if request.node.name in ("test_opengfw_in_docker", "test_image_ids"):
+        yield
+        return
+    with mock.patch.object(opengfw, "image_ids", return_value=dict(IMAGES)) as m:
+        yield m
+
+
+def settings(tmp_path, **kw):
+    """Settings whose binaries are files with fixed contents."""
+    for name in ("glamour", "loop"):
+        p = tmp_path / name
+        if not p.exists():
+            p.write_bytes(name.encode())
+    s = evaluator.Settings(cache_dir=str(tmp_path / "cache"), run_id="t",
+                           glamour_bin=str(tmp_path / "glamour"), harness_bin=str(tmp_path / "loop"))
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s
 
 
 # The cache.
 
-def test_cache_key_covers_scoring():
-    base = evaluator.scoring_scope(evaluator.Settings())
+def test_cache_key_covers_scoring(tmp_path):
+    base = evaluator.scoring_scope(settings(tmp_path))
     key = gs.cache_key("h" * 64, base)
-    assert key == gs.cache_key("h" * 64, dict(base))
+    assert key == gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path)))
     assert key != gs.cache_key("i" * 64, base)
     for field, value in [("scenario", "dual-client-hello"), ("max_level", 5), ("fitness", "loopback"),
                          ("forbidden_domain", "x.example"), ("transfer_bytes", 70000), ("loopback_runs", 1),
-                         ("opengfw_runs", 5), ("run_timeout_s", 9), ("positive_control", "p.json")]:
-        s = evaluator.Settings()
-        setattr(s, field, value)
-        assert gs.cache_key("h" * 64, evaluator.scoring_scope(s)) != key, field
-    s = evaluator.Settings()
-    s.weights = gs.Weights(note_penalty=0.2)
-    assert gs.cache_key("h" * 64, evaluator.scoring_scope(s)) != key
+                         ("opengfw_runs", 5), ("run_timeout_s", 9), ("weights", gs.Weights(note_penalty=0.2))]:
+        assert gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, **{field: value}))) != key, field
+
+
+def test_cache_key_covers_what_produced_the_score(tmp_path, fake_images):
+    def key():
+        return gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path)))
+
+    k0 = key()
+    # The positive control by its bytes, not its path.
+    pc = tmp_path / "pc.json"
+    with open(os.path.join(HERE, evaluator.Settings().positive_control)) as f:
+        pc.write_text(f.read())
+    same = gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, positive_control=str(pc))))
+    assert same == k0
+    pc.write_text(pc.read_text().replace('"shaping": 1', '"shaping": 1, "outer": "opaque"', 1))
+    assert gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, positive_control=str(pc)))) != k0
+    # The glamour CLI and glamour-loop, by content.
+    (tmp_path / "glamour").write_bytes(b"glamour v2")
+    k1 = key()
+    assert k1 != k0
+    (tmp_path / "loop").write_bytes(b"loop v2")
+    k2 = key()
+    assert k2 != k1
+    # The docker images, by ID.
+    fake_images.return_value = {**IMAGES, "opengfw:latest": "sha256:ccc"}
+    assert key() != k2
+    # Docker unavailable is the stage failing.
+    fake_images.side_effect = opengfw.StageError("no daemon")
+    with pytest.raises(evaluator.InfraError):
+        key()
+
+
+def test_baseline_key_covers_the_loopback(tmp_path):
+    fake = Fake()
+    s = settings(tmp_path)
+    cache = gs.ResultCache(str(tmp_path / "cache"), "t", "v", "d")
+    with mock.patch("subprocess.run", fake):
+        evaluator.baseline_wire(s, cache)
+        evaluator.baseline_wire(s, cache)
+        assert fake.count("loopback") == 3
+        for change in ({"loopback_runs": 2}, {"run_timeout_s": 9}, {"forbidden_domain": "x.example"},
+                       {"transfer_bytes": 70000}):
+            before = fake.count("loopback")
+            evaluator.baseline_wire(settings(tmp_path, **change), cache)
+            assert fake.count("loopback") > before, change
+        before = fake.count("loopback")
+        (tmp_path / "loop").write_bytes(b"loop v2")
+        evaluator.baseline_wire(settings(tmp_path), cache)
+        assert fake.count("loopback") > before
 
 
 def test_cache_scope_names_are_injective(tmp_path):
-    parts = ["run/eu", "run_eu", "run%2Feu", "run.eu", ".", "..", "", "_", "=", "run eu"]
-    dirs = {gs.ResultCache(str(tmp_path), p, "v", "d").dir for p in parts}
-    assert len(dirs) == len(parts)
+    parts = ["run/eu", "run_eu", "run%2Feu", "run.eu", ".", "..", "", "_", "=", "run eu", "Trial", "trial", "TRIAL",
+             "%54rial", "é", "É"]
+    names = [os.path.relpath(gs.ResultCache(str(tmp_path), p, "v", "d").dir, str(tmp_path)).split(os.sep)[0] for p in parts]
+    assert len(set(names)) == len(parts)
+    # Case-insensitively too, as on macOS and Windows.
+    assert len({n.lower() for n in names}) == len(parts)
     for p in parts:
         d = gs.ResultCache(str(tmp_path), p, "v", "d").dir
         assert os.path.dirname(os.path.dirname(os.path.dirname(d))) == str(tmp_path), p
@@ -167,6 +241,9 @@ def test_cache_scope_names_are_injective(tmp_path):
     a.put("k", {"x": 1})
     assert gs.ResultCache(str(tmp_path), "run_eu", "v", "d").get("k") is None
     assert a.get("k") == {"x": 1}
+    b = gs.ResultCache(str(tmp_path), "Trial", "v", "d")
+    b.put("k", {"x": 2})
+    assert gs.ResultCache(str(tmp_path), "trial", "v", "d").get("k") is None
 
 
 def test_cache_scoping(tmp_path):
@@ -196,12 +273,6 @@ def test_score():
 
 
 # evaluate(), with the CLI, harness and docker mocked.
-
-def settings(tmp_path, **kw):
-    s = evaluator.Settings(cache_dir=str(tmp_path / "cache"), run_id="t", glamour_bin="/x/glamour", harness_bin="/x/loop")
-    for k, v in kw.items():
-        setattr(s, k, v)
-    return s
 
 
 def candidate(tmp_path, base=None, rules=RULES):
@@ -466,7 +537,7 @@ def test_evaluate_docker_failure_isnt_cached(tmp_path):
 
     with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", broken):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert r.artifacts["stage"] == "opengfw" and "no daemon" in r.artifacts["error"]
+    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"]
     assert r.metrics["combined_score"] == 0
     with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
@@ -486,6 +557,63 @@ def test_evaluator_failure_has_explicit_zero(tmp_path):
     with mock.patch("subprocess.run", side_effect=RuntimeError("boom")):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.metrics["combined_score"] == 0.0 and r.metrics["success_rate"] == 0.0
+
+
+def broken_tool(cmd, how):
+    """A Fake whose `cmd` (check or loopback) fails as `how` says."""
+    fake = Fake()
+    real = fake.__call__
+
+    def call(argv, **kw):
+        if argv[1] != cmd or (cmd == "loopback" and "rules" not in open(argv[argv.index("--spec") + 1]).read()):
+            return real(argv, **kw)
+        fake.calls.append(argv)
+        if how == "hang":
+            raise subprocess.TimeoutExpired(argv, 35)
+        if how == "missing":
+            raise FileNotFoundError(argv[0])
+        if how == "crash":
+            return SimpleNamespace(stdout="", returncode=-11, stderr="SIGSEGV")
+        if how == "usage":
+            return SimpleNamespace(stdout="", returncode=2, stderr="usage: ...")
+        if how == "killed after a result":
+            r = json.dumps(loop_run(1, "handshake")) if cmd == "loopback" else json.dumps(CHECK_OK)
+            return SimpleNamespace(stdout=r + "\n", returncode=137, stderr="")
+        raise AssertionError(how)
+
+    return fake, call
+
+
+@pytest.mark.parametrize("cmd", ["loopback", "check"])
+@pytest.mark.parametrize("how", ["hang", "missing", "crash", "usage", "killed after a result"])
+def test_infrastructure_failures_are_void_and_uncached(tmp_path, cmd, how):
+    fake, call = broken_tool(cmd, how)
+    with mock.patch("subprocess.run", call), mock.patch.object(opengfw, "run_batch", FakeBatch()) as batch:
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "void" and "isn't scored or cached" in r.artifacts["error"], r.artifacts
+    assert r.metrics["combined_score"] == 0 and not batch.batches
+    # A retry with the tool working runs the candidate again and scores it.
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert "cached" not in r.artifacts and r.artifacts["stage"] == "opengfw"
+
+
+def test_candidate_failure_reported_by_the_harness_is_cached(tmp_path):
+    with mock.patch("subprocess.run", Fake(cand_stage="handshake")):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "loopback"
+    with mock.patch("subprocess.run", Fake()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert "cached" in r.artifacts and r.artifacts["stage"] == "loopback"
+
+
+def test_opengfw_infrastructure_failure_is_void(tmp_path):
+    def broken(*a, **k):
+        raise opengfw.StageError("candidate: the client exited 137 after 1 of 3 runs")
+
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", broken):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "void" and "137" in r.artifacts["error"] and r.metrics["combined_score"] == 0
 
 
 def test_run_dirs_are_unique(tmp_path):
@@ -526,9 +654,10 @@ def test_opengfw_config_has_the_domain():
         shutil.rmtree(d)
 
 
-def docker_client(client_logs, ips):
+def docker_client(client_logs, ips, exit_code=1, stopped=()):
     """A mock docker client: run makes the middlebox, create the servers
-    and clients, each with the next IP; clients print client_logs in turn."""
+    and clients, each with the next IP; clients print client_logs in turn
+    and exit with exit_code; the kinds in stopped have stopped running."""
     client = mock.MagicMock()
     made = []
     ip = iter(ips)
@@ -538,9 +667,10 @@ def docker_client(client_logs, ips):
         c = mock.MagicMock(name=kind)
         c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": next(ip)}}}}
         c.kind = kind
+        c.status = "exited" if kind in stopped else "running"
         if kind == "client":
             out = next(logs)
-            c.wait.return_value = {"StatusCode": 1}
+            c.wait.return_value = {"StatusCode": exit_code}
             c.logs.side_effect = lambda stdout, stderr: out if stdout else b""
         made.append(c)
         return c
@@ -580,6 +710,46 @@ def test_opengfw_batch_stops_when_told():
     assert list(r) == ["a"] and client.containers.create.call_count == 2
     for c in made:
         c.remove.assert_called_once_with(force=True)
+
+
+TWO = b'{"stage":"done","byte_exact":true}\n{"stage":"handshake","error":"timeout"}\n'
+ONE = b'{"stage":"done","byte_exact":true}\n'
+
+
+@pytest.mark.parametrize("logs, kw, why", [
+    (ONE, {"exit_code": 137}, "exited 137 after 1 of 2"),
+    (TWO, {"exit_code": 137}, "exited 137 after 2 of 2"),
+    (ONE, {"exit_code": 1}, "after 1 of 2"),
+    (ONE, {"exit_code": 0}, "after 1 of 2"),
+    (TWO + ONE, {"exit_code": 0}, "after 3 of 2"),
+    (TWO, {"stopped": ("server",)}, "server container stopped"),
+    (TWO, {"stopped": ("middlebox",)}, "middlebox container stopped"),
+])
+def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
+    client, made = docker_client([logs], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], **kw)
+    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match=why):
+        opengfw.run_batch([("a", b"{}")], "d", 2, 65536, 5, client=client)
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+
+
+def test_opengfw_batch_accepts_normal_exits():
+    for code in (0, 1):
+        client, _ = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], exit_code=code)
+        with mock.patch.object(opengfw, "ensure_images"):
+            assert opengfw.run_batch([("a", b"{}")], "d", 2, 65536, 5, client=client)["a"]["success_rate"] == 0.5
+
+
+def test_image_ids():
+    client = mock.MagicMock()
+    client.images.get.side_effect = lambda tag: SimpleNamespace(id="id-" + tag)
+    with mock.patch.object(opengfw, "ensure_images") as ensure:
+        ids = opengfw.image_ids(client)
+    ensure.assert_called_once_with(client)
+    assert ids == {opengfw.OPENGFW_IMAGE: "id-" + opengfw.OPENGFW_IMAGE, opengfw.HARNESS_IMAGE: "id-" + opengfw.HARNESS_IMAGE}
+    client.images.get.side_effect = RuntimeError("gone")
+    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="gone"):
+        opengfw.image_ids(client)
 
 
 def test_opengfw_docker_errors_are_stage_errors():

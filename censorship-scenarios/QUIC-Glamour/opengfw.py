@@ -70,6 +70,22 @@ def ensure_images(client) -> None:
         client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True)
 
 
+def image_ids(client=None) -> Dict[str, str]:
+    """The IDs of the images a batch runs, building any that are missing,
+    for the evaluator's cache key: a rebuilt harness or OpenGFW is a
+    different stage."""
+    try:
+        import docker
+
+        client = client or docker.from_env()
+        ensure_images(client)
+        return {tag: client.images.get(tag).id for tag in (OPENGFW_IMAGE, HARNESS_IMAGE)}
+    except StageError:
+        raise
+    except Exception as e:
+        raise StageError(f"docker: {e}") from e
+
+
 def _tar(files: dict) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -184,8 +200,17 @@ def run_batch(
             stdout = cl.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
             stderr = cl.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
             results = parse_runs(stdout)
-            if not results and status.get("StatusCode", 0) != 0:
-                raise StageError(f"{label}: the client container failed: {stderr.strip()[-2000:]}")
+            code = status.get("StatusCode")
+            # glamour-loop client exits 0, or 1 when a run failed; anything
+            # else, a missing trial, or a server or middlebox that died, is
+            # the stage failing, never the spec.
+            if code not in (0, 1) or len(results) != runs:
+                raise StageError(f"{label}: the client exited {code} after {len(results)} of {runs} runs: "
+                                 f"{stderr.strip()[-2000:]}")
+            for c, role in ((server, "server"), (middlebox, "middlebox")):
+                c.reload()
+                if c.status != "running":
+                    raise StageError(f"{label}: the {role} container stopped ({c.status})")
             out[label] = {"runs": results, "success_rate": success_rate(results, runs), "stderr": stderr[-2000:]}
             if proceed is not None and not proceed(label, out[label]):
                 break

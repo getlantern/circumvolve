@@ -193,10 +193,12 @@ def parse_runs(stdout: str) -> List[dict]:
 
 
 def _safe(part: str) -> str:
-    """An injective file-name encoding: percent-encoding, which encodes "/"
-    and "%" so no two parts share a name, behind a prefix, so none is
-    empty, "." or ".."."""
-    return "=" + quote(str(part), safe="")
+    """An injective file-name encoding, even on a case-insensitive
+    filesystem: percent-encoding, which encodes "/" and "%", with uppercase
+    letters encoded too, so the only letters left are lowercase ones and
+    the escapes' uppercase hex; behind a prefix, so no name is empty, "."
+    or ".."."""
+    return "=" + "".join(f"%{ord(c):02X}" if "A" <= c <= "Z" else quote(c, safe="") for c in str(part))
 
 
 class ResultCache:
