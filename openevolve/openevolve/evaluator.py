@@ -482,14 +482,15 @@ class Evaluator:
 
             # Merge results from stage 1 and 2
             merged_metrics = {}
-            # Convert all values to float to avoid type errors
+            # Convert numbers to float to avoid type errors; booleans, such as
+            # the timeout and failure markers, stay booleans
             for name, value in stage1_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_metrics[name] = float(value)
+                    merged_metrics[name] = value if isinstance(value, bool) else float(value)
 
             for name, value in stage2_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_metrics[name] = float(value)
+                    merged_metrics[name] = value if isinstance(value, bool) else float(value)
 
             # Merge artifacts
             merged_artifacts = {}
@@ -497,6 +498,11 @@ class Evaluator:
             merged_artifacts.update(stage2_eval_result.artifacts)
 
             merged_result = EvaluationResult(metrics=merged_metrics, artifacts=merged_artifacts)
+
+            # A failed stage 2 ends the cascade with its zero, not stage 3's
+            # score.
+            if evaluation_failed(merged_result.metrics):
+                return merged_result
 
             # Check threshold for stage 3
             if len(self.config.cascade_thresholds) < 2 or not self._passes_threshold(
@@ -548,7 +554,7 @@ class Evaluator:
             # Merge stage 3 results
             for name, value in stage3_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_result.metrics[name] = float(value)
+                    merged_result.metrics[name] = value if isinstance(value, bool) else float(value)
 
             merged_result.artifacts.update(stage3_eval_result.artifacts)
 

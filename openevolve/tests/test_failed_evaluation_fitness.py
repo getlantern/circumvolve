@@ -37,7 +37,21 @@ def evaluate_stage1(program_path, program_id=None):
         time.sleep(5)
     if "RAISE" in code:
         raise RuntimeError("boom")
-    return {"combined_score": 0.5, "stage1_passed": 1.0}
+    return {"combined_score": 0.5, "stage1_passed": 1.0, "warm": True}
+
+def evaluate_stage2(program_path, program_id=None):
+    with open(program_path) as f:
+        code = f.read()
+    if "S2NONE" in code:
+        return None
+    return {"combined_score": 0.6, "stage2_passed": 1.0}
+
+def evaluate_stage3(program_path, program_id=None):
+    with open(program_path) as f:
+        code = f.read()
+    if "S3NONE" in code:
+        return None
+    return {"combined_score": 0.7, "stage3_passed": 1.0}
 """
 
 
@@ -56,7 +70,7 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         config.timeout = 1
         config.max_retries = 0
         config.cascade_evaluation = cascade
-        config.cascade_thresholds = [0.0]
+        config.cascade_thresholds = [0.0, 0.0]
         config.use_llm_feedback = llm
         ev = Evaluator(config=config, evaluation_file=self.path,
                        llm_ensemble=mock.MagicMock() if llm else None, prompt_sampler=None)
@@ -76,7 +90,20 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         m = self._metrics("# SCORED", llm=True)
         self.assertAlmostEqual(m["combined_score"], 0.5 * 0.7 + 0.8 * 0.3)
         m = self._metrics("# fine", cascade=True, llm=True)
-        self.assertAlmostEqual(m["combined_score"], 0.5 * 0.7 + 0.8 * 0.3)
+        self.assertAlmostEqual(m["combined_score"], 0.7 * 0.7 + 0.8 * 0.3)
+        # The merge keeps every stage's booleans booleans.
+        self.assertIs(m["warm"], True)
+
+    def test_failed_later_stage_stays_failed_through_the_merge(self):
+        # A stage returning None is a failed evaluation; merging it with
+        # the earlier stages keeps its boolean marker, so LLM feedback
+        # can't blend into it and its fitness is zero.
+        for code in ("# S2NONE", "# S3NONE"):
+            m = self._metrics(code, cascade=True, llm=True)
+            self.assertIs(m[EVALUATION_FAILED], True, code)
+            self.assertEqual(m["combined_score"], 0.0, code)
+            self.assertNotIn("llm_average", m, code)
+            self.assertEqual(get_fitness_score(m, []), 0.0, code)
 
     def test_failure_flags_beat_combined_score(self):
         self.assertEqual(get_fitness_score({"combined_score": 0.24, "timeout": True}, []), 0.0)
