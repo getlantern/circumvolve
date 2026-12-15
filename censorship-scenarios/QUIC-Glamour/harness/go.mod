@@ -2,10 +2,8 @@ module github.com/getlantern/circumvolve/censorship-scenarios/QUIC-Glamour/harne
 
 go 1.26.0
 
-replace github.com/getlantern/glamour => ../../../../glamour
-
 require (
-	github.com/getlantern/glamour v0.0.0-20261121200030-1b0bf0035bf8
+	github.com/getlantern/glamour v0.0.0-20261215211008-5e9439fbfe43
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7
 )
 

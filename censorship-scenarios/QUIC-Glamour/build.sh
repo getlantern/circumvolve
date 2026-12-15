@@ -1,13 +1,17 @@
 #!/bin/sh
 # Builds what the evaluator runs: the glamour CLI and glamour-loop for this
 # host in bin/, glamour-loop for linux in evaluator_setup/harness, and the
-# harness and OpenGFW docker images. GLAMOUR is a glamour checkout, by
-# default the sibling of this repository.
+# harness and OpenGFW docker images. The CLI is built from the glamour
+# version harness/go.mod pins, so the two always agree; set GLAMOUR to a
+# glamour checkout to build the CLI from it instead, when developing both.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-glamour=${GLAMOUR:-$here/../../../glamour}
 mkdir -p "$here/bin"
-(cd "$glamour" && go build -o "$here/bin/glamour" ./cmd/glamour)
+if [ -n "${GLAMOUR:-}" ]; then
+	(cd "$GLAMOUR" && go build -o "$here/bin/glamour" ./cmd/glamour)
+else
+	(cd "$here/harness" && go build -o "$here/bin/glamour" github.com/getlantern/glamour/cmd/glamour)
+fi
 (cd "$here/harness" && go build -o "$here/bin/glamour-loop" .)
 if [ "${SKIP_DOCKER:-}" = 1 ]; then
 	exit 0

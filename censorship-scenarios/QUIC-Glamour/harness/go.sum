@@ -1,5 +1,7 @@
 github.com/andybalholm/brotli v1.0.6 h1:Yf9fFpf49Zrxb9NlQaluyE92/+X7UVHlhMNJN2sxfOI=
 github.com/andybalholm/brotli v1.0.6/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHGRSepvi9Eig=
+github.com/getlantern/glamour v0.0.0-20261215211008-5e9439fbfe43 h1:eVl7rZM8td2Cg6NUEch+d0PtdjcCwncHDAURSSvGtUQ=
+github.com/getlantern/glamour v0.0.0-20261215211008-5e9439fbfe43/go.mod h1:2p7xtAu4KbQV9y6LZx8V8d8YfAV5SyMPMqvxb4SbPQg=
 github.com/klauspost/compress v1.17.9 h1:6KIumPrER1LHsvBVuDa0r5xaG0Es51mhhB9BQB2qeMA=
 github.com/klauspost/compress v1.17.9/go.mod h1:Di0epgTjJY877eYKx5yC51cX2A2Vl2ibi7bDH9ttBbw=
 github.com/metacubex/utls v1.8.7 h1:Cp+yWkNTFkSihETgGWq34hlVFds5HpYWVOR1xovUVTs=
