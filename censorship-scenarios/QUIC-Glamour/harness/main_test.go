@@ -1,0 +1,115 @@
+package main
+
+import (
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/getlantern/glamour"
+)
+
+func compile(t *testing.T, js string) *glamour.Program {
+	t.Helper()
+	p, err := glamour.CompileJSON([]byte(js), glamour.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func builtin(t *testing.T, name string) *glamour.Program {
+	t.Helper()
+	p, err := glamour.Builtin(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestMain(m *testing.M) {
+	os.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+	os.Exit(m.Run())
+}
+
+// The empty spec and specs of every kind transfer byte for byte, and the
+// wire counts cover at least the payload both ways.
+func TestLoopbackTransfers(t *testing.T) {
+	specs := map[string]*glamour.Program{
+		"empty":         compile(t, `{"shaping":1}`),
+		"initial-split": builtin(t, "initial-split"),
+		"initial-decoy": builtin(t, "initial-decoy"),
+		"salamander":    builtin(t, "salamander-compat"),
+		"h3-tagged":     builtin(t, "h3-tagged"),
+		"engine rules": compile(t, `{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[
+			{"tamper":{"field":"header.reserved_bits","value":3}},{"insert":{"frame":"ack","largest":70000}}]}]}`),
+		"dual client hello": compile(t, `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"dual"},"transport":{"tls":{"sni":"none"}},
+			"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"}},
+			"do":[{"insert":{"frame":"crypto","offset":{"uniform":[0,64]},"client_hello":{"sni":"blocked.example"}}}]}]}`),
+	}
+	for name, p := range specs {
+		for i := 0; i < 3; i++ {
+			r := Loopback(p, "blocked.example", 50<<10, 10*time.Second)
+			if r.Stage != StageDone || !r.ByteExact || r.BytesEchoed != 50<<10 || r.Error != "" {
+				t.Fatalf("%s: %+v", name, r)
+			}
+			if r.WireOut < 50<<10 || r.WireIn < 50<<10 || r.WireBytes != r.WireOut+r.WireIn || r.Datagrams == 0 {
+				t.Fatalf("%s: wire counts %+v", name, r)
+			}
+		}
+	}
+}
+
+// A spec that drops every datagram never completes a handshake, and one
+// whose server can't read its framing fails too.
+func TestLoopbackFailures(t *testing.T) {
+	drop := compile(t, `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"drop":{}}]}]}`)
+	r := Loopback(drop, "blocked.example", 50<<10, 2*time.Second)
+	if r.Stage != StageHandshake || r.Error == "" || r.ByteExact || r.WireOut != 0 {
+		t.Fatalf("drop: %+v", r)
+	}
+
+	// The handshake completes, then every datagram after the first few is
+	// dropped, so the transfer stalls.
+	late := compile(t, `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[6,100000]}},"do":[{"drop":{}}]}]}`)
+	r = Loopback(late, "blocked.example", 50<<10, 2*time.Second)
+	if r.Stage != StageTransfer || r.Error == "" || r.ByteExact {
+		t.Fatalf("late drop: %+v", r)
+	}
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Serve(builtin(t, "salamander-compat"), pc, "blocked.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	r = Dial(compile(t, `{"shaping":1}`), pc.LocalAddr().(*net.UDPAddr), "blocked.example", 50<<10, 2*time.Second)
+	if r.Stage != StageHandshake || r.WireOut == 0 {
+		t.Fatalf("mismatched spec: %+v", r)
+	}
+}
+
+// Shaping costs wire bytes: a spec padding every Initial and injecting
+// datagrams sends more than the empty spec for the same transfer.
+func TestLoopbackWireBytes(t *testing.T) {
+	sum := func(p *glamour.Program) int64 {
+		var n int64
+		for i := 0; i < 3; i++ {
+			r := Loopback(p, "blocked.example", 64<<10, 10*time.Second)
+			if r.Stage != StageDone {
+				t.Fatal(r)
+			}
+			n += r.WireOut
+		}
+		return n
+	}
+	empty := sum(compile(t, `{"shaping":1}`))
+	heavy := sum(compile(t, `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"every_packets":2}},
+		"do":[{"inject":{"count":2,"size":1000,"content":{"random":{}}}}]}]}`))
+	if heavy < empty+20000 {
+		t.Fatalf("injected datagrams didn't count: %d vs %d", heavy, empty)
+	}
+}
