@@ -1,7 +1,8 @@
 """The offline OpenGFW stage: transfers through OpenGFW in docker.
 
 Containers on docker's bridge network:
-- one middlebox per batch, QUIC-SNI-Blocking's OpenGFW image and config,
+- one middlebox per batch, QUIC-SNI-Blocking's OpenGFW image and config
+  as the run's snapshot froze them,
   with the scenario's forbidden domain in its QUIC SNI rule;
 - for each spec of the batch (the controls, then the candidate), a
   glamour-loop server running it, normalizer included, and a glamour-loop
@@ -18,7 +19,6 @@ import logging
 import os
 import shutil
 import tarfile
-import tempfile
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -38,16 +38,17 @@ class StageError(Exception):
     """The stage couldn't run: docker, an image or a container failed."""
 
 
-def opengfw_config(forbidden_domain: str) -> str:
-    """A copy of the OpenGFW config whose rule blocks forbidden_domain."""
+def render_config(dst: str, forbidden_domain: str) -> None:
+    """Writes into dst the OpenGFW config, with a rule blocking
+    forbidden_domain: a run's snapshot holds it, and every batch of the run
+    mounts that copy."""
     src = os.path.join(OPENGFW_SETUP, "config")
-    dst = tempfile.mkdtemp(prefix="quic-glamour-opengfw-")
+    os.makedirs(dst, exist_ok=True)
     shutil.copy2(os.path.join(src, "config.toml"), os.path.join(dst, "config.toml"))
     with open(os.path.join(src, "rules.yaml"), encoding="utf-8") as f:
         rules = f.read()
     with open(os.path.join(dst, "rules.yaml"), "w", encoding="utf-8") as f:
         f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain))
-    return dst
 
 
 def ensure_images(client) -> None:
@@ -71,9 +72,9 @@ def ensure_images(client) -> None:
 
 
 def image_ids(client=None) -> Dict[str, str]:
-    """The IDs of the images a batch runs, building any that are missing,
-    for the evaluator's cache key: a rebuilt harness or OpenGFW is a
-    different stage."""
+    """The IDs the image tags name now, building any that are missing. A
+    run's snapshot records them once, and its batches start containers by
+    those IDs, so retagging an image mid-run changes nothing for it."""
     try:
         import docker
 
@@ -113,6 +114,8 @@ def success_rate(runs: List[dict], k: int) -> float:
 
 def run_batch(
     specs: List[Tuple[str, bytes]],
+    images: Dict[str, str],
+    config_dir: str,
     forbidden_domain: str,
     runs: int,
     transfer_bytes: int,
@@ -122,27 +125,24 @@ def run_batch(
 ) -> Dict[str, dict]:
     """Runs each (label, spec) through one OpenGFW middlebox, in order, runs
     times each, each with its own server and client. The controls and the
-    candidate of one batch thus share the path. After each spec,
-    proceed(label, result) may stop the batch by returning False. Returns
-    each run spec's per-run results and success rate; raises StageError when
-    docker fails."""
+    candidate of one batch thus share the path. Containers start from the
+    image IDs in images (by tag), and the middlebox mounts config_dir,
+    both from the run's snapshot. After each spec, proceed(label, result)
+    may stop the batch by returning False. Returns each run spec's per-run
+    results and success rate; raises StageError when docker fails."""
     import docker
 
     try:
         client = client or docker.from_env()
-        ensure_images(client)
-    except StageError:
-        raise
     except Exception as e:
         raise StageError(f"docker: {e}") from e
 
     uid = uuid.uuid4().hex[:12]
-    config_dir = opengfw_config(forbidden_domain)
     containers = []
     out = {}
     try:
         middlebox = client.containers.run(
-            OPENGFW_IMAGE,
+            images[OPENGFW_IMAGE],
             name=f"qg-middlebox-{uid}",
             command=[
                 "sh",
@@ -166,7 +166,7 @@ def run_batch(
         for i, (label, spec) in enumerate(specs):
             archive = _tar({"spec.json": spec})
             server = client.containers.create(
-                HARNESS_IMAGE,
+                images[HARNESS_IMAGE],
                 name=f"qg-server-{uid}-{i}",
                 command=["glamour-loop", "server", "--spec", "/spec.json",
                          "--listen", f"0.0.0.0:{SERVER_PORT}", "--sni", forbidden_domain],
@@ -179,7 +179,7 @@ def run_batch(
             srv_ip = _ip(server)
 
             cl = client.containers.create(
-                HARNESS_IMAGE,
+                images[HARNESS_IMAGE],
                 name=f"qg-client-{uid}-{i}",
                 command=[
                     "sh",
@@ -225,4 +225,3 @@ def run_batch(
                 c.remove(force=True)
             except Exception as e:
                 logger.warning("removing %s: %s", getattr(c, "name", c), e)
-        shutil.rmtree(config_dir, ignore_errors=True)

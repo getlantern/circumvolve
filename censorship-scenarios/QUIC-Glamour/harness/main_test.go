@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -8,6 +9,41 @@ import (
 
 	"github.com/getlantern/glamour"
 )
+
+// Each failure reports the stage that tells the evaluator whose it is: the
+// host's sockets fail at listen and dial, the spec's server side at serve.
+func TestSetupStages(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	boom := errors.New("boom")
+
+	listen := listenPacket
+	listenPacket = func(string, string) (net.PacketConn, error) { return nil, boom }
+	r := Loopback(p, "blocked.example", MinBytes, time.Second)
+	listenPacket = listen
+	if r.Stage != StageListen || r.Error != "boom" {
+		t.Fatalf("listen: %+v", r)
+	}
+
+	dial := dialUDP
+	dialUDP = func(string, *net.UDPAddr, *net.UDPAddr) (*net.UDPConn, error) { return nil, boom }
+	r = Loopback(p, "blocked.example", MinBytes, time.Second)
+	dialUDP = dial
+	if r.Stage != StageDial || r.Error != "boom" {
+		t.Fatalf("dial: %+v", r)
+	}
+
+	wrap := wrapServer
+	wrapServer = func(*glamour.Program, net.PacketConn) (net.PacketConn, error) { return nil, boom }
+	r = Loopback(p, "blocked.example", MinBytes, time.Second)
+	wrapServer = wrap
+	if r.Stage != StageServe || r.Error != "boom" {
+		t.Fatalf("serve: %+v", r)
+	}
+
+	if r = Loopback(p, "blocked.example", MinBytes, 10*time.Second); r.Stage != StageDone {
+		t.Fatalf("restored: %+v", r)
+	}
+}
 
 func compile(t *testing.T, js string) *glamour.Program {
 	t.Helper()

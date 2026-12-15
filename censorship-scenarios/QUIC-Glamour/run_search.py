@@ -47,6 +47,13 @@ def main():
     make_config.main(argv)
     with open(os.path.join(out, "config.yaml"), encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    # make_config froze the run's snapshot; an OpenGFW run freezes its image
+    # IDs now too, before any evaluation.
+    import evaluator
+    import snapshot
+
+    snap = snapshot.ensure(evaluator.settings_from_dict(cfg["scenario_config"]), freeze_images=a.fitness == "opengfw")
+    print(json.dumps({"snapshot": snap.manifest()}))
     initial = cfg["database"]["seed_programs_paths"][0]
     cmd = [sys.executable, os.path.join(HERE, "..", "..", "openevolve", "openevolve-run.py"),
            initial, os.path.join(HERE, "evaluator.py"), "--config", os.path.join(out, "config.yaml"),

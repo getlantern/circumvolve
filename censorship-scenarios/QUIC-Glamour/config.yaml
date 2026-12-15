@@ -50,6 +50,9 @@ scenario_config:
   country: cn
   max_level: 6
   run_id: dev
+  # The run's directory, for its snapshot and result cache; make_config.py
+  # sets it. Empty means runs/<run_id>.
+  run_dir: ""
   vantage: docker-opengfw
   fitness: opengfw
   forbidden_domain: blocked.example
@@ -59,7 +62,6 @@ scenario_config:
   loopback_runs: 3
   opengfw_runs: 3
   run_timeout_s: 20
-  cache_dir: cache
   positive_control: seeds/framing-salamander-compat/00-builtin-salamander-compat.json
   weights:
     note_penalty: 0.1

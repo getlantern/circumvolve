@@ -17,6 +17,7 @@ import families  # noqa: E402
 import glamour_spec as gs  # noqa: E402
 import make_config  # noqa: E402
 import opengfw  # noqa: E402
+import snapshot  # noqa: E402
 
 GLAMOUR = os.path.join(HERE, "bin", "glamour")
 LOOP = os.path.join(HERE, "bin", "glamour-loop")
@@ -153,108 +154,173 @@ def fake_images(request):
         yield m
 
 
-def settings(tmp_path, **kw):
-    """Settings whose binaries are files with fixed contents."""
+def settings(tmp_path, run="run", **kw):
+    """Settings for a run in tmp_path/run, whose checkout binaries are files
+    with fixed contents in tmp_path."""
     for name in ("glamour", "loop"):
         p = tmp_path / name
         if not p.exists():
             p.write_bytes(name.encode())
-    s = evaluator.Settings(cache_dir=str(tmp_path / "cache"), run_id="t",
+    s = evaluator.Settings(run_dir=str(tmp_path / run), run_id=run,
                            glamour_bin=str(tmp_path / "glamour"), harness_bin=str(tmp_path / "loop"))
     for k, v in kw.items():
         setattr(s, k, v)
     return s
 
 
-# The cache.
+# The run's snapshot.
 
-def test_cache_key_covers_scoring(tmp_path):
-    base = evaluator.scoring_scope(settings(tmp_path))
-    key = gs.cache_key("h" * 64, base)
-    assert key == gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path)))
-    assert key != gs.cache_key("i" * 64, base)
-    for field, value in [("scenario", "dual-client-hello"), ("max_level", 5), ("fitness", "loopback"),
-                         ("forbidden_domain", "x.example"), ("transfer_bytes", 70000), ("loopback_runs", 1),
-                         ("opengfw_runs", 5), ("run_timeout_s", 9), ("weights", gs.Weights(note_penalty=0.2))]:
-        assert gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, **{field: value}))) != key, field
+def test_snapshot_freezes_the_run(tmp_path, fake_images):
+    s = settings(tmp_path, scenario="punycode-hex")
+    snap = snapshot.ensure(s, freeze_images=True)
+    assert snap.dir == str(tmp_path / "run" / "snapshot")
+    with open(snap.glamour, "rb") as f:
+        assert f.read() == b"glamour"
+    with open(snap.harness, "rb") as f:
+        assert f.read() == b"loop"
+    assert os.access(snap.glamour, os.X_OK) and os.access(snap.harness, os.X_OK)
+    assert snap.base == {"shaping": 1, "transport": {"tls": {"sni": "punycode_hex"}}}
+    assert json.loads(snap.positive)["framing"] and gs.MARKER_START.encode() not in snap.positive
+    with open(os.path.join(snap.opengfw_config, "rules.yaml")) as f:
+        assert '"blocked.example"' in f.read()
+    assert os.path.exists(os.path.join(snap.opengfw_config, "config.toml"))
+    m = snap.manifest()
+    assert m["images"] == IMAGES
+    for rel in ("bin/glamour", "bin/glamour-loop", "scenario.json", "positive_control.json",
+                "opengfw/rules.yaml", "opengfw/config.toml", "settings.json"):
+        with open(os.path.join(snap.dir, rel), "rb") as f:
+            assert m["files"][rel] == hashlib.sha256(f.read()).hexdigest(), rel
+    assert snap.settings.scenario == "punycode-hex" and snap.settings.run_dir == str(tmp_path / "run")
 
 
-def test_cache_key_covers_what_produced_the_score(tmp_path, fake_images):
-    def key():
-        return gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path)))
-
-    k0 = key()
-    # The positive control by its bytes, not its path.
+def test_checkout_changes_dont_reach_a_running_run(tmp_path, fake_images):
+    """A changed rule file, binary, control, scenario or setting, or a
+    retagged image, in the checkout during a run: the run still evaluates
+    from its snapshot."""
     pc = tmp_path / "pc.json"
     with open(os.path.join(HERE, evaluator.Settings().positive_control)) as f:
         pc.write_text(f.read())
-    same = gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, positive_control=str(pc))))
-    assert same == k0
-    pc.write_text(pc.read_text().replace('"shaping": 1', '"shaping": 1, "outer": "opaque"', 1))
-    assert gs.cache_key("h" * 64, evaluator.scoring_scope(settings(tmp_path, positive_control=str(pc)))) != k0
-    # The glamour CLI and glamour-loop, by content.
-    (tmp_path / "glamour").write_bytes(b"glamour v2")
-    k1 = key()
-    assert k1 != k0
-    (tmp_path / "loop").write_bytes(b"loop v2")
-    k2 = key()
-    assert k2 != k1
-    # The docker images, by ID.
-    fake_images.return_value = {**IMAGES, "opengfw:latest": "sha256:ccc"}
-    assert key() != k2
-    # Docker unavailable is the stage failing.
-    fake_images.side_effect = opengfw.StageError("no daemon")
-    with pytest.raises(evaluator.InfraError):
-        key()
+    rules_dir = tmp_path / "opengfw"
+    (rules_dir / "config").mkdir(parents=True)
+    for n in ("rules.yaml", "config.toml"):
+        with open(os.path.join(opengfw.OPENGFW_SETUP, "config", n)) as f:
+            (rules_dir / "config" / n).write_text(f.read())
+    with mock.patch.object(opengfw, "OPENGFW_SETUP", str(rules_dir)):
+        first = snapshot.ensure(settings(tmp_path, positive_control=str(pc)))
+        before = {rel: h for rel, h in first.manifest()["files"].items()}
+        first_images = first.images()
 
-
-def test_baseline_key_covers_the_loopback(tmp_path):
-    fake = Fake()
-    s = settings(tmp_path)
-    cache = gs.ResultCache(str(tmp_path / "cache"), "t", "v", "d")
-    with mock.patch("subprocess.run", fake):
-        evaluator.baseline_wire(s, cache)
-        evaluator.baseline_wire(s, cache)
-        assert fake.count("loopback") == 3
-        for change in ({"loopback_runs": 2}, {"run_timeout_s": 9}, {"forbidden_domain": "x.example"},
-                       {"transfer_bytes": 70000}):
-            before = fake.count("loopback")
-            evaluator.baseline_wire(settings(tmp_path, **change), cache)
-            assert fake.count("loopback") > before, change
-        before = fake.count("loopback")
+        (rules_dir / "config" / "rules.yaml").write_text("- name: changed\n  action: allow\n  expr: true\n")
+        pc.write_text(pc.read_text().replace('"shaping": 1', '"shaping": 1, "outer": "opaque"', 1))
+        (tmp_path / "glamour").write_bytes(b"glamour v2")
         (tmp_path / "loop").write_bytes(b"loop v2")
-        evaluator.baseline_wire(settings(tmp_path), cache)
-        assert fake.count("loopback") > before
+        fake_images.return_value = {**IMAGES, "opengfw:latest": "sha256:retagged"}
+        again = snapshot.ensure(settings(tmp_path, positive_control=str(pc), fitness="loopback", opengfw_runs=9))
+
+    assert again.manifest()["files"] == before
+    assert again.images() == first_images == IMAGES
+    assert again.settings.fitness == "opengfw" and again.settings.opengfw_runs == 3
+    with open(os.path.join(again.opengfw_config, "rules.yaml")) as f:
+        assert "blocked.example" in f.read()
+
+    # And evaluations use the snapshot's binaries, control, config and images.
+    fake, batch = Fake(), FakeBatch()
+    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert {a[0] for a in fake.calls} == {again.glamour, again.harness}
+    (specs,) = batch.batches
+    assert specs[1][1] == again.positive and "outer" not in json.loads(specs[1][1])
+    assert batch.images == [IMAGES] and batch.config_dirs == [again.opengfw_config]
+
+
+def test_scenario_base_is_the_snapshots(tmp_path):
+    import shutil
+
+    co = tmp_path / "checkout"
+    shutil.copytree(os.path.join(HERE, "scenarios"), co / "scenarios")
+    pc = os.path.join(HERE, evaluator.Settings().positive_control)
+    with mock.patch.object(snapshot, "HERE", str(co)), mock.patch.object(evaluator, "HERE", str(co)):
+        snapshot.ensure(settings(tmp_path, positive_control=pc))
+        (co / "scenarios" / "rules-only.json").write_text('{"shaping": 1, "transport": {"tls": {"sni": "none"}}}')
+        with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+            r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, positive_control=pc))
+    assert r.artifacts["stage"] == "opengfw", r.artifacts
+
+
+def _ensure_in_process(args):
+    tmp, q = args
+    sys.path.insert(0, HERE)
+    import evaluator as ev
+    import snapshot as sn
+
+    s = ev.Settings(run_dir=os.path.join(tmp, "run"), glamour_bin=os.path.join(tmp, "glamour"),
+                    harness_bin=os.path.join(tmp, "loop"))
+    return sn.ensure(s).manifest()["id"]
+
+
+def test_parallel_evaluations_create_one_snapshot(tmp_path):
+    import multiprocessing
+
+    settings(tmp_path)  # the checkout binaries
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(6) as pool:
+        ids = pool.map(_ensure_in_process, [(str(tmp_path), None)] * 12)
+    assert len(set(ids)) == 1
+    leftovers = [n for n in os.listdir(tmp_path / "run") if n.startswith(".snapshot-")]
+    assert leftovers == []
+
+
+def test_a_new_run_scores_again(tmp_path):
+    fake, batch = Fake(), FakeBatch()
+    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+        r1 = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="one"))
+        r1b = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="one"))
+        r2 = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="two"))
+    assert "cached" not in r1.artifacts and "cached" in r1b.artifacts and "cached" not in r2.artifacts
+    assert len(batch.batches) == 2
+
+
+def test_snapshot_needs_no_docker(tmp_path, fake_images):
+    fake_images.side_effect = opengfw.StageError("no daemon")
+    snap = snapshot.ensure(settings(tmp_path))
+    assert snap.manifest()["images"] is None
+    with pytest.raises(opengfw.StageError):
+        snap.images()
+    fake_images.side_effect = None
+    assert snap.images() == IMAGES and snap.manifest()["images"] == IMAGES
+
+
+# The cache.
+
+def test_cache_key():
+    assert gs.cache_key("h" * 64, "opengfw") == gs.cache_key("h" * 64, "opengfw")
+    assert gs.cache_key("h" * 64, "opengfw") != gs.cache_key("h" * 64, "loopback")
+    assert gs.cache_key("h" * 64, "opengfw") != gs.cache_key("i" * 64, "opengfw")
 
 
 def test_cache_scope_names_are_injective(tmp_path):
     parts = ["run/eu", "run_eu", "run%2Feu", "run.eu", ".", "..", "", "_", "=", "run eu", "Trial", "trial", "TRIAL",
              "%54rial", "é", "É"]
-    names = [os.path.relpath(gs.ResultCache(str(tmp_path), p, "v", "d").dir, str(tmp_path)).split(os.sep)[0] for p in parts]
+    names = [os.path.relpath(gs.ResultCache(str(tmp_path), p).dir, str(tmp_path)) for p in parts]
     assert len(set(names)) == len(parts)
     # Case-insensitively too, as on macOS and Windows.
     assert len({n.lower() for n in names}) == len(parts)
     for p in parts:
-        d = gs.ResultCache(str(tmp_path), p, "v", "d").dir
-        assert os.path.dirname(os.path.dirname(os.path.dirname(d))) == str(tmp_path), p
-    a = gs.ResultCache(str(tmp_path), "run/eu", "v", "d")
+        assert os.path.dirname(gs.ResultCache(str(tmp_path), p).dir) == str(tmp_path), p
+    a = gs.ResultCache(str(tmp_path), "run/eu")
     a.put("k", {"x": 1})
-    assert gs.ResultCache(str(tmp_path), "run_eu", "v", "d").get("k") is None
+    assert gs.ResultCache(str(tmp_path), "run_eu").get("k") is None
     assert a.get("k") == {"x": 1}
-    b = gs.ResultCache(str(tmp_path), "Trial", "v", "d")
+    b = gs.ResultCache(str(tmp_path), "Trial")
     b.put("k", {"x": 2})
-    assert gs.ResultCache(str(tmp_path), "trial", "v", "d").get("k") is None
+    assert gs.ResultCache(str(tmp_path), "trial").get("k") is None
 
 
-def test_cache_scoping(tmp_path):
-    key = gs.cache_key("h" * 64, {"scenario": "rules-only"})
-    a = gs.ResultCache(str(tmp_path), "run1", "docker-opengfw", "2026-12-15")
-    a.put(key, {"metrics": {"combined_score": 1}})
-    assert a.get(key) == {"metrics": {"combined_score": 1}}
-    for other in (("run2", "docker-opengfw", "2026-12-15"), ("run1", "cn-vps-1", "2026-12-15"),
-                  ("run1", "docker-opengfw", "2026-12-16")):
-        assert gs.ResultCache(str(tmp_path), *other).get(key) is None
-    assert gs.ResultCache(str(tmp_path), "../run1", "docker-opengfw", "2026-12-15").dir.startswith(str(tmp_path))
+def test_cache_is_per_vantage(tmp_path):
+    a = gs.ResultCache(str(tmp_path), "docker-opengfw")
+    a.put("k", {"metrics": {"combined_score": 1}})
+    assert a.get("k") == {"metrics": {"combined_score": 1}}
+    assert gs.ResultCache(str(tmp_path), "cn-vps-1").get("k") is None
 
 
 # Scoring.
@@ -344,14 +410,16 @@ class FakeBatch:
     def __init__(self, candidate=2 / 3, negative=None, positive=None):
         self.candidate = candidate
         self.results = {evaluator.NEGATIVE: negative or og_result(0.0), evaluator.POSITIVE: positive or og_result(1.0)}
-        self.batches, self.executed = [], []
+        self.batches, self.executed, self.images, self.config_dirs = [], [], [], []
 
-    def __call__(self, specs, domain, runs, nbytes, timeout, proceed=None, client=None):
+    def __call__(self, specs, images, config_dir, domain, runs, nbytes, timeout, proceed=None, client=None):
+        self.images.append(images)
+        self.config_dirs.append(config_dir)
         self.batches.append(specs)
         out = {}
         for label, _ in specs:
             self.executed.append(label)
-            out[label] = self.results.get(label) or og_result(self.candidate)
+            out[label] = self.results.get(label) or getattr(self, "candidate_result", None) or og_result(self.candidate)
             if proceed is not None and not proceed(label, out[label]):
                 break
         return out
@@ -386,11 +454,6 @@ def test_evaluate_scores_opengfw(tmp_path):
         r2 = evaluator.evaluate(str(p), settings(tmp_path))
         assert r2.metrics == r.metrics and "cached" in r2.artifacts
         assert len(batch.batches) == 1 and fake.count("loopback") == 3 + 3 and len(fake.calls) == calls + 1
-        # A new day misses the cache, and runs its controls again.
-        with mock.patch.object(evaluator, "datetime") as dt:
-            dt.now.return_value.date.return_value.isoformat.return_value = "2099-01-01"
-            r3 = evaluator.evaluate(path, settings(tmp_path))
-        assert "cached" not in r3.artifacts and len(batch.ran(evaluator.NEGATIVE)) == 2
 
 
 def test_controls_run_with_every_candidate(tmp_path):
@@ -404,13 +467,74 @@ def test_controls_run_with_every_candidate(tmp_path):
 
 
 def test_loopback_fitness_never_stands_in_for_opengfw(tmp_path):
+    import shutil
+
     fake, batch = Fake(cand_wire=100_000), FakeBatch(candidate=0.0)
     with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
-        smoke = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, fitness="loopback"))
+        smoke = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke", fitness="loopback"))
         assert smoke.metrics["combined_score"] == 1.0 and not batch.batches
-        real = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+        # The smoke run's settings are frozen: a config now saying opengfw
+        # doesn't change the run.
+        again = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke"))
+        assert "cached" in again.artifacts and not batch.batches
+        # Its results, copied into an OpenGFW run's cache, aren't that run's.
+        snapshot.ensure(settings(tmp_path, run="real"))
+        shutil.copytree(tmp_path / "smoke" / "cache", tmp_path / "real" / "cache")
+        real = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="real"))
     assert "cached" not in real.artifacts and real.metrics["combined_score"] == 0.0
     assert len(batch.batches) == 1
+
+
+@pytest.mark.parametrize("stage, whose", [
+    ("args", "infra"), ("compile", "infra"), ("listen", "infra"), ("dial", "infra"), ("none", "infra"),
+    ("serve", "spec"), ("handshake", "spec"), ("transfer", "spec"),
+])
+def test_harness_stages_are_classified(tmp_path, stage, whose):
+    with mock.patch("subprocess.run", Fake(cand_stage=stage)), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    if whose == "infra":
+        assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"]
+    else:
+        assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0
+    # Only the candidate's own failures are cached.
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert ("cached" in r.artifacts) == (whose == "spec")
+
+
+def test_every_harness_stage_is_classified():
+    with open(os.path.join(HERE, "harness", "main.go")) as f:
+        src = f.read()
+    import re
+
+    stages = set(re.findall(r'^\tStage\w+\s+= "(\w+)"$', src, re.M))
+    assert stages and stages == set(evaluator.STAGES)
+
+
+@pytest.mark.parametrize("label", ["negative control", "positive control", "candidate"])
+@pytest.mark.parametrize("stage", ["dial", "args", "listen"])
+def test_infra_stage_in_a_batch_is_void(tmp_path, label, stage):
+    bad = og_result(0.0, fail={"stage": stage, "error": "socket: too many open files"})
+    batch = FakeBatch()
+    if label == evaluator.CANDIDATE:
+        batch.candidate_result = bad
+    else:
+        batch.results[label] = bad
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+        assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"] and r.metrics["combined_score"] == 0
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert "cached" not in r.artifacts
+
+
+def test_loopback_needs_no_docker(tmp_path, fake_images):
+    fake_images.side_effect = opengfw.StageError("no daemon")
+    with mock.patch("subprocess.run", Fake(cand_stage="handshake")), mock.patch.object(opengfw, "run_batch") as og:
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0 and not og.called
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch") as og:
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
+    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"] and not og.called
 
 
 @pytest.mark.parametrize("negative, why", [
@@ -418,7 +542,7 @@ def test_loopback_fitness_never_stands_in_for_opengfw(tmp_path):
     (og_result(0.0, fail={**CUT, "wire_bytes_out": 0, "wire_bytes": 0}), "censor"),
     (og_result(0.0, fail={**CUT, "error": "read udp: connection refused"}), "censor"),
     (og_result(0.0, fail={**CUT, "wire_bytes_in": 120}), "censor"),
-    (og_result(0.0, fail={"stage": "none", "error": "exit 1"}), "censor"),
+    (og_result(0.0, fail={"stage": "none", "error": "exit 1"}), "failed at none"),
     ({"runs": [CUT, CUT], "success_rate": 0.0, "stderr": ""}, "censor"),
 ])
 def test_negative_control_must_be_cut_by_the_censor(tmp_path, negative, why):
@@ -643,15 +767,11 @@ def test_parse_runs_and_success_rate():
     assert opengfw.success_rate(runs[:1], 4) == 0.25
 
 
-def test_opengfw_config_has_the_domain():
-    d = opengfw.opengfw_config("blocked.example")
-    try:
-        with open(os.path.join(d, "rules.yaml")) as f:
-            assert '"blocked.example"' in f.read()
-    finally:
-        import shutil
-
-        shutil.rmtree(d)
+def test_render_config_has_the_domain(tmp_path):
+    opengfw.render_config(str(tmp_path / "cfg"), "blocked.example")
+    with open(tmp_path / "cfg" / "rules.yaml") as f:
+        assert '"blocked.example"' in f.read()
+    assert (tmp_path / "cfg" / "config.toml").exists()
 
 
 def docker_client(client_logs, ips, exit_code=1, stopped=()):
@@ -680,33 +800,39 @@ def docker_client(client_logs, ips, exit_code=1, stopped=()):
     return client, made
 
 
-def test_opengfw_batch_shares_one_middlebox():
+def batch(client, specs, runs, config_dir="/snap/opengfw", **kw):
+    return opengfw.run_batch(specs, IMAGES, config_dir, "blocked.example", runs, 65536, 5, client=client, **kw)
+
+
+def test_opengfw_batch_shares_one_middlebox(tmp_path):
     logs = [b'{"stage":"handshake","error":"timeout"}\n{"stage":"handshake","error":"timeout"}\n',
             b'{"stage":"done","byte_exact":true}\n{"stage":"handshake","error":"timeout"}\n']
     client, made = docker_client(logs, ["10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"])
     seen = []
-    with mock.patch.object(opengfw, "ensure_images"):
-        r = opengfw.run_batch([("a", b'{"shaping":1}'), ("b", b'{"shaping":1,"rules":[]}')], "blocked.example", 2, 65536, 5,
-                              proceed=lambda l, res: seen.append(l) or True, client=client)
+    cfg = tmp_path / "cfg"
+    opengfw.render_config(str(cfg), "blocked.example")
+    r = batch(client, [("a", b'{"shaping":1}'), ("b", b'{"shaping":1,"rules":[]}')], 2, config_dir=str(cfg),
+              proceed=lambda l, res: seen.append(l) or True)
     assert seen == ["a", "b"] and r["a"]["success_rate"] == 0 and r["b"]["success_rate"] == 0.5
     assert client.containers.run.call_count == 1
-    mb_kwargs = client.containers.run.call_args.kwargs
-    assert mb_kwargs["sysctls"]["net.ipv4.ip_forward"] == "1"
-    assert not os.path.exists(os.path.join(list(mb_kwargs["volumes"])[0], "rules.yaml")), "the config copy is removed"
+    mb = client.containers.run.call_args
+    # By image ID, never by tag, with the snapshot's config, left in place.
+    assert mb.args[0] == IMAGES[opengfw.OPENGFW_IMAGE]
+    assert all(c.args[0] == IMAGES[opengfw.HARNESS_IMAGE] for c in client.containers.create.call_args_list)
+    assert mb.kwargs["volumes"] == {str(cfg): {"bind": "/etc/opengfw", "mode": "ro"}}
+    assert (cfg / "rules.yaml").exists()
+    assert mb.kwargs["sysctls"]["net.ipv4.ip_forward"] == "1"
     cmds = [c.kwargs["command"] for c in client.containers.create.call_args_list]
     assert "ip route add 10.0.0.3/32 via 10.0.0.2" in cmds[1][2] and "--server 10.0.0.3:4433" in cmds[1][2] and "--runs 2" in cmds[1][2]
     assert "ip route add 10.0.0.5/32 via 10.0.0.2" in cmds[3][2]
     for c in made:
         c.remove.assert_called_once_with(force=True)
-    servers = [c for c in made if c.kind == "server"]
-    assert [s.put_archive.call_args.args[1] for s in servers] != []
 
 
 def test_opengfw_batch_stops_when_told():
     logs = [b'{"stage":"done","byte_exact":true}\n']
     client, made = docker_client(logs, ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
-    with mock.patch.object(opengfw, "ensure_images"):
-        r = opengfw.run_batch([("a", b"{}"), ("b", b"{}")], "d", 1, 65536, 5, proceed=lambda l, res: False, client=client)
+    r = batch(client, [("a", b"{}"), ("b", b"{}")], 1, proceed=lambda l, res: False)
     assert list(r) == ["a"] and client.containers.create.call_count == 2
     for c in made:
         c.remove.assert_called_once_with(force=True)
@@ -727,8 +853,8 @@ ONE = b'{"stage":"done","byte_exact":true}\n'
 ])
 def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
     client, made = docker_client([logs], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], **kw)
-    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match=why):
-        opengfw.run_batch([("a", b"{}")], "d", 2, 65536, 5, client=client)
+    with pytest.raises(opengfw.StageError, match=why):
+        batch(client, [("a", b"{}")], 2)
     for c in made:
         c.remove.assert_called_once_with(force=True)
 
@@ -736,8 +862,7 @@ def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
 def test_opengfw_batch_accepts_normal_exits():
     for code in (0, 1):
         client, _ = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], exit_code=code)
-        with mock.patch.object(opengfw, "ensure_images"):
-            assert opengfw.run_batch([("a", b"{}")], "d", 2, 65536, 5, client=client)["a"]["success_rate"] == 0.5
+        assert batch(client, [("a", b"{}")], 2)["a"]["success_rate"] == 0.5
 
 
 def test_image_ids():
@@ -755,8 +880,8 @@ def test_image_ids():
 def test_opengfw_docker_errors_are_stage_errors():
     client = mock.MagicMock()
     client.containers.run.side_effect = RuntimeError("boom")
-    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="boom"):
-        opengfw.run_batch([("a", b"{}")], "d", 1, 65536, 5, client=client)
+    with pytest.raises(opengfw.StageError, match="boom"):
+        batch(client, [("a", b"{}")], 1)
 
 
 # Prompt generation.
@@ -795,7 +920,7 @@ def test_seed_results_in_prompt(tmp_path):
 def test_seeds_compile_and_transfer(tmp_path):
     for path in sorted(glob.glob(os.path.join(HERE, "seeds", "*", "*.json"))):
         scenario = os.path.basename(os.path.dirname(path))
-        s = evaluator.Settings(scenario=scenario, fitness="loopback", cache_dir=str(tmp_path), run_id="seeds", loopback_runs=1)
+        s = evaluator.Settings(scenario=scenario, fitness="loopback", run_dir=str(tmp_path / scenario), run_id="seeds", loopback_runs=1)
         r = evaluator.evaluate(path, s)
         assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] >= 0.85, (path, r.artifacts)
         assert r.metrics["level"] <= 6
@@ -814,7 +939,7 @@ def test_vocab_is_compact():
 @built
 @pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
 def test_opengfw_in_docker(tmp_path):
-    s = evaluator.Settings(cache_dir=str(tmp_path), run_id="docker")
+    s = evaluator.Settings(run_dir=str(tmp_path / "run"), run_id="docker")
     seeds = os.path.join(HERE, "seeds", "rules-only")
     decoy = evaluator.evaluate(os.path.join(seeds, "08-cv-decoy-high-offset.json"), s)
     assert decoy.artifacts["stage"] == "opengfw" and decoy.metrics["success_rate"] == 1.0, decoy.artifacts

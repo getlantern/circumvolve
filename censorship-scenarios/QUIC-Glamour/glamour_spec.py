@@ -202,13 +202,13 @@ def _safe(part: str) -> str:
 
 
 class ResultCache:
-    """Evaluation results by content hash, scoped to the run, the vantage
-    point and the UTC day (§19.3): censorship changes by the hour, so an
-    older result says little. One file per result, written atomically, so
-    parallel evaluators share it."""
+    """A run's evaluation results, per vantage point. The run evaluates only
+    from its snapshot, so a result holds for the rest of the run, and a new
+    run scores everything again. One file per result, written atomically,
+    so parallel evaluators share it."""
 
-    def __init__(self, root: str, run_id: str, vantage: str, day: str):
-        self.dir = os.path.join(root, _safe(run_id), _safe(vantage), _safe(day))
+    def __init__(self, root: str, vantage: str):
+        self.dir = os.path.join(root, _safe(vantage))
 
     def path(self, key: str) -> str:
         return os.path.join(self.dir, _safe(key) + ".json")
@@ -228,13 +228,11 @@ class ResultCache:
         os.replace(tmp, self.path(key))
 
 
-def cache_key(content_hash: str, scoring: dict) -> str:
-    """A result's key within a run, vantage point and day: the spec's
-    content hash and every setting that changes what its score means (the
-    scenario, level, fitness mode, transfer, run counts and weights), so a
-    loopback-only result never stands in for an OpenGFW one."""
-    canon = json.dumps({"content": content_hash, "scoring": scoring}, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canon.encode()).hexdigest()
+def cache_key(content_hash: str, fitness: str) -> str:
+    """A result's key within a run's cache: the spec's content hash and the
+    fitness mode, so a loopback-only result never stands in for an OpenGFW
+    one. Everything else that shapes a score is the run's snapshot."""
+    return hashlib.sha256(f"{fitness}|{content_hash}".encode()).hexdigest()
 
 
 @dataclass

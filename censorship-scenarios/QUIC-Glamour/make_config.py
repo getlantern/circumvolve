@@ -7,7 +7,8 @@ censor model (censors/<country>.md, from §4.7's table) and, when asked,
 the seeds' own results. The hand-written fuzzing hints of QUIC-SNI-Blocking
 are gone: the vocabulary comes from the build, so it grows without prompt
 edits. The config also lists the scenario's seeds, one per island, and a
-fresh run ID that scopes the evaluator's result cache.
+fresh run ID and the run directory, where the run's snapshot (snapshot.py)
+is frozen and its results cached.
 """
 
 import argparse
@@ -111,6 +112,14 @@ def build(args) -> tuple:
     if len(paths) > cfg["database"]["num_islands"]:
         raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
     glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
+    if getattr(args, "out", None):
+        # The run starts here: freeze its snapshot, and take the vocabulary
+        # from the glamour CLI the run will compile with.
+        import evaluator
+        import snapshot
+
+        sc["run_dir"] = os.path.abspath(args.out)
+        glamour_bin = snapshot.ensure(evaluator.settings_from_dict(sc)).glamour
 
     results = []
     if args.seed_results:
@@ -119,7 +128,7 @@ def build(args) -> tuple:
     elif args.score_seeds:
         import evaluator
 
-        settings = evaluator.Settings(**{k: v for k, v in sc.items() if k != "weights" and hasattr(evaluator.Settings, k)})
+        settings = evaluator.settings_from_dict(sc)
         results = score_seeds(paths, settings)
 
     cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))

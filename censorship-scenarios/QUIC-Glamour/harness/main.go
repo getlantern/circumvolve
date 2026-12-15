@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,14 +46,28 @@ const alpn = "glamour-loop"
 // share the unshaped baseline would already evade them.
 var curves = []tls.CurveID{tls.X25519, tls.CurveP256}
 
-// Stages a run reaches, in order.
+// Stages a run reaches, in order. Args, compile, listen and dial fail on
+// the harness or the host before the spec's traffic, so they say nothing of
+// the spec; serve (the spec's server side), handshake and transfer are the
+// spec's.
 const (
 	StageArgs      = "args"
 	StageCompile   = "compile"
 	StageListen    = "listen"
+	StageServe     = "serve"
+	StageDial      = "dial"
 	StageHandshake = "handshake"
 	StageTransfer  = "transfer"
 	StageDone      = "done"
+)
+
+// The host's sockets, which tests replace to fail them.
+var (
+	listenPacket = net.ListenPacket
+	dialUDP      = net.DialUDP
+	wrapServer   = func(prog *glamour.Program, pc net.PacketConn) (net.PacketConn, error) {
+		return prog.WrapPacketConn(pc, glamour.Env{Key: Secret, Role: glamour.RoleServer}, glamour.ServerLimits{})
+	}
 )
 
 // Result is one run's outcome. Stage is the last stage reached: done when
@@ -142,33 +157,54 @@ func main() {
 
 // Loopback runs one transfer to a server on 127.0.0.1 in this process.
 func Loopback(prog *glamour.Program, sni string, n int, timeout time.Duration) Result {
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err := checkBytes(n); err != nil {
+		return Result{Stage: StageArgs, Error: err.Error()}
+	}
+	pc, err := listenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		return Result{Stage: StageListen, Error: err.Error()}
 	}
 	ln, err := Serve(prog, pc, sni)
 	if err != nil {
 		pc.Close()
-		return Result{Stage: StageListen, Error: err.Error()}
+		return Result{Stage: stageOf(err, StageListen), Error: err.Error()}
 	}
 	defer ln.Close()
 	return Dial(prog, pc.LocalAddr().(*net.UDPAddr), sni, n, timeout)
 }
 
+// StageError is an error at a stage: Serve's errors say whether the spec's
+// server side failed (StageServe) or the host did (StageListen).
+type StageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *StageError) Error() string { return e.Err.Error() }
+
+// stageOf is the stage err names, or def.
+func stageOf(err error, def string) string {
+	var se *StageError
+	if errors.As(err, &se) {
+		return se.Stage
+	}
+	return def
+}
+
 // Serve runs an echo server behind the spec's server side on pc.
 func Serve(prog *glamour.Program, pc net.PacketConn, sni string) (*quic.Listener, error) {
-	gpc, err := prog.WrapPacketConn(pc, glamour.Env{Key: Secret, Role: glamour.RoleServer}, glamour.ServerLimits{})
+	gpc, err := wrapServer(prog, pc)
 	if err != nil {
-		return nil, err
+		return nil, &StageError{StageServe, err}
 	}
 	cert, err := selfSigned(sni)
 	if err != nil {
-		return nil, err
+		return nil, &StageError{StageListen, err}
 	}
 	ln, err := quic.Listen(gpc, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{alpn}},
 		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
 	if err != nil {
-		return nil, err
+		return nil, &StageError{StageListen, err}
 	}
 	go func() {
 		for {
@@ -196,9 +232,9 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
 	start := time.Now()
-	raw, err := net.DialUDP("udp", nil, srv)
+	raw, err := dialUDP("udp", nil, srv)
 	if err != nil {
-		return Result{Stage: StageHandshake, Error: err.Error()}
+		return Result{Stage: StageDial, Error: err.Error()}
 	}
 	wire := &counter{Conn: raw}
 	defer func() {
