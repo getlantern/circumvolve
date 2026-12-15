@@ -92,9 +92,11 @@ def get_fitness_score(
         except (ValueError, TypeError):
             pass
 
-    # A timed-out or failed evaluation never scored the program: its error
-    # marker and boolean timeout flag aren't fitness.
-    if metrics.get("timeout") is True or "error" in metrics:
+    # A timed-out evaluation never scored the program, and its boolean flag
+    # isn't fitness. The failed results the evaluator builds carry
+    # combined_score 0.0; a numeric "error" metric an evaluator reports on
+    # success is an ordinary metric.
+    if metrics.get("timeout") is True:
         return 0.0
 
     # Otherwise, average only non-feature metrics

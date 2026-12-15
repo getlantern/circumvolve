@@ -68,8 +68,15 @@ class TestFailedEvaluationFitness(unittest.TestCase):
     def test_fitness_of_error_markers_without_combined_score(self):
         self.assertEqual(get_fitness_score({"error": 0.0, "timeout": True}, []), 0.0)
         self.assertEqual(get_fitness_score({"error": 0.0, "stage1_passed": 0.0, "timeout": True}, ["x"]), 0.0)
-        self.assertEqual(get_fitness_score({"score": 0.8, "error": 0.0}, []), 0.0)
         self.assertEqual(get_fitness_score({"score": 0.8}, []), 0.8)
+
+    def test_numeric_error_metric_is_a_metric(self):
+        # attention_optimization's evaluator reports "error" on success.
+        m = {"error": 0.1, "speedup": 1.5, "runtime": 0.3, "compile_time": 0.0,
+             "size_ratio": 1.0, "optimization_score": 1.0}
+        self.assertAlmostEqual(get_fitness_score(m, []), (0.1 + 1.5 + 0.3 + 0 + 1 + 1) / 6)
+        self.assertAlmostEqual(get_fitness_score({"score": 0.8, "error": 0.0}, []), 0.4)
+        self.assertAlmostEqual(get_fitness_score({"error": 0.5, "timeout": False}, []), 0.25)
 
 
 if __name__ == "__main__":
