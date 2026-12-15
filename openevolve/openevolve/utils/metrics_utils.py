@@ -92,6 +92,11 @@ def get_fitness_score(
         except (ValueError, TypeError):
             pass
 
+    # A timed-out or failed evaluation never scored the program: its error
+    # marker and boolean timeout flag aren't fitness.
+    if metrics.get("timeout") is True or "error" in metrics:
+        return 0.0
+
     # Otherwise, average only non-feature metrics
     feature_dimensions = feature_dimensions or []
     fitness_metrics = {}
