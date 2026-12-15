@@ -1,0 +1,70 @@
+"""
+Tests for fixed feature bounds: a bounded dimension bins against its
+configured bounds, not against the values seen so far.
+"""
+
+import unittest
+from openevolve.config import Config, load_config
+from openevolve.database import Program, ProgramDatabase
+
+
+def _db(bounds):
+    config = Config()
+    config.database.in_memory = True
+    config.database.feature_dimensions = ["success_rate", "family"]
+    config.database.feature_bins = {"success_rate": 5, "family": 12}
+    config.database.feature_bounds = bounds
+    return ProgramDatabase(config.database)
+
+
+def _prog(i, success, family):
+    return Program(
+        id=f"p{i}",
+        code=f"rules {i}",
+        language="json",
+        metrics={"combined_score": success, "success_rate": success, "family": family},
+    )
+
+
+class TestFeatureBounds(unittest.TestCase):
+    def test_category_is_its_own_bin(self):
+        db = _db({"success_rate": [0, 1], "family": [0, 12]})
+        for family in range(12):
+            coords = db._calculate_feature_coords(_prog(family, 0.5, family))
+            self.assertEqual(coords, [2, family])
+
+    def test_new_values_dont_move_bins(self):
+        db = _db({"success_rate": [0, 1], "family": [0, 12]})
+        first = db._calculate_feature_coords(_prog(0, 0.3, 3))
+        for i, family in enumerate([1, 11, 4, 0]):
+            db._calculate_feature_coords(_prog(i + 1, 0.9 if i % 2 else 0.1, family))
+        self.assertEqual(db._calculate_feature_coords(_prog(9, 0.3, 3)), first)
+        self.assertEqual(first, [1, 3])
+
+    def test_bounds_clamp(self):
+        db = _db({"success_rate": [0, 1], "family": [0, 12]})
+        self.assertEqual(db._calculate_feature_coords(_prog(0, 1.0, 12)), [4, 11])
+        self.assertEqual(db._calculate_feature_coords(_prog(1, -0.5, -1)), [0, 0])
+
+    def test_unbounded_dimension_still_scales(self):
+        db = _db({"family": [0, 12]})
+        db._calculate_feature_coords(_prog(0, 0.2, 1))
+        db._calculate_feature_coords(_prog(1, 0.4, 1))
+        # Min-max over the two values seen: 0.4 is the top of the range.
+        self.assertEqual(db._calculate_feature_coords(_prog(2, 0.4, 1)), [4, 1])
+
+    def test_config_loads_bounds(self):
+        import tempfile, os
+
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("database:\n  feature_dimensions: [success_rate, family]\n  feature_bounds:\n    family: [0, 12]\n")
+            path = f.name
+        try:
+            cfg = load_config(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(cfg.database.feature_bounds, {"family": [0, 12]})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -312,6 +312,11 @@ class DatabaseConfig:
         },
     )
     feature_bins: Union[int, Dict[str, int]] = 10  # Can be int (all dims) or dict (per-dim)
+    # Fixed [low, high] bounds per custom dimension. A bounded dimension is
+    # binned against them, never against the range observed so far, so a new
+    # value can't move existing programs between bins. With bounds [0, n]
+    # and n bins, an integer metric 0..n-1 is a category whose bin is itself.
+    feature_bounds: Dict[str, List[float]] = field(default_factory=dict)
     diversity_reference_size: int = 20  # Size of reference set for diversity calculation
 
     # Migration parameters for island-based evolution

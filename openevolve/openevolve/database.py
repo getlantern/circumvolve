@@ -903,7 +903,12 @@ class ProgramDatabase:
         for dim in self.config.feature_dimensions:
             # PRIORITY 1: Check if this is a custom metric from the evaluator
             # This allows users to override built-in features with their own implementations
-            if dim in program.metrics:
+            if dim in program.metrics and dim in (self.config.feature_bounds or {}):
+                lo, hi = self.config.feature_bounds[dim]
+                num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
+                bin_idx = int((program.metrics[dim] - lo) * num_bins / (hi - lo))
+                coords.append(max(0, min(num_bins - 1, bin_idx)))
+            elif dim in program.metrics:
                 # Use custom metric from evaluator
                 score = program.metrics[dim]
                 # Update stats and scale
