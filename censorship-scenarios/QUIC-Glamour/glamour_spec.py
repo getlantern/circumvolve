@@ -10,10 +10,10 @@ lines. JSON has no comments, so the markers are stripped before parsing.
 import hashlib
 import json
 import os
-import re
 import tempfile
 from dataclasses import dataclass, field
 from typing import List, Optional
+from urllib.parse import quote
 
 MARKER_START = "# EVOLVE-BLOCK-START"
 MARKER_END = "# EVOLVE-BLOCK-END"
@@ -35,10 +35,21 @@ def strip_markers(text: str) -> str:
     return "\n".join(l for l in lines if l.strip() not in (MARKER_START, MARKER_END))
 
 
+def _no_duplicates(pairs):
+    o = {}
+    for k, v in pairs:
+        if k in o:
+            raise CandidateError(f"the key {k!r} appears twice in one object; glamour would reject it")
+        o[k] = v
+    return o
+
+
 def load_candidate(text: str) -> dict:
-    """Parses a candidate file into a spec object."""
+    """Parses a candidate file into a spec object. A key repeated within an
+    object is an error, not the last value wins: the evaluator compiles the
+    candidate's own bytes, and must judge the spec those bytes are."""
     try:
-        spec = json.loads(strip_markers(text))
+        spec = json.loads(strip_markers(text), object_pairs_hook=_no_duplicates)
     except json.JSONDecodeError as e:
         raise CandidateError(f"not JSON once the marker lines are dropped: {e}") from e
     if not isinstance(spec, dict):
@@ -182,7 +193,10 @@ def parse_runs(stdout: str) -> List[dict]:
 
 
 def _safe(part: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", str(part)) or "_"
+    """An injective file-name encoding: percent-encoding, which encodes "/"
+    and "%" so no two parts share a name, behind a prefix, so none is
+    empty, "." or ".."."""
+    return "=" + quote(str(part), safe="")
 
 
 class ResultCache:
@@ -212,11 +226,13 @@ class ResultCache:
         os.replace(tmp, self.path(key))
 
 
-def cache_key(content_hash: str, scenario: str, max_level: int) -> str:
-    """A result's key within a run, vantage point and day. The scenario and
-    level are in it too, so a cache directory shared by mistake can't mix
-    them."""
-    return hashlib.sha256(f"{scenario}|{max_level}|{content_hash}".encode()).hexdigest()
+def cache_key(content_hash: str, scoring: dict) -> str:
+    """A result's key within a run, vantage point and day: the spec's
+    content hash and every setting that changes what its score means (the
+    scenario, level, fitness mode, transfer, run counts and weights), so a
+    loopback-only result never stands in for an OpenGFW one."""
+    canon = json.dumps({"content": content_hash, "scoring": scoring}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode()).hexdigest()
 
 
 @dataclass

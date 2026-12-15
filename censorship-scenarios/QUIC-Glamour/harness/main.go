@@ -47,6 +47,7 @@ var curves = []tls.CurveID{tls.X25519, tls.CurveP256}
 
 // Stages a run reaches, in order.
 const (
+	StageArgs      = "args"
 	StageCompile   = "compile"
 	StageListen    = "listen"
 	StageHandshake = "handshake"
@@ -87,6 +88,10 @@ func main() {
 	fs.Parse(os.Args[2:])
 	if *spec == "" {
 		usage()
+	}
+	if err := checkBytes(*n); err != nil {
+		fmt.Fprintln(os.Stderr, "glamour-loop:", err)
+		os.Exit(2)
 	}
 	b, err := os.ReadFile(*spec)
 	if err != nil {
@@ -187,6 +192,9 @@ func Serve(prog *glamour.Program, pc net.PacketConn, sni string) (*quic.Listener
 // Dial runs one transfer: a handshake, then n random bytes echoed back and
 // compared.
 func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout time.Duration) (r Result) {
+	if err := checkBytes(n); err != nil {
+		return Result{Stage: StageArgs, Error: err.Error()}
+	}
 	start := time.Now()
 	raw, err := net.DialUDP("udp", nil, srv)
 	if err != nil {
@@ -256,6 +264,19 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 		r.Stage = StageDone
 	}
 	return r
+}
+
+// MinBytes and MaxBytes bound a transfer: §17.7's random 50–100 KB.
+const (
+	MinBytes = 50_000
+	MaxBytes = 100_000
+)
+
+func checkBytes(n int) error {
+	if n < MinBytes || n > MaxBytes {
+		return fmt.Errorf("a transfer is %d to %d bytes (§17.7), not %d", MinBytes, MaxBytes, n)
+	}
+	return nil
 }
 
 // counter counts the UDP payload bytes a client socket sends and receives.

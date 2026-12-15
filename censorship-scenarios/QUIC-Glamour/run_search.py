@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from datetime import datetime
 
 import yaml
@@ -16,6 +17,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import make_config  # noqa: E402
+
+
+def run_dir(output: str, scenario: str, country: str) -> str:
+    """Creates a directory no other run shares, launched in the same second
+    or not: its config, logs and OpenEvolve output go there."""
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    out = os.path.join(output, scenario, country, f"{stamp}-{uuid.uuid4().hex[:8]}")
+    os.makedirs(out)
+    return out
 
 
 def main():
@@ -29,7 +39,7 @@ def main():
     ap.add_argument("--output", default=os.path.join(HERE, "runs"))
     a = ap.parse_args()
 
-    out = os.path.join(a.output, a.scenario, a.country, datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    out = run_dir(a.output, a.scenario, a.country)
     argv = ["--scenario", a.scenario, "--country", a.country, "--max-level", str(a.max_level),
             "--fitness", a.fitness, "--out", out]
     if a.score_seeds:

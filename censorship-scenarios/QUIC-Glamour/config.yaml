@@ -60,6 +60,7 @@ scenario_config:
   opengfw_runs: 3
   run_timeout_s: 20
   cache_dir: cache
+  positive_control: seeds/framing-salamander-compat/00-builtin-salamander-compat.json
   weights:
     note_penalty: 0.1
     overhead_weight: 0.05

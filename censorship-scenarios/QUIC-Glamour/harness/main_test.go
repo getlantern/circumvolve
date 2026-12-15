@@ -113,3 +113,20 @@ func TestLoopbackWireBytes(t *testing.T) {
 		t.Fatalf("injected datagrams didn't count: %d vs %d", heavy, empty)
 	}
 }
+
+// A transfer is 50–100 KB (§17.7): an empty or tiny one would pass byte
+// for byte while proving nothing, and a larger one is out of contract.
+func TestTransferSize(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	for _, n := range []int{0, 1, MinBytes - 1, MaxBytes + 1} {
+		r := Loopback(p, "blocked.example", n, 2*time.Second)
+		if r.Stage != StageArgs || r.ByteExact || r.Error == "" {
+			t.Fatalf("%d bytes: %+v", n, r)
+		}
+	}
+	for _, n := range []int{MinBytes, MaxBytes} {
+		if r := Loopback(p, "blocked.example", n, 10*time.Second); r.Stage != StageDone || r.BytesEchoed != n {
+			t.Fatalf("%d bytes: %+v", n, r)
+		}
+	}
+}

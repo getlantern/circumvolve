@@ -6,22 +6,28 @@ program's fitness when a later stage times out, so a spec that passed only
 loopback could rank as an elite. Here the fitness is zero unless the last
 stage scored it.
 
-1. Parse and base check: strip the EVOLVE-BLOCK lines, parse the JSON, and
-   refuse a candidate whose sections outside rules and defs differ from the
-   scenario's base.
+1. Parse and base check: strip the EVOLVE-BLOCK lines, parse the JSON
+   (a repeated key is an error), and refuse a candidate whose sections
+   outside rules and defs differ from the scenario's base. Every later
+   stage runs the candidate's own bytes, markers stripped.
 2. Compile: `glamour check --max-level N --json`. An error scores zero and
    is returned as an artifact; each note or warning counts against the
    score.
-3. Cache: the result of the same content (the hash without the name) is
-   reused within the run, vantage point and UTC day.
+3. Cache: the result of the same content (the hash without the name),
+   scored the same way, is reused within the run, vantage point and UTC
+   day.
 4. Loopback: glamour-loop's in-process transfer, a full handshake and the
    transfer echoed byte for byte, run several times; every run must pass.
    Its wire bytes against the empty spec's give the overhead penalty.
 5. OpenGFW: the offline fitness for G4a's separate, non-deployable archive,
-   the success rate of k transfers through OpenGFW in docker, after a
-   control (the empty spec, which OpenGFW must block) proves the censor is
-   active. With fitness "loopback" this stage is skipped and a passing
-   loopback scores 1: for testing the pipeline only, never a search.
+   the success rate of k transfers through OpenGFW in docker. Two controls
+   run first through the same middlebox (§19.4): the empty spec, which the
+   censor must cut in every run, and a known-good framing spec, which must
+   pass every run. Either going the wrong way voids the batch. With fitness
+   "loopback" this stage is skipped and a passing loopback scores 1: for
+   testing the pipeline only, never a search.
+
+Every result, failures included, carries an explicit combined_score.
 """
 
 import json
@@ -31,7 +37,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -58,6 +64,7 @@ except ImportError:  # running without OpenEvolve on the path
 logger = logging.getLogger(__name__)
 
 EMPTY_SPEC = b'{"shaping":1}'
+NEGATIVE, POSITIVE, CANDIDATE = "negative control", "positive control", "candidate"
 
 
 @dataclass
@@ -76,6 +83,7 @@ class Settings:
     opengfw_runs: int = 3
     run_timeout_s: int = 20
     cache_dir: str = "cache"
+    positive_control: str = "seeds/framing-salamander-compat/00-builtin-salamander-compat.json"
     weights: gs.Weights = field(default_factory=gs.Weights)
 
     def path(self, p: str) -> str:
@@ -173,17 +181,53 @@ def baseline_wire(s: Settings, cache: gs.ResultCache) -> float:
     return w
 
 
-def control_blocked(s: Settings, cache: gs.ResultCache) -> dict:
-    """Runs the empty spec through OpenGFW, which must block every run,
-    once per run and day; a passing control voids the batch (§19.4)."""
-    hit = cache.get("control-opengfw")
-    if hit:
-        return hit
-    r = opengfw.run(EMPTY_SPEC, s.forbidden_domain, s.opengfw_runs, s.transfer_bytes, s.run_timeout_s)
-    out = {"blocked": r["success_rate"] == 0, "success_rate": r["success_rate"]}
-    if out["blocked"]:
-        cache.put("control-opengfw", out)
-    return out
+def censored(run: dict) -> bool:
+    """A run the censor cut: the client sent its Initials and the handshake
+    timed out with nothing back. A run that failed any other way (no
+    datagram sent, an ICMP error, a container fault) says the path is
+    broken, not that the censor acted."""
+    err = run.get("error") or ""
+    return (
+        run.get("stage") == "handshake"
+        and run.get("wire_bytes_out", 0) > 0
+        and run.get("wire_bytes_in", 0) == 0
+        and ("timeout" in err or "deadline exceeded" in err)
+    )
+
+
+def control_void(label: str, result: dict, k: int) -> Optional[str]:
+    """Why a control voids its batch (§19.4), or None when it went the right
+    way: the empty spec must be cut by the censor in every run, and the
+    known-good spec must pass every run, which also proves the path to the
+    server works."""
+    runs = result["runs"]
+    if label == NEGATIVE and (len(runs) != k or not all(censored(r) for r in runs)):
+        return f"the empty spec wasn't cut by the censor in every run ({_summary(runs) or 'no runs'}); not scored"
+    if label == POSITIVE and result["success_rate"] < 1:
+        return f"the known-good spec failed on this path ({_summary(runs) or 'no runs'}); not scored"
+    return None
+
+
+def opengfw_batch(s: Settings, data: bytes) -> dict:
+    """The controls and the candidate through one middlebox, controls first;
+    a control going the wrong way stops the batch."""
+    with open(s.path(s.positive_control), encoding="utf-8") as f:
+        positive = gs.strip_markers(f.read()).encode()
+    voids = []
+
+    def proceed(label, result):
+        why = control_void(label, result, s.opengfw_runs)
+        if why:
+            voids.append(why)
+        return why is None
+
+    out = opengfw.run_batch(
+        [(NEGATIVE, EMPTY_SPEC), (POSITIVE, positive), (CANDIDATE, data)],
+        s.forbidden_domain, s.opengfw_runs, s.transfer_bytes, s.run_timeout_s, proceed=proceed,
+    )
+    if not voids and CANDIDATE not in out:
+        voids.append("the batch stopped before the candidate ran; not scored")
+    return {"void": voids[0] if voids else None, "results": out}
 
 
 def _zero(stage: str, error: str, family_index: int = 0, **artifacts) -> EvaluationResult:
@@ -202,6 +246,14 @@ def _summary(runs: list) -> str:
 
 
 def evaluate(program_path: str, settings: Optional[Settings] = None) -> EvaluationResult:
+    try:
+        return _evaluate(program_path, settings)
+    except Exception as e:
+        logger.exception("evaluating %s", program_path)
+        return _zero("error", f"the evaluator failed: {e!r}")
+
+
+def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResult:
     s = settings or load_settings()
     with open(program_path, encoding="utf-8") as f:
         text = f.read()
@@ -213,8 +265,19 @@ def evaluate(program_path: str, settings: Optional[Settings] = None) -> Evaluati
     if why:
         return _zero("base", why)
 
-    data = json.dumps(spec).encode()
+    data = gs.strip_markers(text).encode()
     return _with_spec(data, lambda path: _evaluate_spec(s, path, data))
+
+
+def scoring_scope(s: Settings) -> dict:
+    """The settings that change what a score means, for the cache key."""
+    return {
+        "scenario": s.scenario, "max_level": s.max_level, "fitness": s.fitness,
+        "forbidden_domain": s.forbidden_domain, "transfer_bytes": s.transfer_bytes,
+        "loopback_runs": s.loopback_runs, "opengfw_runs": s.opengfw_runs,
+        "run_timeout_s": s.run_timeout_s, "positive_control": s.positive_control,
+        "weights": asdict(s.weights),
+    }
 
 
 def _evaluate_spec(s: Settings, path: str, data: bytes) -> EvaluationResult:
@@ -236,7 +299,7 @@ def _evaluate_spec(s: Settings, path: str, data: bytes) -> EvaluationResult:
 
     day = datetime.now(timezone.utc).date().isoformat()
     cache = gs.ResultCache(s.path(s.cache_dir), s.run_id, s.vantage, day)
-    key = gs.cache_key(cr.content_hash, s.scenario, s.max_level)
+    key = gs.cache_key(cr.content_hash, scoring_scope(s))
     hit = cache.get(key)
     if hit:
         return EvaluationResult(metrics=hit["metrics"], artifacts={**hit["artifacts"], "cached": f"{s.run_id}/{s.vantage}/{day}"})
@@ -255,13 +318,12 @@ def _evaluate_spec(s: Settings, path: str, data: bytes) -> EvaluationResult:
         rate, stage, extra = 1.0, "loopback", {"fitness": "loopback only: no censor, for testing the pipeline"}
     else:
         try:
-            control = control_blocked(s, cache)
-            if not control["blocked"]:
-                return _zero("void", f"the empty spec passed OpenGFW in {control['success_rate']:.0%} of runs, "
-                             "so the censor isn't active; not scored", fam, **info)
-            og = opengfw.run(data, s.forbidden_domain, s.opengfw_runs, s.transfer_bytes, s.run_timeout_s)
+            batch = opengfw_batch(s, data)
         except opengfw.StageError as e:
             return _zero("opengfw", str(e), fam, **info)
+        if batch["void"]:
+            return _zero("void", batch["void"], fam, **info)
+        og = batch["results"][CANDIDATE]
         rate, stage = og["success_rate"], "opengfw"
         extra = {"opengfw": _summary(og["runs"]) or "no runs reported", "fitness": "OpenGFW in docker: offline, not deployable"}
 

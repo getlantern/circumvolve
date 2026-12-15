@@ -1,11 +1,12 @@
 """The offline OpenGFW stage: transfers through OpenGFW in docker.
 
-Three containers on docker's bridge network:
-- the middlebox, QUIC-SNI-Blocking's OpenGFW image and config, with the
-  scenario's forbidden domain in its QUIC SNI rule;
-- a glamour-loop server running the candidate spec, normalizer included;
-- a glamour-loop client running the spec k times, with a host route that
-  sends its traffic to the server through the middlebox.
+Containers on docker's bridge network:
+- one middlebox per batch, QUIC-SNI-Blocking's OpenGFW image and config,
+  with the scenario's forbidden domain in its QUIC SNI rule;
+- for each spec of the batch (the controls, then the candidate), a
+  glamour-loop server running it, normalizer included, and a glamour-loop
+  client running it k times, with a host route that sends its traffic to
+  the server through the middlebox.
 
 The result feeds G4a's separate, non-deployable archive (§19.3): OpenGFW is
 not a real censor, and nothing scored here is deployed or seeds a live
@@ -19,7 +20,7 @@ import shutil
 import tarfile
 import tempfile
 import uuid
-from typing import List
+from typing import Callable, Dict, List, Optional, Tuple
 
 from glamour_spec import parse_runs
 
@@ -94,16 +95,21 @@ def success_rate(runs: List[dict], k: int) -> float:
     return min(ok, k) / k
 
 
-def run(
-    spec: bytes,
+def run_batch(
+    specs: List[Tuple[str, bytes]],
     forbidden_domain: str,
     runs: int,
     transfer_bytes: int,
     run_timeout_s: int,
+    proceed: Optional[Callable[[str, dict], bool]] = None,
     client=None,
-) -> dict:
-    """Runs the spec through OpenGFW runs times. Returns the per-run results
-    and the success rate; raises StageError when docker fails."""
+) -> Dict[str, dict]:
+    """Runs each (label, spec) through one OpenGFW middlebox, in order, runs
+    times each, each with its own server and client. The controls and the
+    candidate of one batch thus share the path. After each spec,
+    proceed(label, result) may stop the batch by returning False. Returns
+    each run spec's per-run results and success rate; raises StageError when
+    docker fails."""
     import docker
 
     try:
@@ -117,6 +123,7 @@ def run(
     uid = uuid.uuid4().hex[:12]
     config_dir = opengfw_config(forbidden_domain)
     containers = []
+    out = {}
     try:
         middlebox = client.containers.run(
             OPENGFW_IMAGE,
@@ -140,46 +147,49 @@ def run(
         containers.append(middlebox)
         mb_ip = _ip(middlebox)
 
-        archive = _tar({"spec.json": spec})
-        server = client.containers.create(
-            HARNESS_IMAGE,
-            name=f"qg-server-{uid}",
-            command=["glamour-loop", "server", "--spec", "/spec.json",
-                     "--listen", f"0.0.0.0:{SERVER_PORT}", "--sni", forbidden_domain],
-            network_mode="bridge",
-            labels={"org.circumvolve.quic-glamour": "server"},
-        )
-        containers.append(server)
-        server.put_archive("/", archive)
-        server.start()
-        srv_ip = _ip(server)
+        for i, (label, spec) in enumerate(specs):
+            archive = _tar({"spec.json": spec})
+            server = client.containers.create(
+                HARNESS_IMAGE,
+                name=f"qg-server-{uid}-{i}",
+                command=["glamour-loop", "server", "--spec", "/spec.json",
+                         "--listen", f"0.0.0.0:{SERVER_PORT}", "--sni", forbidden_domain],
+                network_mode="bridge",
+                labels={"org.circumvolve.quic-glamour": "server"},
+            )
+            containers.append(server)
+            server.put_archive("/", archive)
+            server.start()
+            srv_ip = _ip(server)
 
-        timeout = f"{run_timeout_s}s"
-        cl = client.containers.create(
-            HARNESS_IMAGE,
-            name=f"qg-client-{uid}",
-            command=[
-                "sh",
-                "-c",
-                f"ip route add {srv_ip}/32 via {mb_ip} && "
-                f"exec glamour-loop client --spec /spec.json --server {srv_ip}:{SERVER_PORT} "
-                f"--sni {forbidden_domain} --runs {runs} --bytes {transfer_bytes} --timeout {timeout}",
-            ],
-            cap_add=["NET_ADMIN"],
-            sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
-            network_mode="bridge",
-            labels={"org.circumvolve.quic-glamour": "client"},
-        )
-        containers.append(cl)
-        cl.put_archive("/", archive)
-        cl.start()
-        status = cl.wait(timeout=runs * (run_timeout_s + 5) + 30)
-        stdout = cl.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
-        stderr = cl.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
-        results = parse_runs(stdout)
-        if not results and status.get("StatusCode", 0) != 0:
-            raise StageError(f"the client container failed: {stderr.strip()[-2000:]}")
-        return {"runs": results, "success_rate": success_rate(results, runs), "stderr": stderr[-2000:]}
+            cl = client.containers.create(
+                HARNESS_IMAGE,
+                name=f"qg-client-{uid}-{i}",
+                command=[
+                    "sh",
+                    "-c",
+                    f"ip route add {srv_ip}/32 via {mb_ip} && "
+                    f"exec glamour-loop client --spec /spec.json --server {srv_ip}:{SERVER_PORT} "
+                    f"--sni {forbidden_domain} --runs {runs} --bytes {transfer_bytes} --timeout {run_timeout_s}s",
+                ],
+                cap_add=["NET_ADMIN"],
+                sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
+                network_mode="bridge",
+                labels={"org.circumvolve.quic-glamour": "client"},
+            )
+            containers.append(cl)
+            cl.put_archive("/", archive)
+            cl.start()
+            status = cl.wait(timeout=runs * (run_timeout_s + 5) + 30)
+            stdout = cl.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+            stderr = cl.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+            results = parse_runs(stdout)
+            if not results and status.get("StatusCode", 0) != 0:
+                raise StageError(f"{label}: the client container failed: {stderr.strip()[-2000:]}")
+            out[label] = {"runs": results, "success_rate": success_rate(results, runs), "stderr": stderr[-2000:]}
+            if proceed is not None and not proceed(label, out[label]):
+                break
+        return out
     except StageError:
         raise
     except Exception as e:
