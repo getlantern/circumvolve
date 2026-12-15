@@ -4,6 +4,17 @@ Safe calculation utilities for metrics containing mixed types
 
 from typing import Any, Dict, List, Optional
 
+# EVALUATION_FAILED marks the metrics the evaluator builds when an
+# evaluation raised or returned nothing usable; "timeout" marks one that
+# timed out.
+EVALUATION_FAILED = "evaluation_failed"
+
+
+def evaluation_failed(metrics: Dict[str, Any]) -> bool:
+    """Whether OpenEvolve marked these metrics as a failed or timed-out
+    evaluation, which never scored the program."""
+    return metrics.get("timeout") is True or metrics.get(EVALUATION_FAILED) is True
+
 
 def safe_numeric_average(metrics: Dict[str, Any]) -> float:
     """
@@ -85,19 +96,18 @@ def get_fitness_score(
     if not metrics:
         return 0.0
 
+    # A timed-out or failed evaluation never scored the program, whatever
+    # else its metrics hold. A numeric "error" metric an evaluator reports
+    # on success is an ordinary metric.
+    if evaluation_failed(metrics):
+        return 0.0
+
     # Always prefer combined_score if available
     if "combined_score" in metrics:
         try:
             return float(metrics["combined_score"])
         except (ValueError, TypeError):
             pass
-
-    # A timed-out evaluation never scored the program, and its boolean flag
-    # isn't fitness. The failed results the evaluator builds carry
-    # combined_score 0.0; a numeric "error" metric an evaluator reports on
-    # success is an ordinary metric.
-    if metrics.get("timeout") is True:
-        return 0.0
 
     # Otherwise, average only non-feature metrics
     feature_dimensions = feature_dimensions or []

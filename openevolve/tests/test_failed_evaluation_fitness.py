@@ -10,7 +10,9 @@ import unittest
 
 from openevolve.config import EvaluatorConfig
 from openevolve.evaluator import Evaluator
-from openevolve.utils.metrics_utils import get_fitness_score
+from unittest import mock
+
+from openevolve.utils.metrics_utils import EVALUATION_FAILED, get_fitness_score
 
 EVAL = """
 import time
@@ -22,9 +24,20 @@ def evaluate(program_path):
         time.sleep(5)
     if 'RAISE' in code:
         raise RuntimeError("boom")
-    if 'BADTYPE' in code:
+    if "SCORED" in code:
+        return {"combined_score": 0.5}
+    if "BADTYPE" in code:
         return 42
     return {"score": 0.5}
+
+def evaluate_stage1(program_path, program_id=None):
+    with open(program_path) as f:
+        code = f.read()
+    if "SLEEP" in code:
+        time.sleep(5)
+    if "RAISE" in code:
+        raise RuntimeError("boom")
+    return {"combined_score": 0.5, "stage1_passed": 1.0}
 """
 
 
@@ -38,13 +51,43 @@ class TestFailedEvaluationFitness(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.path)
 
-    def _metrics(self, code):
+    def _metrics(self, code, cascade=False, llm=False):
         config = EvaluatorConfig()
         config.timeout = 1
         config.max_retries = 0
-        config.cascade_evaluation = False
-        ev = Evaluator(config=config, evaluation_file=self.path, llm_ensemble=None, prompt_sampler=None)
-        return asyncio.run(ev.evaluate_program(code, "p"))
+        config.cascade_evaluation = cascade
+        config.cascade_thresholds = [0.0]
+        config.use_llm_feedback = llm
+        ev = Evaluator(config=config, evaluation_file=self.path,
+                       llm_ensemble=mock.MagicMock() if llm else None, prompt_sampler=None)
+        # An LLM that likes everything.
+        with mock.patch.object(Evaluator, "_llm_evaluate", mock.AsyncMock(return_value={"quality": 0.8})):
+            return asyncio.run(ev.evaluate_program(code, "p"))
+
+    def test_llm_feedback_cant_revive_a_failure(self):
+        for code, cascade in [("# SLEEP", False), ("# RAISE", False), ("# BADTYPE", False),
+                              ("# SLEEP", True), ("# RAISE", True)]:
+            m = self._metrics(code, cascade=cascade, llm=True)
+            self.assertEqual(m["combined_score"], 0.0, (code, cascade, m))
+            self.assertNotIn("llm_average", m, (code, cascade))
+            self.assertEqual(get_fitness_score(m, []), 0.0, (code, cascade))
+
+    def test_llm_feedback_still_blends_into_success(self):
+        m = self._metrics("# SCORED", llm=True)
+        self.assertAlmostEqual(m["combined_score"], 0.5 * 0.7 + 0.8 * 0.3)
+        m = self._metrics("# fine", cascade=True, llm=True)
+        self.assertAlmostEqual(m["combined_score"], 0.5 * 0.7 + 0.8 * 0.3)
+
+    def test_failure_flags_beat_combined_score(self):
+        self.assertEqual(get_fitness_score({"combined_score": 0.24, "timeout": True}, []), 0.0)
+        self.assertEqual(get_fitness_score({"combined_score": 0.24, EVALUATION_FAILED: True}, []), 0.0)
+        self.assertEqual(get_fitness_score({"combined_score": 0.24, "timeout": False}, []), 0.24)
+        self.assertEqual(get_fitness_score({"combined_score": 0.24, "error": 3.0}, []), 0.24)
+
+    def test_failures_are_marked(self):
+        for code, cascade in [("# RAISE", False), ("# BADTYPE", False), ("# RAISE", True)]:
+            self.assertIs(self._metrics(code, cascade=cascade)[EVALUATION_FAILED], True, (code, cascade))
+        self.assertNotIn(EVALUATION_FAILED, self._metrics("# fine"))
 
     def test_timeout_scores_zero(self):
         m = self._metrics("# SLEEP")

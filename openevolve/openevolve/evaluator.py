@@ -25,6 +25,7 @@ from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.format_utils import format_metrics_safe
+from openevolve.utils.metrics_utils import EVALUATION_FAILED, evaluation_failed
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +188,11 @@ class Evaluator:
 
                 # Add LLM feedback if configured
                 llm_eval_result = None
-                if self.config.use_llm_feedback and self.llm_ensemble:
+                if (
+                    self.config.use_llm_feedback
+                    and self.llm_ensemble
+                    and not evaluation_failed(eval_result.metrics)
+                ):
                     llm_result = await self._llm_evaluate(program_code, program_id=program_id)
                     llm_eval_result = self._process_evaluation_result(llm_result)
 
@@ -294,7 +299,7 @@ class Evaluator:
         logger.error(
             f"All evaluation attempts failed for program{program_id_str}. Last error: {str(last_exception)}"
         )
-        return {"combined_score": 0.0, "error": 0.0}
+        return {"combined_score": 0.0, "error": 0.0, EVALUATION_FAILED: True}
 
     def _process_evaluation_result(self, result: Any) -> EvaluationResult:
         """
@@ -315,7 +320,7 @@ class Evaluator:
         else:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")
-            return EvaluationResult(metrics={"combined_score": 0.0, "error": 0.0})
+            return EvaluationResult(metrics={"combined_score": 0.0, "error": 0.0, EVALUATION_FAILED: True})
 
     def get_pending_artifacts(self, program_id: str) -> Optional[Dict[str, Union[str, bytes]]]:
         """
@@ -420,7 +425,7 @@ class Evaluator:
                 # Capture stage 1 failure with enhanced context
                 error_context = self._create_cascade_error_context("stage1", e)
                 return EvaluationResult(
-                    metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0},
+                    metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0, EVALUATION_FAILED: True},
                     artifacts={
                         "stderr": str(e),
                         "traceback": traceback.format_exc(),
@@ -554,7 +559,7 @@ class Evaluator:
             # Return proper cascade failure result with enhanced context
             error_context = self._create_cascade_error_context("cascade_setup", e)
             return EvaluationResult(
-                metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0},
+                metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0, EVALUATION_FAILED: True},
                 artifacts={
                     "stderr": str(e),
                     "traceback": traceback.format_exc(),
