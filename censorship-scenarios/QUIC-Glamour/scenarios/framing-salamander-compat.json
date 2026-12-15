@@ -1,0 +1,23 @@
+{
+  "shaping": 1,
+  "key": {
+    "kdf": "raw"
+  },
+  "framing": {
+    "stages": [
+      {
+        "header": [
+          {
+            "name": "salt",
+            "bytes": 8,
+            "kind": "random"
+          }
+        ]
+      },
+      {
+        "cipher": "blake2b256-xor",
+        "salt": "salt"
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "shaping": 1,
+  "name": "builtin-pre-initial-junk",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.datagram", "dir": "out", "where": {"flow_start": true}},
+      "do": [
+        {"inject": {"count": 1, "size": {"uniform": [8, 64]}, "content": {"random": {}}, "set": [{"byte": 0, "or": 128}]}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

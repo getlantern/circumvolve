@@ -1,0 +1,122 @@
+{
+  "shaping": 1,
+  "key": {
+    "kdf": "sha256-prefix",
+    "info": "warren/utpshape/v1 "
+  },
+  "outer": "utp",
+  "framing": {
+    "stages": [
+      {
+        "header": [
+          {
+            "name": "type",
+            "bits": 4,
+            "kind": "message"
+          },
+          {
+            "name": "ver",
+            "bits": 4,
+            "kind": "const",
+            "value": 1
+          },
+          {
+            "name": "ext",
+            "bytes": 1,
+            "kind": "const",
+            "value": 0
+          },
+          {
+            "name": "conn_id",
+            "bytes": 2,
+            "kind": "conn_id"
+          },
+          {
+            "name": "ts",
+            "bytes": 4,
+            "kind": "timestamp",
+            "unit": "us",
+            "epoch": "engine_start"
+          },
+          {
+            "name": "ts_diff",
+            "bytes": 4,
+            "kind": "echo_delta",
+            "of": "ts"
+          },
+          {
+            "name": "wnd",
+            "bytes": 4,
+            "kind": "const",
+            "value": 1048576
+          },
+          {
+            "name": "seq",
+            "bytes": 2,
+            "kind": "counter",
+            "start": "random",
+            "advance": "on_send"
+          },
+          {
+            "name": "ack",
+            "bytes": 2,
+            "kind": "echo",
+            "of": "seq"
+          }
+        ],
+        "messages": {
+          "data": {
+            "value": 0,
+            "payload": true
+          },
+          "state": {
+            "value": 2,
+            "payload": false
+          },
+          "syn": {
+            "value": 4,
+            "payload": false,
+            "conn_id": "recv"
+          }
+        },
+        "conn_id": {
+          "initiator_recv": "random",
+          "send": "recv+1",
+          "responder_send": "peer_conn_id"
+        },
+        "handshake": {
+          "initiator": [
+            {
+              "send": "syn",
+              "before": "first_data"
+            }
+          ],
+          "responder": [
+            {
+              "on": "syn",
+              "reply": "state"
+            }
+          ],
+          "adopt_on": "data"
+        },
+        "unauthenticated_replies": "mimic"
+      },
+      {
+        "cipher": "aes-256-ctr",
+        "iv": {
+          "header_bytes": [
+            [
+              2,
+              12
+            ],
+            [
+              16,
+              18
+            ]
+          ],
+          "block_counter": 4
+        }
+      }
+    ]
+  }
+}

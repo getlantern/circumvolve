@@ -1,0 +1,14 @@
+{
+  "shaping": 1,
+  "name": "cv-reserved-bits",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out", "where": {"carries": "client_hello"}},
+      "do": [
+        {"tamper": {"field": "header.reserved_bits", "value": 3}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

@@ -1,0 +1,193 @@
+"""The offline OpenGFW stage: transfers through OpenGFW in docker.
+
+Three containers on docker's bridge network:
+- the middlebox, QUIC-SNI-Blocking's OpenGFW image and config, with the
+  scenario's forbidden domain in its QUIC SNI rule;
+- a glamour-loop server running the candidate spec, normalizer included;
+- a glamour-loop client running the spec k times, with a host route that
+  sends its traffic to the server through the middlebox.
+
+The result feeds G4a's separate, non-deployable archive (§19.3): OpenGFW is
+not a real censor, and nothing scored here is deployed or seeds a live
+search without being scored live.
+"""
+
+import io
+import logging
+import os
+import shutil
+import tarfile
+import tempfile
+import uuid
+from typing import List
+
+from glamour_spec import parse_runs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OPENGFW_SETUP = os.path.join(HERE, "..", "QUIC-SNI-Blocking", "evaluator_setup", "opengfw")
+HARNESS_SETUP = os.path.join(HERE, "evaluator_setup", "harness")
+OPENGFW_IMAGE = "opengfw:latest"
+HARNESS_IMAGE = "quic-glamour-harness:latest"
+SERVER_PORT = 4433
+
+logger = logging.getLogger(__name__)
+
+
+class StageError(Exception):
+    """The stage couldn't run: docker, an image or a container failed."""
+
+
+def opengfw_config(forbidden_domain: str) -> str:
+    """A copy of the OpenGFW config whose rule blocks forbidden_domain."""
+    src = os.path.join(OPENGFW_SETUP, "config")
+    dst = tempfile.mkdtemp(prefix="quic-glamour-opengfw-")
+    shutil.copy2(os.path.join(src, "config.toml"), os.path.join(dst, "config.toml"))
+    with open(os.path.join(src, "rules.yaml"), encoding="utf-8") as f:
+        rules = f.read()
+    with open(os.path.join(dst, "rules.yaml"), "w", encoding="utf-8") as f:
+        f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain))
+    return dst
+
+
+def ensure_images(client) -> None:
+    """Builds the images a run needs when they're missing. The harness
+    image needs the linux glamour-loop binary that build.sh puts in
+    evaluator_setup/harness."""
+    import docker
+
+    for tag, context, dockerfile in (
+        (OPENGFW_IMAGE, OPENGFW_SETUP, "Dockerfile.opengfw"),
+        (HARNESS_IMAGE, HARNESS_SETUP, "Dockerfile.harness"),
+    ):
+        try:
+            client.images.get(tag)
+            continue
+        except docker.errors.ImageNotFound:
+            pass
+        if tag == HARNESS_IMAGE and not os.path.exists(os.path.join(HARNESS_SETUP, "glamour-loop")):
+            raise StageError("no linux glamour-loop binary in evaluator_setup/harness; run build.sh")
+        client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True)
+
+
+def _tar(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _ip(container) -> str:
+    container.reload()
+    return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+
+
+def success_rate(runs: List[dict], k: int) -> float:
+    """Runs that came back byte for byte over the runs asked for: a run
+    that never reported counts as a failure."""
+    if k <= 0:
+        return 0.0
+    ok = sum(1 for r in runs if r.get("stage") == "done" and r.get("byte_exact"))
+    return min(ok, k) / k
+
+
+def run(
+    spec: bytes,
+    forbidden_domain: str,
+    runs: int,
+    transfer_bytes: int,
+    run_timeout_s: int,
+    client=None,
+) -> dict:
+    """Runs the spec through OpenGFW runs times. Returns the per-run results
+    and the success rate; raises StageError when docker fails."""
+    import docker
+
+    try:
+        client = client or docker.from_env()
+        ensure_images(client)
+    except StageError:
+        raise
+    except Exception as e:
+        raise StageError(f"docker: {e}") from e
+
+    uid = uuid.uuid4().hex[:12]
+    config_dir = opengfw_config(forbidden_domain)
+    containers = []
+    try:
+        middlebox = client.containers.run(
+            OPENGFW_IMAGE,
+            name=f"qg-middlebox-{uid}",
+            command=[
+                "sh",
+                "-c",
+                "iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE && "
+                "iptables -A OUTPUT -p icmp --icmp-type redirect -j DROP && "
+                "exec opengfw -c /etc/opengfw/config.toml /etc/opengfw/rules.yaml",
+            ],
+            detach=True,
+            cap_add=["NET_ADMIN", "SYS_ADMIN"],
+            sysctls={
+                "net.ipv4.ip_forward": "1",
+            },
+            volumes={config_dir: {"bind": "/etc/opengfw", "mode": "ro"}},
+            network_mode="bridge",
+            labels={"org.circumvolve.quic-glamour": "middlebox"},
+        )
+        containers.append(middlebox)
+        mb_ip = _ip(middlebox)
+
+        archive = _tar({"spec.json": spec})
+        server = client.containers.create(
+            HARNESS_IMAGE,
+            name=f"qg-server-{uid}",
+            command=["glamour-loop", "server", "--spec", "/spec.json",
+                     "--listen", f"0.0.0.0:{SERVER_PORT}", "--sni", forbidden_domain],
+            network_mode="bridge",
+            labels={"org.circumvolve.quic-glamour": "server"},
+        )
+        containers.append(server)
+        server.put_archive("/", archive)
+        server.start()
+        srv_ip = _ip(server)
+
+        timeout = f"{run_timeout_s}s"
+        cl = client.containers.create(
+            HARNESS_IMAGE,
+            name=f"qg-client-{uid}",
+            command=[
+                "sh",
+                "-c",
+                f"ip route add {srv_ip}/32 via {mb_ip} && "
+                f"exec glamour-loop client --spec /spec.json --server {srv_ip}:{SERVER_PORT} "
+                f"--sni {forbidden_domain} --runs {runs} --bytes {transfer_bytes} --timeout {timeout}",
+            ],
+            cap_add=["NET_ADMIN"],
+            sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
+            network_mode="bridge",
+            labels={"org.circumvolve.quic-glamour": "client"},
+        )
+        containers.append(cl)
+        cl.put_archive("/", archive)
+        cl.start()
+        status = cl.wait(timeout=runs * (run_timeout_s + 5) + 30)
+        stdout = cl.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+        stderr = cl.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+        results = parse_runs(stdout)
+        if not results and status.get("StatusCode", 0) != 0:
+            raise StageError(f"the client container failed: {stderr.strip()[-2000:]}")
+        return {"runs": results, "success_rate": success_rate(results, runs), "stderr": stderr[-2000:]}
+    except StageError:
+        raise
+    except Exception as e:
+        raise StageError(f"docker: {e}") from e
+    finally:
+        for c in reversed(containers):
+            try:
+                c.remove(force=True)
+            except Exception as e:
+                logger.warning("removing %s: %s", getattr(c, "name", c), e)
+        shutil.rmtree(config_dir, ignore_errors=True)

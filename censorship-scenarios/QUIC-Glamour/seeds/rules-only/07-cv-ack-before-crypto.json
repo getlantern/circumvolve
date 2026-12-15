@@ -1,0 +1,14 @@
+{
+  "shaping": 1,
+  "name": "cv-ack-before-crypto",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out", "where": {"carries": "client_hello"}},
+      "do": [
+        {"insert": {"frame": "ack", "largest": {"uniform": [65536, 16777215]}, "at": "before_crypto"}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

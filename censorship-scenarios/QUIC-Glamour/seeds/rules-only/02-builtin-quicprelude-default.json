@@ -1,0 +1,14 @@
+{
+  "shaping": 1,
+  "name": "builtin-quicprelude-default",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.datagram", "dir": "out", "where": {"client_hello": true}},
+      "do": [
+        {"inject": {"count": 1, "size": "match_next", "size_fallback": 1280, "content": {"quic_invalid_initial": {"version": "reserved_random", "dcid_len": 8, "scid_len": 8}}}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

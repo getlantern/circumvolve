@@ -1,0 +1,106 @@
+{
+  "shaping": 1,
+  "name": "builtin-webrtc-dtls",
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "glamour/webrtc-dtls"
+  },
+  "outer": "dtls",
+  "framing": {
+    "stages": [
+      {
+        "pad": {
+          "wire_size": {
+            "choice": [
+              [
+                0,
+                6
+              ],
+              [
+                1100,
+                3
+              ],
+              [
+                1200,
+                1
+              ]
+            ]
+          },
+          "fill": "random",
+          "length_field": "pad_len",
+          "after": "header"
+        },
+        "header": [
+          {
+            "name": "pad_len",
+            "bytes": 2,
+            "kind": "length",
+            "of": "padding"
+          }
+        ]
+      },
+      {
+        "header": [
+          {
+            "name": "ctype",
+            "bytes": 1,
+            "kind": "const",
+            "value": 23
+          },
+          {
+            "name": "version",
+            "bytes": 2,
+            "kind": "const",
+            "value": 65277
+          },
+          {
+            "name": "epoch",
+            "bytes": 2,
+            "kind": "const",
+            "value": 1
+          },
+          {
+            "name": "seq",
+            "bytes": 6,
+            "kind": "counter",
+            "start": "random",
+            "advance": "on_send"
+          },
+          {
+            "name": "len",
+            "bytes": 2,
+            "kind": "length",
+            "of": "payload"
+          }
+        ]
+      },
+      {
+        "cipher": "aes-256-ctr",
+        "iv": {
+          "header_bytes": [
+            3,
+            11
+          ],
+          "pad": "key",
+          "block_counter": 4
+        }
+      }
+    ]
+  },
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.datagram", "dir": "out", "where": {"flow_start": true}},
+      "do": [
+        {"inject": {"count": {"uniform": [1, 2]}, "gap_ms": {"uniform": [5, 30]}, "content": {"stun_binding_request": {}}}}
+      ]
+    },
+    {
+      "on": {"periodic_ms": {"uniform": [15000, 25000]}, "while_active_ms": 60000},
+      "do": [
+        {"inject": {"count": 1, "content": {"stun_binding_request": {}}}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

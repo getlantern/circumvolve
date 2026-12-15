@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Writes the OpenEvolve config for one QUIC-Glamour search.
+
+The system message is generated (glamour DESIGN.md §19.2): it embeds
+`glamour vocab --level N`, the scenario's base, the scenario country's
+censor model (censors/<country>.md, from §4.7's table) and, when asked,
+the seeds' own results. The hand-written fuzzing hints of QUIC-SNI-Blocking
+are gone: the vocabulary comes from the build, so it grows without prompt
+edits. The config also lists the scenario's seeds, one per island, and a
+fresh run ID that scopes the evaluator's result cache.
+"""
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from families import NUM_FAMILIES  # noqa: E402
+
+FITNESS = {
+    "opengfw": (
+        "Its fitness is the share of {runs} such transfers that also pass OpenGFW in docker, an open-source "
+        "censor that decrypts QUIC v1 Initials and blocks flows whose SNI ends in the forbidden domain. OpenGFW "
+        "stands in offline for the censor below; it is not that censor, and nothing it scores is deployed."
+    ),
+    "loopback": "This run has no censor: a candidate that passes loopback scores 1. It tests the pipeline only.",
+}
+
+
+def seed_paths(scenario: str) -> list:
+    paths = sorted(glob.glob(os.path.join(HERE, "seeds", scenario, "*.json")))
+    if not paths:
+        raise SystemExit(f"no seeds for scenario {scenario!r}")
+    return paths
+
+
+def vocab(glamour_bin: str, level: int) -> str:
+    """The schema without whitespace: indented, it is over twice the size."""
+    out = subprocess.run([glamour_bin, "vocab", "--level", str(level)], capture_output=True, text=True, check=True)
+    return json.dumps(json.loads(out.stdout), separators=(",", ":"))
+
+
+def seeds_section(results: list) -> str:
+    """The seeds' results as a short table, or nothing."""
+    if not results:
+        return ""
+    lines = ["## The seeds' results", "", "| seed | score | success rate | family | stage | error |", "|---|---|---|---|---|---|"]
+    for r in results:
+        err = (r.get("error") or "").replace("|", "/").replace("\n", " ")[:120]
+        lines.append(f"| {r['seed']} | {r['score']:.3f} | {r['success_rate']:.2f} | {r['family']} | {r['stage']} | {err} |")
+    return "\n".join(lines) + "\n"
+
+
+def score_seeds(paths: list, settings) -> list:
+    import evaluator
+
+    out = []
+    for p in paths:
+        res = evaluator.evaluate(p, settings)
+        out.append({
+            "seed": os.path.splitext(os.path.basename(p))[0],
+            "score": res.metrics.get("combined_score", 0.0),
+            "success_rate": res.metrics.get("success_rate", 0.0),
+            "family": res.artifacts.get("family", ""),
+            "stage": res.artifacts.get("stage", ""),
+            "error": res.artifacts.get("error", ""),
+        })
+    return out
+
+
+def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md: str) -> str:
+    with open(os.path.join(HERE, "prompt_template.md"), encoding="utf-8") as f:
+        t = f.read()
+    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("opengfw_runs", 3))
+    for k, v in {
+        "{scenario}": sc["scenario"],
+        "{base}": json.dumps(base, indent=2),
+        "{max_level}": str(sc["max_level"]),
+        "{transfer_kb}": str(round(sc.get("transfer_bytes", 65536) / 1024)),
+        "{fitness}": fitness,
+        "{censor}": censor.strip(),
+        "{seeds}": seeds_md,
+        "{vocab}": vocab_json,
+    }.items():
+        t = t.replace(k, v)
+    return t
+
+
+def build(args) -> tuple:
+    with open(os.path.join(HERE, "config.yaml"), encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    sc = cfg["scenario_config"]
+    sc.update(scenario=args.scenario, country=args.country, max_level=args.max_level, fitness=args.fitness,
+              run_id=args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}")
+    if args.fitness not in FITNESS:
+        raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")
+    with open(os.path.join(HERE, "scenarios", args.scenario + ".json"), encoding="utf-8") as f:
+        base = json.load(f)
+    with open(os.path.join(HERE, "censors", args.country + ".md"), encoding="utf-8") as f:
+        censor = f.read()
+    paths = seed_paths(args.scenario)
+    if len(paths) > cfg["database"]["num_islands"]:
+        raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
+    glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
+
+    results = []
+    if args.seed_results:
+        with open(args.seed_results, encoding="utf-8") as f:
+            results = json.load(f)
+    elif args.score_seeds:
+        import evaluator
+
+        settings = evaluator.Settings(**{k: v for k, v in sc.items() if k != "weights" and hasattr(evaluator.Settings, k)})
+        results = score_seeds(paths, settings)
+
+    cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))
+    cfg["database"]["seed_programs_paths"] = paths
+    cfg["database"]["feature_bins"]["family"] = NUM_FAMILIES
+    cfg["database"]["feature_bounds"]["family"] = [0, NUM_FAMILIES]
+    return cfg, paths[0], results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Write the OpenEvolve config for one QUIC-Glamour search")
+    ap.add_argument("--scenario", default="rules-only", help="a base in scenarios/")
+    ap.add_argument("--country", default="cn", help="a censor model in censors/")
+    ap.add_argument("--max-level", type=int, default=6, help="the target clients' glamour level")
+    ap.add_argument("--fitness", default="opengfw", help="opengfw, or loopback to test the pipeline")
+    ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
+    ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")
+    ap.add_argument("--seed-results", help="a JSON list of seed results from an earlier --score-seeds")
+    ap.add_argument("--out", required=True, help="directory for config.yaml and seed_results.json")
+    args = ap.parse_args(argv)
+    cfg, initial, results = build(args)
+    os.makedirs(args.out, exist_ok=True)
+    path = os.path.join(args.out, "config.yaml")
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, width=1000)
+    if results:
+        with open(os.path.join(args.out, "seed_results.json"), "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2)
+    print(json.dumps({"config": path, "initial_program": initial, "run_id": cfg["scenario_config"]["run_id"]}))
+
+
+if __name__ == "__main__":
+    main()

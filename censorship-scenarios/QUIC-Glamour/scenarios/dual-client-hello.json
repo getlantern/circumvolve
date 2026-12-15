@@ -1,0 +1,12 @@
+{
+  "shaping": 1,
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "dual-client-hello"
+  },
+  "transport": {
+    "tls": {
+      "sni": "none"
+    }
+  }
+}

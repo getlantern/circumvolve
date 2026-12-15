@@ -1,0 +1,12 @@
+{
+  "shaping": 1,
+  "name": "cv-punycode-keyword",
+  "transport": {
+    "tls": {
+      "sni": "punycode_keyword"
+    }
+  },
+# EVOLVE-BLOCK-START
+  "rules": []
+# EVOLVE-BLOCK-END
+}
