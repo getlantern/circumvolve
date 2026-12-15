@@ -172,7 +172,7 @@ def settings(tmp_path, run="run", **kw):
 
 def test_snapshot_freezes_the_run(tmp_path, fake_images):
     s = settings(tmp_path, scenario="punycode-hex")
-    snap = snapshot.ensure(s, freeze_images=True)
+    snap = snapshot.ensure(s)
     assert snap.dir == str(tmp_path / "run" / "snapshot")
     with open(snap.glamour, "rb") as f:
         assert f.read() == b"glamour"
@@ -280,14 +280,108 @@ def test_a_new_run_scores_again(tmp_path):
     assert len(batch.batches) == 2
 
 
-def test_snapshot_needs_no_docker(tmp_path, fake_images):
-    fake_images.side_effect = opengfw.StageError("no daemon")
-    snap = snapshot.ensure(settings(tmp_path))
-    assert snap.manifest()["images"] is None
-    with pytest.raises(opengfw.StageError):
-        snap.images()
+def test_interrupted_creation_publishes_nothing(tmp_path, fake_images):
+    # Killed while freezing the image IDs, the last step: no snapshot, no
+    # temporary left, and the next attempt publishes a complete manifest.
+    fake_images.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        snapshot.ensure(settings(tmp_path))
+    assert sorted(os.listdir(tmp_path / "run")) == ["snapshot.lock"]
+    with pytest.raises(snapshot.NoRun):
+        snapshot.open_run(str(tmp_path / "run"))
     fake_images.side_effect = None
-    assert snap.images() == IMAGES and snap.manifest()["images"] == IMAGES
+    snap = snapshot.ensure(settings(tmp_path))
+    assert snap.manifest()["images"] == IMAGES == snap.images()
+    assert not os.path.exists(os.path.join(snap.dir, "images.json"))
+    # And the run, once made, never asks docker again.
+    fake_images.side_effect = opengfw.StageError("no daemon")
+    assert snapshot.open_run(snap.run_dir).images() == IMAGES
+
+
+def test_a_loopback_run_freezes_no_images(tmp_path, fake_images):
+    snap = snapshot.ensure(settings(tmp_path, fitness="loopback"))
+    assert snap.manifest()["images"] is None and not fake_images.called
+    with pytest.raises(opengfw.StageError, match="froze no docker images"):
+        snap.images()
+
+
+def test_create_refuses_an_existing_run(tmp_path):
+    s = settings(tmp_path)
+    first = snapshot.create(s, freeze_images=False)
+    with pytest.raises(snapshot.RunExists):
+        snapshot.create(settings(tmp_path, scenario="punycode-hex"), freeze_images=False)
+    assert snapshot.open_run(first.run_dir).manifest() == first.manifest()
+
+
+def test_concurrent_first_evaluations_share_one_baseline(tmp_path):
+    import threading
+    import time
+
+    snapshot.ensure(settings(tmp_path))
+    measured = []
+
+    def measure():
+        measured.append(1)
+        time.sleep(0.2)
+        return {"wire_bytes": 100_000.0 + len(measured)}
+
+    snap = snapshot.open_run(str(tmp_path / "run"))
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(snapshot.open_run(snap.run_dir).baseline(measure)))
+               for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(measured) == 1 and got == [100_001.0] * 8
+    with open(os.path.join(snap.dir, "baseline.json")) as f:
+        assert json.load(f)["wire_bytes"] == 100_001.0
+
+
+def test_baseline_is_measured_once_per_run(tmp_path):
+    fake = Fake()
+    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+        evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
+    empties = fake.empties
+    assert empties == 3
+
+
+def test_evaluator_needs_a_run(tmp_path, monkeypatch):
+    monkeypatch.delenv(evaluator.RUN_ENV, raising=False)
+    r = evaluator.evaluate(candidate(tmp_path))
+    assert r.artifacts["stage"] == "void" and "no run" in r.artifacts["error"] and r.metrics["combined_score"] == 0
+    monkeypatch.setenv(evaluator.RUN_ENV, str(tmp_path / "gone"))
+    r = evaluator.evaluate(candidate(tmp_path))
+    assert r.artifacts["stage"] == "void" and "no run snapshot" in r.artifacts["error"]
+
+
+def test_only_a_runs_code_copy_adopts_its_run(tmp_path, monkeypatch):
+    monkeypatch.delenv(evaluator.RUN_ENV, raising=False)
+    snapshot.ensure(settings(tmp_path))
+    # An evaluator beside a run, but not in its code/, isn't that run's.
+    (tmp_path / "run" / "elsewhere").mkdir()
+    monkeypatch.setattr(evaluator, "HERE", str(tmp_path / "run" / "elsewhere"))
+    with pytest.raises(snapshot.NoRun):
+        evaluator.launch_run()
+    monkeypatch.setattr(evaluator, "HERE", str(tmp_path / "run" / "code"))
+    assert evaluator.launch_run() == str(tmp_path / "run")
+
+
+def test_evaluator_reads_only_the_runs_settings(tmp_path, monkeypatch):
+    snapshot.ensure(settings(tmp_path, fitness="loopback"))
+    # The live YAML says something else, or is gone: it doesn't matter.
+    bad = tmp_path / "live.yaml"
+    bad.write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n  transfer_bytes: 1\n")
+    monkeypatch.setenv("QUIC_GLAMOUR_CONFIG", str(bad))
+    monkeypatch.setenv(evaluator.RUN_ENV, str(tmp_path / "run"))
+    with mock.patch("subprocess.run", Fake(cand_wire=100_000)), mock.patch.object(opengfw, "run_batch") as og:
+        r = evaluator.evaluate(candidate(tmp_path))
+    assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 1.0 and not og.called
+    bad.unlink()
+    with mock.patch("subprocess.run", Fake(cand_wire=100_000)):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES))
+    assert r.artifacts["stage"] == "loopback"
 
 
 # The cache.
@@ -361,7 +455,7 @@ class Fake:
 
     def __init__(self, check=CHECK_OK, cand_wire=110_000, base_wire=100_000, cand_stage="done"):
         self.check, self.cand_wire, self.base_wire, self.cand_stage = check, cand_wire, base_wire, cand_stage
-        self.calls = []
+        self.calls, self.empties = [], 0
 
     def __call__(self, argv, **kw):
         self.calls.append(argv)
@@ -382,6 +476,7 @@ class Fake:
         with open(argv[argv.index("--spec") + 1]) as f:
             empty = json.load(f) == {"shaping": 1}
         if empty:
+            self.empties += 1
             r = loop_run(self.base_wire)
         else:
             stages = self.cand_stage if isinstance(self.cand_stage, list) else [self.cand_stage]
@@ -528,13 +623,21 @@ def test_infra_stage_in_a_batch_is_void(tmp_path, label, stage):
 
 
 def test_loopback_needs_no_docker(tmp_path, fake_images):
+    snapshot.ensure(settings(tmp_path))
+    # Docker goes down after the run froze its images.
     fake_images.side_effect = opengfw.StageError("no daemon")
-    with mock.patch("subprocess.run", Fake(cand_stage="handshake")), mock.patch.object(opengfw, "run_batch") as og:
+    down = mock.Mock(side_effect=opengfw.StageError("docker: no daemon"))
+    with mock.patch("subprocess.run", Fake(cand_stage="handshake")), mock.patch.object(opengfw, "run_batch", down):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0 and not og.called
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch") as og:
+    assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0 and not down.called
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", down):
         r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
-    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"] and not og.called
+    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"]
+    # A loopback run needs docker at no point, creation included.
+    with mock.patch("subprocess.run", Fake(cand_wire=100_000)):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke", fitness="loopback"))
+    assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 1.0
+    assert snapshot.open_run(str(tmp_path / "smoke")).manifest()["images"] is None
 
 
 @pytest.mark.parametrize("negative, why", [
@@ -747,6 +850,74 @@ def test_run_dirs_are_unique(tmp_path):
     assert len(dirs) == 20 and all(os.path.isdir(d) for d in dirs)
 
 
+def test_launch_uses_only_the_run(tmp_path, monkeypatch):
+    import run_search
+
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "config.yaml").write_text(f"database:\n  seed_programs_paths: [{out}/seeds/00-empty.json]\n")
+    monkeypatch.setenv("QUIC_GLAMOUR_CONFIG", "/checkout/config.yaml")
+    cmd, env = run_search.launch(str(out), 5)
+    assert cmd[2] == f"{out}/seeds/00-empty.json" and cmd[3] == f"{out}/code/evaluator.py"
+    assert cmd[cmd.index("--config") + 1] == f"{out}/config.yaml" and cmd[-2:] == ["--iterations", "5"]
+    assert env[evaluator.RUN_ENV] == str(out) and "QUIC_GLAMOUR_CONFIG" not in env
+
+
+def _checkout_copy(tmp_path):
+    """A copy of this scenario's checkout, to edit during a run."""
+    import shutil
+
+    root = tmp_path / "censorship-scenarios"
+    co = root / "QUIC-Glamour"
+    shutil.copytree(HERE, co, ignore=shutil.ignore_patterns("runs", "cache", "harness", "tests", "__pycache__",
+                                                           "evaluator_setup", ".pytest_cache"))
+    os.symlink(os.path.join(HERE, "..", "QUIC-SNI-Blocking"), root / "QUIC-SNI-Blocking")
+    return co
+
+
+@built
+def test_a_run_is_its_directory(tmp_path):
+    co = _checkout_copy(tmp_path)
+    out = tmp_path / "run"
+    env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH", evaluator.RUN_ENV)}
+    py = sys.executable
+    subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "loopback"],
+                   check=True, capture_output=True, env=env)
+    manifest = (out / "snapshot" / "manifest.json").read_text()
+    seed = out / "seeds" / "04-builtin-initial-decoy.json"
+    seed_bytes = seed.read_bytes()
+    assert sorted(os.listdir(out / "code")) == sorted(make_config.CODE)
+    import yaml
+
+    cfg = yaml.safe_load((out / "config.yaml").read_text())
+    assert all(p.startswith(str(out / "seeds")) for p in cfg["database"]["seed_programs_paths"])
+    assert cfg["scenario_config"]["run_dir"] == str(out)
+
+    # The checkout changes mid-run: its config, its seeds, its evaluator.
+    (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n")
+    (co / "seeds" / "rules-only" / "04-builtin-initial-decoy.json").write_text("not json")
+    (co / "evaluator.py").write_text("def evaluate(p):\n    raise SystemExit('the checkout evaluator ran')\n")
+
+    # A second make_config doesn't reuse the run.
+    again = subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "opengfw"],
+                           capture_output=True, text=True, env=env)
+    assert again.returncode != 0 and "isn't empty" in again.stderr
+    assert (out / "snapshot" / "manifest.json").read_text() == manifest
+    assert yaml.safe_load((out / "config.yaml").read_text()) == cfg
+
+    # The run's evaluator, as OpenEvolve loads it, from elsewhere, finds its
+    # run by its own place and scores with the run's settings and seeds.
+    code = ("import json, sys, importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('evaluator', {str(out / 'code' / 'evaluator.py')!r})\n"
+            "m = importlib.util.module_from_spec(spec); sys.modules['evaluator'] = m; spec.loader.exec_module(m)\n"
+            f"r = m.evaluate({str(seed)!r})\n"
+            "print(json.dumps({'metrics': r.metrics, 'artifacts': r.artifacts}))\n")
+    p = subprocess.run([py, "-c", code], capture_output=True, text=True, env=env, cwd=str(tmp_path), check=True)
+    r = json.loads(p.stdout.strip().splitlines()[-1])
+    assert r["artifacts"]["stage"] == "loopback" and r["metrics"]["combined_score"] > 0.9, r
+    assert seed.read_bytes() == seed_bytes
+
+
 def test_load_settings(tmp_path):
     p = tmp_path / "c.yaml"
     p.write_text("scenario_config:\n  scenario: punycode-hex\n  max_level: '4'\n  weights: {note_penalty: 0.2}\n")
@@ -774,10 +945,11 @@ def test_render_config_has_the_domain(tmp_path):
     assert (tmp_path / "cfg" / "config.toml").exists()
 
 
-def docker_client(client_logs, ips, exit_code=1, stopped=()):
+def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True):
     """A mock docker client: run makes the middlebox, create the servers
-    and clients, each with the next IP; clients print client_logs in turn
-    and exit with exit_code; the kinds in stopped have stopped running."""
+    and clients, each with the next IP; servers print their ready line
+    unless ready is False; clients print client_logs in turn and exit with
+    exit_code; the kinds in stopped have stopped running."""
     client = mock.MagicMock()
     made = []
     ip = iter(ips)
@@ -788,6 +960,9 @@ def docker_client(client_logs, ips, exit_code=1, stopped=()):
         c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": next(ip)}}}}
         c.kind = kind
         c.status = "exited" if kind in stopped else "running"
+        if kind == "server":
+            line = b"ready 0.0.0.0:4433\n" if ready else b""
+            c.logs.side_effect = lambda stdout, stderr: line if stdout else b"bind: address in use"
         if kind == "client":
             out = next(logs)
             c.wait.return_value = {"StatusCode": exit_code}
@@ -863,6 +1038,50 @@ def test_opengfw_batch_accepts_normal_exits():
     for code in (0, 1):
         client, _ = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], exit_code=code)
         assert batch(client, [("a", b"{}")], 2)["a"]["success_rate"] == 0.5
+
+
+def test_clients_wait_for_their_server():
+    # Each client is created only after its server printed its ready line.
+    logs = [TWO, TWO]
+    client, made = docker_client(logs, ["10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"])
+    order = []
+    create = client.containers.create.side_effect
+
+    def tracked(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "server":
+            logs_fn = c.logs.side_effect
+
+            def server_logs(stdout, stderr):
+                if stdout:
+                    order.append("ready-check")
+                return logs_fn(stdout, stderr)
+
+            c.logs.side_effect = server_logs
+        else:
+            order.append("client")
+        return c
+
+    client.containers.create.side_effect = tracked
+    batch(client, [("a", b"{}"), ("b", b"{}")], 2)
+    assert order == ["ready-check", "client", "ready-check", "client"]
+
+
+@pytest.mark.parametrize("stopped", [(), ("server",)])
+def test_a_server_that_never_gets_ready_is_the_stage_failing(stopped):
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], ready=False, stopped=stopped)
+    # A server that exited fails at once; one still starting, at the bound.
+    bound = 30 if stopped else 0.3
+    start = time.monotonic()
+    with mock.patch.object(opengfw, "READY_TIMEOUT_S", bound), \
+            pytest.raises(opengfw.StageError, match="server never got ready.*address in use"):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 5
+    assert [c.kind for c in made] == ["middlebox", "server"], "no client starts"
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
 
 
 def test_image_ids():

@@ -6,19 +6,20 @@ tool identities in its keys: a result holds for the run it was made in,
 and a new run scores every candidate again.
 
 <run_dir>/snapshot/
-  settings.json        the run's scenario_config
+  settings.json        the run's scenario_config, its only settings
   bin/glamour          the glamour CLI the run compiles with
   bin/glamour-loop     the harness the run's loopback stage runs
   scenario.json        the scenario's base
   positive_control.json  the known-good spec's bytes, markers stripped
   opengfw/             OpenGFW's TOML config and its rules for the domain
-  images.json          the OpenGFW and harness image IDs, by tag
   manifest.json        the SHA-256 of every file, and the image IDs
+  baseline.json        the empty spec's loopback wire bytes, measured once
 
-images.json is frozen apart, on the first OpenGFW batch unless
-run_search.py froze it at start, so a run of the loopback stage needs no
-docker. Both steps run under a lock on <run_dir>/snapshot.lock, so
-parallel evaluations at run start create one snapshot.
+The snapshot is built in a temporary directory, image IDs included for an
+OpenGFW run, and renamed into place with its manifest complete, under a
+lock on <run_dir>/snapshot.lock: an interrupted build publishes nothing,
+and parallel evaluations at run start create one snapshot. The baseline
+is measured on first use, once, under the same lock.
 """
 
 import fcntl
@@ -31,12 +32,20 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Dict
+from typing import Callable, Dict
 
 import glamour_spec as gs
 import opengfw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class RunExists(Exception):
+    """A new run's directory already holds a run."""
+
+
+class NoRun(Exception):
+    """There is no snapshot where a run should be."""
 
 
 def run_dir(s) -> str:
@@ -63,11 +72,23 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _write_json(path: str, value) -> None:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
 class Snapshot:
-    def __init__(self, directory: str, settings):
+    def __init__(self, directory: str):
+        from evaluator import settings_from_dict
+
         self.run_dir = directory
         self.dir = os.path.join(directory, "snapshot")
-        self.settings = settings
+        if not os.path.exists(os.path.join(self.dir, "manifest.json")):
+            raise NoRun(f"no run snapshot in {directory}")
+        with open(os.path.join(self.dir, "settings.json"), encoding="utf-8") as f:
+            self.settings = settings_from_dict(json.load(f))
         self.glamour = os.path.join(self.dir, "bin", "glamour")
         self.harness = os.path.join(self.dir, "bin", "glamour-loop")
         self.opengfw_config = os.path.join(self.dir, "opengfw")
@@ -84,27 +105,25 @@ class Snapshot:
         return gs.ResultCache(os.path.join(self.run_dir, "cache"), self.settings.vantage)
 
     def images(self) -> Dict[str, str]:
-        """The run's image IDs, resolved from their tags once per run."""
-        path = os.path.join(self.dir, "images.json")
+        """The image IDs the run froze; a loopback run froze none."""
+        ids = self.manifest()["images"]
+        if not ids:
+            raise opengfw.StageError("this run froze no docker images")
+        return ids
+
+    def baseline(self, measure: Callable[[], dict]) -> float:
+        """The empty spec's wire bytes for the run: measured by measure()
+        the first time, under the run's lock, and the same for every
+        evaluation after."""
+        path = os.path.join(self.dir, "baseline.json")
         with _locked(self.run_dir):
             if not os.path.exists(path):
-                ids = opengfw.image_ids()
-                _write_json(path, ids)
-                m = self.manifest()
-                m["images"] = ids
-                _write_json(os.path.join(self.dir, "manifest.json"), m)
+                _write_json(path, measure())
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            return json.load(f)["wire_bytes"]
 
 
-def _write_json(path: str, value) -> None:
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(value, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
-
-
-def _build(dst: str, s) -> None:
+def _build(dst: str, s, freeze_images: bool) -> None:
     os.makedirs(os.path.join(dst, "bin"))
     for src, name in ((s.glamour_bin, "glamour"), (s.harness_bin, "glamour-loop")):
         shutil.copy2(s.path(src), os.path.join(dst, "bin", name))
@@ -116,6 +135,7 @@ def _build(dst: str, s) -> None:
         f.write(positive)
     opengfw.render_config(os.path.join(dst, "opengfw"), s.forbidden_domain)
     _write_json(os.path.join(dst, "settings.json"), asdict(s))
+    images = opengfw.image_ids() if freeze_images else None
     files = {}
     for root, _, names in os.walk(dst):
         for n in names:
@@ -125,30 +145,43 @@ def _build(dst: str, s) -> None:
         "id": uuid.uuid4().hex,
         "created": datetime.now(timezone.utc).isoformat(),
         "files": files,
-        "images": None,
+        "images": images,
     })
 
 
-def ensure(s, freeze_images: bool = False) -> Snapshot:
-    """The run's snapshot, created from the checkout and settings s if the
-    run has none yet. Its settings are the run's from then on, whatever the
-    config file says later."""
-    from evaluator import settings_from_dict
+def _publish(directory: str, s, freeze_images: bool) -> None:
+    tmp = tempfile.mkdtemp(dir=directory, prefix=".snapshot-")
+    try:
+        _build(tmp, s, freeze_images)
+        os.rename(tmp, os.path.join(directory, "snapshot"))
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
 
+
+def create(s, freeze_images: bool) -> Snapshot:
+    """Freezes a new run's snapshot from the checkout and settings s; an
+    OpenGFW run freezes its image IDs too. Refuses a directory that already
+    holds a run."""
     directory = run_dir(s)
     with _locked(directory):
-        snap_dir = os.path.join(directory, "snapshot")
-        if not os.path.exists(os.path.join(snap_dir, "manifest.json")):
-            tmp = tempfile.mkdtemp(dir=directory, prefix=".snapshot-")
-            try:
-                _build(tmp, s)
-                os.rename(tmp, snap_dir)
-            except BaseException:
-                shutil.rmtree(tmp, ignore_errors=True)
-                raise
-    with open(os.path.join(directory, "snapshot", "settings.json"), encoding="utf-8") as f:
-        frozen = settings_from_dict(json.load(f))
-    snap = Snapshot(directory, frozen)
-    if freeze_images:
-        snap.images()
-    return snap
+        if os.path.exists(os.path.join(directory, "snapshot")):
+            raise RunExists(f"{directory} already holds a run")
+        _publish(directory, s, freeze_images)
+    return Snapshot(directory)
+
+
+def ensure(s) -> Snapshot:
+    """The run's snapshot, created from settings s if the run has none yet,
+    freezing image IDs for an OpenGFW run. Its settings are the run's from
+    then on, whatever s says later."""
+    directory = run_dir(s)
+    with _locked(directory):
+        if not os.path.exists(os.path.join(directory, "snapshot", "manifest.json")):
+            _publish(directory, s, s.fitness == "opengfw")
+    return Snapshot(directory)
+
+
+def open_run(directory: str) -> Snapshot:
+    """The snapshot of the run in directory, which must exist."""
+    return Snapshot(directory)

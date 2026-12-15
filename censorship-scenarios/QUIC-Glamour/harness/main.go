@@ -134,7 +134,7 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		fmt.Fprintf(os.Stderr, "listening on %s\n", ln.Addr())
+		fmt.Println(readyLine(ln.Addr()))
 		select {}
 	case "client":
 		addr, err := net.ResolveUDPAddr("udp", *server)
@@ -301,6 +301,10 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 	}
 	return r
 }
+
+// readyLine is what the server prints once its socket is bound and the
+// spec's server side is listening; clients start only after it (opengfw.py).
+func readyLine(addr net.Addr) string { return "ready " + addr.String() }
 
 // MinBytes and MaxBytes bound a transfer: §17.7's random 50–100 KB.
 const (

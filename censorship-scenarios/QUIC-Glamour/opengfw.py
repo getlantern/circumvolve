@@ -19,6 +19,7 @@ import logging
 import os
 import shutil
 import tarfile
+import time
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -103,6 +104,27 @@ def _ip(container) -> str:
     return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
 
 
+READY_TIMEOUT_S = 15
+
+
+def wait_ready(server, label: str) -> None:
+    """Waits for the glamour-loop server to print its ready line, which it
+    does once it is bound and listening, so no client of the batch starts
+    against a server that isn't there yet. A server that never gets ready
+    is the stage failing: StageError, never the candidate's."""
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    while True:
+        out = server.logs(stdout=True, stderr=False) or b""
+        if any(l.startswith(b"ready ") for l in out.splitlines()):
+            return
+        server.reload()
+        if server.status not in ("created", "running") or time.monotonic() >= deadline:
+            err = server.logs(stdout=False, stderr=True) or b""
+            raise StageError(f"{label}: the server never got ready ({server.status}): "
+                             f"{err.decode('utf-8', 'replace').strip()[-500:]}")
+        time.sleep(0.1)
+
+
 def success_rate(runs: List[dict], k: int) -> float:
     """Runs that came back byte for byte over the runs asked for: a run
     that never reported counts as a failure."""
@@ -176,6 +198,7 @@ def run_batch(
             containers.append(server)
             server.put_archive("/", archive)
             server.start()
+            wait_ready(server, label)
             srv_ip = _ip(server)
 
             cl = client.containers.create(

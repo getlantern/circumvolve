@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Runs one QUIC-Glamour search: writes its config with make_config.py,
-then runs OpenEvolve on the scenario's first seed with the evaluator
-reading that config. Run build.sh first."""
+"""Runs one QUIC-Glamour search: creates a new run with make_config.py,
+then runs OpenEvolve on the run's own copies of the seeds and evaluator.
+Run build.sh first."""
 
 import argparse
 import json
@@ -45,24 +45,26 @@ def main():
     if a.score_seeds:
         argv.append("--score-seeds")
     make_config.main(argv)
-    with open(os.path.join(out, "config.yaml"), encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    # make_config froze the run's snapshot; an OpenGFW run freezes its image
-    # IDs now too, before any evaluation.
-    import evaluator
-    import snapshot
-
-    snap = snapshot.ensure(evaluator.settings_from_dict(cfg["scenario_config"]), freeze_images=a.fitness == "opengfw")
-    print(json.dumps({"snapshot": snap.manifest()}))
-    initial = cfg["database"]["seed_programs_paths"][0]
-    cmd = [sys.executable, os.path.join(HERE, "..", "..", "openevolve", "openevolve-run.py"),
-           initial, os.path.join(HERE, "evaluator.py"), "--config", os.path.join(out, "config.yaml"),
-           "--output", out]
-    if a.iterations:
-        cmd += ["--iterations", str(a.iterations)]
-    env = dict(os.environ, QUIC_GLAMOUR_CONFIG=os.path.join(out, "config.yaml"))
+    cmd, env = launch(out, a.iterations)
     print(json.dumps({"run": out, "command": cmd}))
     return subprocess.call(cmd, env=env)
+
+
+def launch(out: str, iterations=None) -> tuple:
+    """OpenEvolve's command for the run in out, made by make_config.py: its
+    config, its frozen seeds and its frozen evaluator, never the checkout's,
+    with the run named in QUIC_GLAMOUR_RUN."""
+    with open(os.path.join(out, "config.yaml"), encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    initial = cfg["database"]["seed_programs_paths"][0]
+    cmd = [sys.executable, os.path.join(HERE, "..", "..", "openevolve", "openevolve-run.py"),
+           initial, os.path.join(out, "code", "evaluator.py"), "--config", os.path.join(out, "config.yaml"),
+           "--output", out]
+    if iterations:
+        cmd += ["--iterations", str(iterations)]
+    env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH")}
+    env["QUIC_GLAMOUR_RUN"] = out
+    return cmd, env
 
 
 if __name__ == "__main__":

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,8 +68,55 @@ func builtin(t *testing.T, name string) *glamour.Program {
 }
 
 func TestMain(m *testing.M) {
+	if args := os.Getenv("GLAMOUR_LOOP_ARGS"); args != "" {
+		// Run as glamour-loop itself, for tests of the command.
+		os.Args = append([]string{"glamour-loop"}, strings.Split(args, " ")...)
+		main()
+		os.Exit(0)
+	}
 	os.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
 	os.Exit(m.Run())
+}
+
+// The server prints its ready line on stdout only once it listens: a
+// client dialing the printed address completes a transfer.
+func TestServerReadyLine(t *testing.T) {
+	spec := filepath.Join(t.TempDir(), "spec.json")
+	if err := os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "GLAMOUR_LOOP_ARGS=server --spec "+spec+" --listen 127.0.0.1:0")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	lines := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		lines <- line
+	}()
+	var line string
+	select {
+	case line = <-lines:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no ready line on stdout")
+	}
+	addr, ok := strings.CutPrefix(strings.TrimSpace(line), "ready ")
+	if !ok {
+		t.Fatalf("first line %q", line)
+	}
+	udp, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := Dial(compile(t, `{"shaping":1}`), udp, "blocked.example", MinBytes, 10*time.Second); r.Stage != StageDone {
+		t.Fatalf("%+v", r)
+	}
 }
 
 // The empty spec and specs of every kind transfer byte for byte, and the

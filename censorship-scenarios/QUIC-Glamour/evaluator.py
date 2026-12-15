@@ -9,7 +9,10 @@ stage scored it.
 Every evaluation runs from its run's snapshot (snapshot.py): the glamour
 CLI, glamour-loop, the scenario base, the positive control, OpenGFW's
 config and the docker image IDs, frozen when the run starts, with the run's
-settings. Nothing in the checkout or on the docker host changes under a run.
+settings. make_config.py creates the run, with frozen copies of this code
+and the seeds; OpenEvolve loads the copy, which finds its run from its own
+place in it, or from QUIC_GLAMOUR_RUN. Nothing in the checkout or on the
+docker host changes under a run.
 
 1. Parse and base check: strip the EVOLVE-BLOCK lines, parse the JSON
    (a repeated key is an error), and refuse a candidate whose sections
@@ -207,17 +210,32 @@ def _with_spec(data: bytes, fn):
         os.unlink(path)
 
 
-def baseline_wire(snap: snapshot.Snapshot, cache: gs.ResultCache) -> float:
-    """The empty spec's median loopback wire bytes, once per run."""
-    hit = cache.get("baseline")
-    if hit:
-        return hit["wire_bytes"]
-    runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p))
-    if not passed(runs):
-        raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
-    w = median_wire(runs)
-    cache.put("baseline", {"wire_bytes": w, "runs": runs})
-    return w
+def baseline_wire(snap: snapshot.Snapshot) -> float:
+    """The empty spec's median loopback wire bytes: measured once per run,
+    under its lock, and stored in its snapshot."""
+
+    def measure():
+        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p))
+        if not passed(runs):
+            raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
+        return {"wire_bytes": median_wire(runs), "runs": runs}
+
+    return snap.baseline(measure)
+
+
+RUN_ENV = "QUIC_GLAMOUR_RUN"
+
+
+def launch_run() -> str:
+    """The run this evaluator serves, fixed at launch: QUIC_GLAMOUR_RUN, or
+    the run whose code/ directory this file is a frozen copy in. Never the
+    checkout's config."""
+    if os.environ.get(RUN_ENV):
+        return os.environ[RUN_ENV]
+    parent = os.path.dirname(HERE)
+    if os.path.basename(HERE) == "code" and os.path.exists(os.path.join(parent, "snapshot", "manifest.json")):
+        return parent
+    raise snapshot.NoRun(f"no run: set {RUN_ENV}, or run the evaluator a run's code/ holds (make_config.py)")
 
 
 def censored(run: dict) -> bool:
@@ -298,7 +316,7 @@ def _summary(runs: list) -> str:
 def evaluate(program_path: str, settings: Optional[Settings] = None) -> EvaluationResult:
     try:
         return _evaluate(program_path, settings)
-    except (InfraError, opengfw.StageError) as e:
+    except (InfraError, opengfw.StageError, snapshot.NoRun) as e:
         return _zero("void", f"the evaluation couldn't run, so it isn't scored or cached: {e}")
     except Exception as e:
         logger.exception("evaluating %s", program_path)
@@ -306,7 +324,7 @@ def evaluate(program_path: str, settings: Optional[Settings] = None) -> Evaluati
 
 
 def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResult:
-    snap = snapshot.ensure(settings or load_settings())
+    snap = snapshot.ensure(settings) if settings is not None else snapshot.open_run(launch_run())
     with open(program_path, encoding="utf-8") as f:
         text = f.read()
     try:
@@ -350,7 +368,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes) -> Evaluatio
         r = _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam, loopback=_summary(runs), **info)
         cache.put(key, {"metrics": r.metrics, "artifacts": r.artifacts})
         return r
-    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap, cache))
+    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap))
 
     if s.fitness == "loopback":
         rate, stage, extra = 1.0, "loopback", {"fitness": "loopback only: no censor, for testing the pipeline"}
@@ -383,7 +401,8 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser(description="Score one QUIC-Glamour candidate")
     ap.add_argument("program_path")
-    ap.add_argument("--config", help="config.yaml with scenario_config")
+    ap.add_argument("--config", help="for development: a config.yaml whose run to create or use; "
+                                     "otherwise the run comes from QUIC_GLAMOUR_RUN or this file's place in one")
     a = ap.parse_args()
-    res = evaluate(a.program_path, load_settings(a.config))
+    res = evaluate(a.program_path, load_settings(a.config) if a.config else None)
     print(json.dumps({"metrics": res.metrics, "artifacts": res.artifacts}, indent=2))

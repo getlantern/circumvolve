@@ -15,6 +15,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -96,7 +97,30 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
     return t
 
 
+# The modules the evaluator OpenEvolve loads needs; a run holds copies.
+CODE = ("evaluator.py", "glamour_spec.py", "opengfw.py", "snapshot.py", "families.py")
+
+
+def freeze_run_files(out: str, seeds: list) -> list:
+    """Copies the evaluator's code into <out>/code and the seeds into
+    <out>/seeds, and returns the copies' paths: OpenEvolve runs only these,
+    so a later edit to the checkout never reaches the run."""
+    os.makedirs(os.path.join(out, "code"))
+    for name in CODE:
+        shutil.copy2(os.path.join(HERE, name), os.path.join(out, "code", name))
+    os.makedirs(os.path.join(out, "seeds"))
+    copies = []
+    for p in seeds:
+        dst = os.path.join(out, "seeds", os.path.basename(p))
+        shutil.copy2(p, dst)
+        copies.append(dst)
+    return copies
+
+
 def build(args) -> tuple:
+    out = getattr(args, "out", None)
+    if out and os.path.exists(out) and os.listdir(out):
+        raise SystemExit(f"{os.path.abspath(out)} isn't empty: a run is created once, in a new directory")
     with open(os.path.join(HERE, "config.yaml"), encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     sc = cfg["scenario_config"]
@@ -113,13 +137,16 @@ def build(args) -> tuple:
         raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
     glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
     if getattr(args, "out", None):
-        # The run starts here: freeze its snapshot, and take the vocabulary
-        # from the glamour CLI the run will compile with.
+        # The run starts here, once: freeze its snapshot, image IDs included
+        # for OpenGFW, copy in the code OpenEvolve loads and the seeds, and
+        # take the vocabulary from the glamour CLI the run compiles with.
         import evaluator
         import snapshot
 
-        sc["run_dir"] = os.path.abspath(args.out)
-        glamour_bin = snapshot.ensure(evaluator.settings_from_dict(sc)).glamour
+        sc["run_dir"] = out = os.path.abspath(args.out)
+        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "opengfw")
+        glamour_bin = snap.glamour
+        paths = freeze_run_files(out, paths)
 
     results = []
     if args.seed_results:
@@ -147,10 +174,9 @@ def main(argv=None):
     ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
     ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")
     ap.add_argument("--seed-results", help="a JSON list of seed results from an earlier --score-seeds")
-    ap.add_argument("--out", required=True, help="directory for config.yaml and seed_results.json")
+    ap.add_argument("--out", required=True, help="the new run's directory, absent or empty: its config, snapshot, code and seeds")
     args = ap.parse_args(argv)
     cfg, initial, results = build(args)
-    os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, "config.yaml")
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, width=1000)
