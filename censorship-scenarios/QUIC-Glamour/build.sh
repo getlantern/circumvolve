@@ -30,8 +30,13 @@ sha() {
 	[ ${#d} = 64 ] || { echo "build.sh: no SHA-256 of $1" >&2; exit 1; }
 	echo "$d"
 }
-docker build -q -t quic-glamour-harness:latest --label "$label=$(sha "$here/evaluator_setup/harness/glamour-loop")" \
-	-f "$here/evaluator_setup/harness/Dockerfile.harness" "$here/evaluator_setup/harness"
+# The digests go into variables first: a failed command substitution inside
+# docker's arguments wouldn't stop the script, while a failed assignment
+# does under set -e.
 opengfw=$here/../QUIC-SNI-Blocking/evaluator_setup/opengfw
-docker build -q -t quic-glamour-opengfw:latest --label "$label=$(sha "$opengfw/Dockerfile.opengfw")" \
+harness_sha=$(sha "$here/evaluator_setup/harness/glamour-loop")
+opengfw_sha=$(sha "$opengfw/Dockerfile.opengfw")
+docker build -q -t quic-glamour-harness:latest --label "$label=$harness_sha" \
+	-f "$here/evaluator_setup/harness/Dockerfile.harness" "$here/evaluator_setup/harness"
+docker build -q -t quic-glamour-opengfw:latest --label "$label=$opengfw_sha" \
 	-f "$opengfw/Dockerfile.opengfw" "$opengfw"

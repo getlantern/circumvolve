@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -942,6 +943,9 @@ def test_a_run_is_its_directory(tmp_path):
     assert sorted(os.listdir(out / "prompts")) == sorted(os.listdir(make_config.OPENEVOLVE_PROMPTS))
     # And OpenEvolve's own loader serves the run's copy: a template marked in
     # the run comes back marked.
+    # The fork's own OpenEvolve, which the launcher runs, not whichever
+    # one this environment has installed.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "openevolve"))
     from openevolve.prompt.templates import TemplateManager
 
     marked = out / "prompts" / "diff_user.txt"
@@ -1217,7 +1221,10 @@ def test_image_ids_the_snapshot_wants(tmp_path):
 def test_build_sh_labels_the_images():
     with open(os.path.join(HERE, "build.sh")) as f:
         src = f.read()
-    assert src.count(f'--label "$label=$(sha ') == 2 and f"label={opengfw.SOURCE_LABEL}" in src
+    # Both images get the label, from digests computed outside docker's
+    # arguments, where a failure stops the script.
+    assert src.count('--label "$label=$harness_sha"') == 1 and src.count('--label "$label=$opengfw_sha"') == 1
+    assert 'harness_sha=$(sha ' in src and 'opengfw_sha=$(sha ' in src and f"label={opengfw.SOURCE_LABEL}" in src
     assert 'sha "$here/evaluator_setup/harness/glamour-loop"' in src and 'sha "$opengfw/Dockerfile.opengfw"' in src
 
 

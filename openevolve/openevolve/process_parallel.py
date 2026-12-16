@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
-from openevolve.utils.metrics_utils import safe_numeric_average
+from openevolve.utils.metrics_utils import evaluation_failed, safe_numeric_average
 
 logger = logging.getLogger(__name__)
 
@@ -605,7 +605,13 @@ class ProcessParallelController:
                             checkpoint_callback(completed_iteration)
 
                     # Check target score
-                    if target_score is not None and child_program.metrics:
+                    # A failed or timed-out evaluation never reaches the
+                    # target, whatever its raw score.
+                    if (
+                        target_score is not None
+                        and child_program.metrics
+                        and not evaluation_failed(child_program.metrics)
+                    ):
                         if (
                             "combined_score" in child_program.metrics
                             and child_program.metrics["combined_score"] >= target_score

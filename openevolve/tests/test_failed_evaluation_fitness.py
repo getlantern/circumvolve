@@ -162,3 +162,15 @@ class TestFailedEvaluationFitness(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTargetSkipsFailures(unittest.TestCase):
+    def test_target_check_skips_a_failed_evaluation(self):
+        # process_parallel's target check: a failed or timed-out result with
+        # a raw score at the target doesn't count as reaching it.
+        import inspect
+
+        from openevolve import process_parallel
+
+        src = inspect.getsource(process_parallel)
+        self.assertIn("not evaluation_failed(child_program.metrics)", src)
