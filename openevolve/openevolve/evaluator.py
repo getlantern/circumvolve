@@ -433,8 +433,10 @@ class Evaluator:
                     },
                 )
 
-            # A failed stage 1 ends the cascade, whatever the threshold.
+            # A failed stage 1 ends the cascade, whatever the threshold, and
+            # scores zero: the target check reads the raw combined_score.
             if evaluation_failed(stage1_eval_result.metrics):
+                stage1_eval_result.metrics["combined_score"] = 0.0
                 return stage1_eval_result
 
             # Check threshold

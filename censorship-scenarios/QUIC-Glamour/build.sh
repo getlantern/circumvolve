@@ -24,9 +24,14 @@ esac
 # Each image is labeled with what it was built from, and a run's snapshot
 # refuses one whose label doesn't match (opengfw.py's SOURCE_LABEL).
 label=org.circumvolve.quic-glamour.source
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+sha() {
+	if command -v sha256sum >/dev/null; then d=$(sha256sum "$1"); else d=$(shasum -a 256 "$1"); fi
+	d=${d%% *}
+	[ ${#d} = 64 ] || { echo "build.sh: no SHA-256 of $1" >&2; exit 1; }
+	echo "$d"
+}
 docker build -q -t quic-glamour-harness:latest --label "$label=$(sha "$here/evaluator_setup/harness/glamour-loop")" \
 	-f "$here/evaluator_setup/harness/Dockerfile.harness" "$here/evaluator_setup/harness"
 opengfw=$here/../QUIC-SNI-Blocking/evaluator_setup/opengfw
-docker build -q -t opengfw:latest --label "$label=$(sha "$opengfw/Dockerfile.opengfw")" \
+docker build -q -t quic-glamour-opengfw:latest --label "$label=$(sha "$opengfw/Dockerfile.opengfw")" \
 	-f "$opengfw/Dockerfile.opengfw" "$opengfw"

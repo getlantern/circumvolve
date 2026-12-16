@@ -141,7 +141,7 @@ def test_family_table_covers_vocab():
     assert sorted(set(families.FAMILY_OF) - names) == []
 
 
-IMAGES = {"opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb"}
+IMAGES = {"quic-glamour-opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb"}
 
 
 @pytest.fixture(autouse=True)
@@ -218,7 +218,7 @@ def test_checkout_changes_dont_reach_a_running_run(tmp_path, fake_images):
         pc.write_text(pc.read_text().replace('"shaping": 1', '"shaping": 1, "outer": "opaque"', 1))
         (tmp_path / "glamour").write_bytes(b"glamour v2")
         (tmp_path / "loop").write_bytes(b"loop v2")
-        fake_images.return_value = {**IMAGES, "opengfw:latest": "sha256:retagged"}
+        fake_images.return_value = {**IMAGES, "quic-glamour-opengfw:latest": "sha256:retagged"}
         again = snapshot.ensure(settings(tmp_path, positive_control=str(pc), fitness="loopback", opengfw_runs=9))
 
     assert again.manifest()["files"] == before
@@ -940,6 +940,13 @@ def test_a_run_is_its_directory(tmp_path):
     # OpenEvolve's prompt templates are the run's copy, every one of them.
     assert cfg["prompt"]["template_dir"] == str(out / "prompts")
     assert sorted(os.listdir(out / "prompts")) == sorted(os.listdir(make_config.OPENEVOLVE_PROMPTS))
+    # And OpenEvolve's own loader serves the run's copy: a template marked in
+    # the run comes back marked.
+    from openevolve.prompt.templates import TemplateManager
+
+    marked = out / "prompts" / "diff_user.txt"
+    marked.write_text(marked.read_text() + "\nRUN-COPY-MARKER\n")
+    assert "RUN-COPY-MARKER" in TemplateManager(cfg["prompt"]["template_dir"]).get_template("diff_user")
 
     # The checkout changes mid-run: its config, its seeds, its evaluator.
     (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n")

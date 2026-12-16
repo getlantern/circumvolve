@@ -29,7 +29,8 @@ from glamour_spec import parse_runs
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPENGFW_SETUP = os.path.join(HERE, "..", "QUIC-SNI-Blocking", "evaluator_setup", "opengfw")
 HARNESS_SETUP = os.path.join(HERE, "evaluator_setup", "harness")
-OPENGFW_IMAGE = "opengfw:latest"
+# Not opengfw:latest, which QUIC-SNI-Blocking rebuilds without the label.
+OPENGFW_IMAGE = "quic-glamour-opengfw:latest"
 HARNESS_IMAGE = "quic-glamour-harness:latest"
 SERVER_PORT = 4433
 
