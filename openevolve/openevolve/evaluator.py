@@ -433,6 +433,10 @@ class Evaluator:
                     },
                 )
 
+            # A failed stage 1 ends the cascade, whatever the threshold.
+            if evaluation_failed(stage1_eval_result.metrics):
+                return stage1_eval_result
+
             # Check threshold
             if not self._passes_threshold(
                 stage1_eval_result.metrics, self.config.cascade_thresholds[0]

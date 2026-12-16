@@ -37,6 +37,8 @@ def evaluate_stage1(program_path, program_id=None):
         time.sleep(5)
     if "RAISE" in code:
         raise RuntimeError("boom")
+    if "S1NONE" in code:
+        return None
     return {"combined_score": 0.5, "stage1_passed": 1.0, "warm": True}
 
 def evaluate_stage2(program_path, program_id=None):
@@ -98,7 +100,8 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         # A stage returning None is a failed evaluation; merging it with
         # the earlier stages keeps its boolean marker, so LLM feedback
         # can't blend into it and its fitness is zero.
-        for code in ("# S2NONE", "# S3NONE"):
+        # The thresholds are 0.0, so only the failure marker stops a stage.
+        for code in ("# S1NONE", "# S2NONE", "# S3NONE"):
             m = self._metrics(code, cascade=True, llm=True)
             self.assertIs(m[EVALUATION_FAILED], True, code)
             self.assertEqual(m["combined_score"], 0.0, code)
