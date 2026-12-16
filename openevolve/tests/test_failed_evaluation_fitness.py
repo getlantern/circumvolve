@@ -20,7 +20,7 @@ import time
 def evaluate(program_path):
     with open(program_path) as f:
         code = f.read()
-    if 'SLEEP' in code:
+    if '# SLEEP' in code:
         time.sleep(5)
     if 'RAISE' in code:
         raise RuntimeError("boom")
@@ -33,7 +33,7 @@ def evaluate(program_path):
 def evaluate_stage1(program_path, program_id=None):
     with open(program_path) as f:
         code = f.read()
-    if "SLEEP" in code:
+    if "# SLEEP" in code:
         time.sleep(5)
     if "RAISE" in code:
         raise RuntimeError("boom")
