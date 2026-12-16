@@ -144,11 +144,17 @@ def _build(dst: str, s, freeze_images: bool) -> None:
             raise opengfw.StageError("no linux glamour-loop in evaluator_setup/harness; run build.sh")
         shutil.copy2(opengfw.HARNESS_BINARY, os.path.join(dst, "bin", "glamour-loop-linux"))
         shutil.copy2(opengfw.HARNESS_DOCKERFILE, os.path.join(dst, "Dockerfile.harness"))
+        # A missing harness image is built from these copies, not the
+        # checkout, so it holds what the label hashes.
+        build = os.path.join(dst, "harness-build")
+        os.makedirs(build)
+        shutil.copy2(os.path.join(dst, "Dockerfile.harness"), os.path.join(build, "Dockerfile.harness"))
+        shutil.copy2(os.path.join(dst, "bin", "glamour-loop-linux"), os.path.join(build, "glamour-loop"))
         images = opengfw.image_ids({
             opengfw.HARNESS_IMAGE: opengfw.harness_source(os.path.join(dst, "Dockerfile.harness"),
                                                           os.path.join(dst, "bin", "glamour-loop-linux")),
             opengfw.OPENGFW_IMAGE: _sha256(opengfw.OPENGFW_DOCKERFILE),
-        })
+        }, harness_context=build)
     files = {}
     for root, _, names in os.walk(dst):
         for n in names:

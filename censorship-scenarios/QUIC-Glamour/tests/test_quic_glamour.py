@@ -2,6 +2,7 @@ import glob
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -210,6 +211,14 @@ def test_snapshot_freezes_the_run(tmp_path, fake_images):
         with open(os.path.join(snap.dir, rel), "rb") as f:
             assert m["files"][rel] == hashlib.sha256(f.read()).hexdigest(), rel
     assert snap.settings.scenario == "punycode-hex" and snap.settings.run_dir == str(tmp_path / "run")
+    # A missing harness image would be built from the snapshot's own copies:
+    # its build context, assembled before the snapshot's rename, holds them.
+    build = fake_images.call_args.kwargs["harness_context"]
+    assert os.path.basename(build) == "harness-build"
+    kept = os.path.join(snap.dir, "harness-build")
+    for name, copy in (("Dockerfile.harness", "Dockerfile.harness"), ("glamour-loop", "bin/glamour-loop-linux")):
+        with open(os.path.join(kept, name), "rb") as f, open(os.path.join(snap.dir, copy), "rb") as g:
+            assert f.read() == g.read(), name
 
 
 def test_checkout_changes_dont_reach_a_running_run(tmp_path, fake_images):
@@ -1187,8 +1196,8 @@ def labeled_client(labels):
 def test_image_ids():
     client = labeled_client(SOURCES)
     with mock.patch.object(opengfw, "ensure_images") as ensure:
-        ids = opengfw.image_ids(SOURCES, client)
-    ensure.assert_called_once_with(client, SOURCES)
+        ids = opengfw.image_ids(SOURCES, client, harness_context="/snap/harness-build")
+    ensure.assert_called_once_with(client, SOURCES, "/snap/harness-build")
     assert ids == {opengfw.OPENGFW_IMAGE: "id-" + opengfw.OPENGFW_IMAGE, opengfw.HARNESS_IMAGE: "id-" + opengfw.HARNESS_IMAGE}
     client.images.get.side_effect = RuntimeError("gone")
     with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="gone"):
@@ -1223,7 +1232,7 @@ def test_image_ids_the_snapshot_wants(tmp_path):
     linux.write_bytes(b"linux build")
     got = {}
     with mock.patch.object(opengfw, "HARNESS_BINARY", str(linux)), \
-            mock.patch.object(opengfw, "image_ids", side_effect=lambda s: got.update(s) or dict(IMAGES)):
+            mock.patch.object(opengfw, "image_ids", side_effect=lambda s, harness_context=None: got.update(s) or dict(IMAGES)):
         snap = snapshot.ensure(settings(tmp_path))
     with open(snap.dir + "/bin/glamour-loop-linux", "rb") as f:
         assert f.read() == b"linux build"
@@ -1259,15 +1268,16 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None):
     fake = tmp_path / "fakebin"
     fake.mkdir()
     log = tmp_path / "log"
+    qlog = shlex.quote(str(log))
     (fake / "go").write_text('#!/bin/sh\n'
                              'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
-                             f'echo "go GOOS=${{GOOS:-}} GOARCH=${{GOARCH:-}} $out" >> {log}\n'
+                             f'echo "go GOOS=${{GOOS:-}} GOARCH=${{GOARCH:-}} $out" >> {qlog}\n'
                              'printf "binary for %s" "${GOARCH:-host}" > "$out"\n')
     (fake / "docker").write_text('#!/bin/sh\n'
                                  f'if [ "$1" = version ]; then echo {daemon_arch}; exit 0; fi\n'
-                                 'printf "docker" >> ' f'{log}\n'
-                                 f'for a in "$@"; do printf " [%s]" "$a" >> {log}; done\n'
-                                 f'echo >> {log}\n')
+                                 'printf "docker" >> ' f'{qlog}\n'
+                                 f'for a in "$@"; do printf " [%s]" "$a" >> {qlog}; done\n'
+                                 f'echo >> {qlog}\n')
     for f in ("go", "docker"):
         (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
     env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER")}
@@ -1445,3 +1455,14 @@ def test_logs_stay_in_the_run():
 
     with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.yaml")) as f:
         assert yaml.safe_load(f)["log_dir"] is None
+
+
+def test_ensure_images_builds_the_harness_from_the_given_context():
+    import docker
+
+    client = mock.MagicMock()
+    client.images.get.side_effect = docker.errors.ImageNotFound("missing")
+    opengfw.ensure_images(client, SOURCES, "/snap/harness-build")
+    paths = {c.kwargs["tag"]: c.kwargs["path"] for c in client.images.build.call_args_list}
+    assert paths[opengfw.HARNESS_IMAGE] == "/snap/harness-build"
+    assert paths[opengfw.OPENGFW_IMAGE] == opengfw.OPENGFW_SETUP

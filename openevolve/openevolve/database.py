@@ -908,13 +908,15 @@ class ProgramDatabase:
                 num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
                 value = program.metrics[dim]
                 # Values at or past a bound take its end bin before any
-                # scaling, which a huge value would overflow.
-                if value <= lo:
+                # scaling, which a huge value would overflow; NaN takes the
+                # first. Inside, the ratio comes first, so no product
+                # overflows on the way.
+                if value != value or value <= lo:
                     bin_idx = 0
                 elif value >= hi:
                     bin_idx = num_bins - 1
                 else:
-                    bin_idx = int((value - lo) * num_bins / (hi - lo))
+                    bin_idx = int(((value - lo) / (hi - lo)) * num_bins)
                 coords.append(max(0, min(num_bins - 1, bin_idx)))
             elif dim in program.metrics:
                 # Use custom metric from evaluator

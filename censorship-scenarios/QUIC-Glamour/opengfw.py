@@ -78,15 +78,17 @@ def harness_source(dockerfile: str, binary: str) -> str:
     return hashlib.sha256(f"{sha256_file(dockerfile)} {sha256_file(binary)}".encode()).hexdigest()
 
 
-def ensure_images(client, sources: Dict[str, str]) -> None:
+def ensure_images(client, sources: Dict[str, str], harness_context: Optional[str] = None) -> None:
     """Builds the images a run needs when they're missing, labeled with
-    their sources. The harness image needs the linux glamour-loop binary
-    that build.sh puts in evaluator_setup/harness."""
+    their sources. The harness image is built from harness_context, a
+    directory holding Dockerfile.harness and the linux glamour-loop, by
+    default build.sh's evaluator_setup/harness; a snapshot passes its own
+    copies, so the image holds exactly what it hashed."""
     import docker
 
     for tag, context, dockerfile in (
         (OPENGFW_IMAGE, OPENGFW_SETUP, "Dockerfile.opengfw"),
-        (HARNESS_IMAGE, HARNESS_SETUP, "Dockerfile.harness"),
+        (HARNESS_IMAGE, harness_context or HARNESS_SETUP, "Dockerfile.harness"),
     ):
         try:
             client.images.get(tag)
@@ -97,7 +99,7 @@ def ensure_images(client, sources: Dict[str, str]) -> None:
                             labels={SOURCE_LABEL: sources[tag]})
 
 
-def image_ids(sources: Dict[str, str], client=None) -> Dict[str, str]:
+def image_ids(sources: Dict[str, str], client=None, harness_context: Optional[str] = None) -> Dict[str, str]:
     """The IDs the image tags name now, building any that are missing, each
     of which must carry the source hash given for it in sources: an image
     built from other sources (an older glamour-loop, without the ready line
@@ -108,7 +110,7 @@ def image_ids(sources: Dict[str, str], client=None) -> Dict[str, str]:
         import docker
 
         client = client or docker.from_env()
-        ensure_images(client, sources)
+        ensure_images(client, sources, harness_context)
         ids = {}
         for tag in (OPENGFW_IMAGE, HARNESS_IMAGE):
             image = client.images.get(tag)
