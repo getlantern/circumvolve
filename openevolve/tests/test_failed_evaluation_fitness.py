@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from openevolve.config import EvaluatorConfig
+from openevolve.evaluation_result import EvaluationResult
 from openevolve.evaluator import Evaluator
 from unittest import mock
 
@@ -153,13 +154,19 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         res.metrics[EVALUATION_FAILED] = True
         res.metrics["combined_score"] = 0.0
         self.assertEqual(shared, {"combined_score": 0.5, "stage1_passed": 1.0})
+        cached = EvaluationResult(metrics={"combined_score": 0.5}, artifacts={"log": "ok"})
+        res = ev._process_evaluation_result(cached)
+        res.metrics[EVALUATION_FAILED] = True
+        res.artifacts["failure_stage"] = "stage2"
+        self.assertEqual((cached.metrics, cached.artifacts), ({"combined_score": 0.5}, {"log": "ok"}))
 
-    def test_convergence_scores_failures_zero(self):
+    def test_convergence_skips_failures(self):
         from openevolve.process_parallel import convergence_score
 
         failed = {"validation_accuracy": 0.35, EVALUATION_FAILED: True, "combined_score": 0.0}
-        self.assertEqual(convergence_score(failed, "validation_accuracy"), 0.0)
-        self.assertEqual(convergence_score({"stage1_passed": 1.0, EVALUATION_FAILED: True}, "combined_score"), 0.0)
+        self.assertIsNone(convergence_score(failed, "validation_accuracy"))
+        self.assertIsNone(convergence_score({"stage1_passed": 1.0, EVALUATION_FAILED: True}, "combined_score"))
+        self.assertIsNone(convergence_score({"loss": -0.8, "timeout": True}, "loss"))
         self.assertEqual(convergence_score({"validation_accuracy": 0.3}, "validation_accuracy"), 0.3)
         self.assertEqual(convergence_score({"a": 0.2, "b": 0.4}, "combined_score"), 0.30000000000000004)
 

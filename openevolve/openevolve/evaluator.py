@@ -322,8 +322,8 @@ class Evaluator:
             # evaluator may reuse, since later steps mark and zero it
             return EvaluationResult.from_dict(dict(result))
         elif isinstance(result, EvaluationResult):
-            # New format - use directly
-            return result
+            # New format - a copy, for the same reason
+            return EvaluationResult(metrics=dict(result.metrics), artifacts=dict(result.artifacts))
         else:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")

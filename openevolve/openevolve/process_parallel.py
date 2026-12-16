@@ -275,10 +275,12 @@ def _run_iteration_worker(
 
 
 def convergence_score(metrics: Dict[str, Any], metric: str) -> Any:
-    """The score early stopping tracks for these metrics: zero for a failed
-    or timed-out evaluation, whatever metrics it kept from an earlier stage."""
+    """The score early stopping tracks for these metrics, or None for a
+    failed or timed-out evaluation, which scored nothing: it neither sets
+    the best score nor counts against patience, whatever metrics it kept
+    from an earlier stage."""
     if evaluation_failed(metrics):
-        return 0.0
+        return None
     if metric in metrics:
         return metrics[metric]
     if metric != "combined_score":
