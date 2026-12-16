@@ -2,6 +2,7 @@
 Program database for OpenEvolve
 """
 
+from fractions import Fraction
 import base64
 import json
 import logging
@@ -907,16 +908,17 @@ class ProgramDatabase:
                 lo, hi = self.config.feature_bounds[dim]
                 num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
                 value = program.metrics[dim]
-                # Values at or past a bound take its end bin before any
-                # scaling, which a huge value would overflow; NaN takes the
-                # first. Inside, the ratio comes first, so no product
-                # overflows on the way.
+                # Values at or past a bound take its end bin, and NaN the
+                # first. Inside, the bin is computed exactly: a Fraction holds
+                # a finite float without rounding, so no step overflows and a
+                # category always lands in its own bin.
                 if value != value or value <= lo:
                     bin_idx = 0
                 elif value >= hi:
                     bin_idx = num_bins - 1
                 else:
-                    bin_idx = int(((value - lo) / (hi - lo)) * num_bins)
+                    v, l, h = Fraction(value), Fraction(lo), Fraction(hi)
+                    bin_idx = int((v - l) * num_bins / (h - l))
                 coords.append(max(0, min(num_bins - 1, bin_idx)))
             elif dim in program.metrics:
                 # Use custom metric from evaluator

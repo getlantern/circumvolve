@@ -59,6 +59,18 @@ class TestFeatureBounds(unittest.TestCase):
         self.assertEqual(db._calculate_feature_coords(_prog(0, 1e308, 3)), [2, 3])
         self.assertEqual(db._calculate_feature_coords(_prog(1, float("nan"), float("nan"))), [0, 0])
 
+    def test_bins_are_exact(self):
+        # Every category lands in its own bin, whatever the bin count, and
+        # huge bounds don't overflow on the way.
+        for n in range(1, 40):
+            db = _db({"success_rate": [0, 1], "family": [0, n]})
+            db.feature_bins_per_dim["family"] = n
+            for c in range(n):
+                self.assertEqual(db._calculate_feature_coords(_prog(c, 0.5, c))[1], c, (n, c))
+        db = _db({"success_rate": [-1e308, 1e308], "family": [0, 12]})
+        self.assertEqual(db._calculate_feature_coords(_prog(0, 0.0, 0))[0], 2)
+        self.assertEqual(db._calculate_feature_coords(_prog(1, 8e307, 0))[0], 4)
+
     def test_unbounded_dimension_still_scales(self):
         db = _db({"family": [0, 12]})
         db._calculate_feature_coords(_prog(0, 0.2, 1))
