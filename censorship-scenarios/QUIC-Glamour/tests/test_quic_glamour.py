@@ -1010,7 +1010,7 @@ def test_render_config_has_the_domain(tmp_path):
     assert (tmp_path / "cfg" / "config.toml").exists()
 
 
-def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=()):
+def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=(), filtering=True):
     """A mock docker client: run makes the middlebox, create the servers
     and clients, each with the next IP; servers print their ready line
     unless ready is False; clients print client_logs in turn and exit with
@@ -1021,8 +1021,8 @@ def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=()
     ip = iter(ips)
     logs = iter(client_logs)
     # Reloads before the post-trial check: the server's ready check and
-    # address, the middlebox's address.
-    alive = {"server": 2, "middlebox": 1}
+    # address, the middlebox's filtering check and address.
+    alive = {"server": 2, "middlebox": 2}
 
     def container(kind):
         c = mock.MagicMock(name=kind)
@@ -1037,6 +1037,9 @@ def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=()
                 c.status = "running" if len(reloads) <= alive[kind] else "exited"
 
             c.reload.side_effect = reload
+        if kind == "middlebox":
+            c.exec_run.return_value = (0 if filtering else 1, b"")
+            c.logs.return_value = b"opengfw: no queue"
         if kind == "server":
             line = b"ready 0.0.0.0:4433\n" if ready else b""
             c.logs.side_effect = lambda stdout, stderr: line if stdout else b"bind: address in use"
@@ -1304,3 +1307,33 @@ def test_opengfw_in_docker(tmp_path):
     assert decoy.artifacts["stage"] == "opengfw" and decoy.metrics["success_rate"] == 1.0, decoy.artifacts
     split = evaluator.evaluate(os.path.join(seeds, "06-cv-crypto-split.json"), s)
     assert split.artifacts["stage"] == "opengfw" and split.metrics["success_rate"] == 0.0, split.artifacts
+
+
+@pytest.mark.parametrize("stopped", [(), ("middlebox",)])
+def test_controls_wait_for_the_middlebox_to_filter(stopped):
+    # A middlebox that never installs its NFQUEUE rule, or exits, fails the
+    # stage before any server or client starts.
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], filtering=False, stopped=stopped)
+    start = time.monotonic()
+    with mock.patch.object(opengfw, "READY_TIMEOUT_S", 0.3), \
+            pytest.raises(opengfw.StageError, match="middlebox"):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 5
+    assert [c.kind for c in made] == ["middlebox"], "nothing starts before the middlebox filters"
+    made[0].remove.assert_called_once_with(force=True)
+
+
+def test_middlebox_filtering_is_checked_before_the_first_server():
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    batch(client, [("a", b"{}")], 2)
+    made[0].exec_run.assert_called_with(["sh", "-c", "iptables-save | grep -q NFQUEUE"])
+
+
+def test_logs_stay_in_the_run():
+    # OpenEvolve logs under each search's own output directory.
+    import yaml
+
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.yaml")) as f:
+        assert yaml.safe_load(f)["log_dir"] is None

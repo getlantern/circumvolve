@@ -80,7 +80,8 @@ convergence_threshold: 0.02
 early_stopping_metric: "combined_score"
 
 log_level: "INFO"
-log_dir: "logs/"
+# null: OpenEvolve logs under the run's own output directory.
+log_dir: null
 
 evolution_trace:
   enabled: true

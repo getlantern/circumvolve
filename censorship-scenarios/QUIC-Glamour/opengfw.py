@@ -155,6 +155,27 @@ def wait_ready(server, label: str) -> None:
         time.sleep(0.1)
 
 
+def wait_filtering(middlebox) -> None:
+    """Waits for OpenGFW to install its NFQUEUE rule, which it does once it
+    is filtering, so no control runs through a middlebox still starting up:
+    an unfiltered negative control would void a sound batch. A middlebox
+    that exits, or never filters, is the stage failing: StageError."""
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    while True:
+        middlebox.reload()
+        if middlebox.status not in ("created", "running"):
+            err = middlebox.logs(stdout=True, stderr=True) or b""
+            raise StageError(f"the middlebox exited ({middlebox.status}): "
+                             f"{err.decode('utf-8', 'replace').strip()[-500:]}")
+        if middlebox.status == "running":
+            rc, _ = middlebox.exec_run(["sh", "-c", "iptables-save | grep -q NFQUEUE"])
+            if rc == 0:
+                return
+        if time.monotonic() >= deadline:
+            raise StageError("the middlebox never started filtering")
+        time.sleep(0.1)
+
+
 def success_rate(runs: List[dict], k: int) -> float:
     """Runs that came back byte for byte over the runs asked for: a run
     that never reported counts as a failure."""
@@ -213,6 +234,7 @@ def run_batch(
             labels={"org.circumvolve.quic-glamour": "middlebox"},
         )
         containers.append(middlebox)
+        wait_filtering(middlebox)
         mb_ip = _ip(middlebox)
 
         for i, (label, spec) in enumerate(specs):
