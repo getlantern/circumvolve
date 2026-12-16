@@ -914,7 +914,10 @@ class ProgramDatabase:
                 # does any value at or past a bound.
                 v, l, h = exact_number(value), exact_number(lo), exact_number(hi)
                 if v is None:
-                    bin_idx = num_bins - 1 if float(value) > 0 else 0
+                    try:
+                        bin_idx = num_bins - 1 if value > 0 else 0
+                    except ArithmeticError:  # a signaling Decimal NaN
+                        bin_idx = 0
                 elif v <= l:
                     bin_idx = 0
                 elif v >= h:

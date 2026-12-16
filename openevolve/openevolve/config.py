@@ -278,13 +278,23 @@ class PromptConfig:
 
 def exact_number(x) -> Optional[Fraction]:
     """x as an exact Fraction, or None when it is NaN or infinite. Integers,
-    NumPy's included, convert through int, and Fractions and Decimals as they
-    are; anything else through float, so a NumPy float comes out exact too."""
+    NumPy's included, convert through int; Fractions and Decimals convert as
+    they are; floats, NumPy's extended ones included, through their exact
+    integer ratio; anything else through float."""
     if isinstance(x, numbers.Integral):
         return Fraction(int(x))
-    if isinstance(x, numbers.Rational) or (isinstance(x, Decimal) and x.is_finite()):
+    if isinstance(x, Decimal):
+        return Fraction(x) if x.is_finite() else None
+    if isinstance(x, numbers.Rational):
         return Fraction(x)
-    f = float(x)
+    ratio = getattr(x, "as_integer_ratio", None)
+    try:
+        return Fraction(*ratio()) if ratio else _from_float(float(x))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _from_float(f: float) -> Optional[Fraction]:
     return Fraction(f) if f - f == 0 else None
 
 

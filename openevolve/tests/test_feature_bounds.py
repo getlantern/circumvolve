@@ -104,6 +104,20 @@ class TestFeatureBounds(unittest.TestCase):
         self.assertEqual(db._calculate_feature_coords(_prog(0, np.float32(16777216), Fraction(3, 5))), [2, 3])
         self.assertEqual(db._calculate_feature_coords(_prog(1, float("inf"), Decimal("0.6"))), [4, 3])
         self.assertEqual(db._calculate_feature_coords(_prog(2, float("-inf"), Decimal("NaN"))), [0, 0])
+        self.assertEqual(db._calculate_feature_coords(_prog(4, Decimal("sNaN"), Decimal("-Infinity"))), [0, 0])
+        self.assertEqual(db._calculate_feature_coords(_prog(5, Decimal("Infinity"), 0))[0], 4)
+        below_half = np.nextafter(np.longdouble(0.5), np.longdouble(0))
+        if below_half != np.longdouble(float(below_half)):  # wider than binary64 here
+            db10 = _db({"success_rate": [0, 1], "family": [0, 1]})
+            db10.feature_bins_per_dim["success_rate"] = 10
+            self.assertEqual(db10._calculate_feature_coords(_prog(6, below_half, 0))[0], 4)
+        class Third(float):  # a type wider than float, as longdouble can be
+            def as_integer_ratio(self):
+                return 1, 3
+
+        db3 = _db({"success_rate": [0, 1], "family": [0, 1]})
+        db3.feature_bins_per_dim["success_rate"] = 3
+        self.assertEqual(db3._calculate_feature_coords(_prog(7, Third(1 / 3), 0))[0], 1)
         # NumPy rounds 16777219 to float32 16777220 when comparing them.
         db = _db({"success_rate": [16777219, 16777229], "family": [0, 1]})
         db.feature_bins_per_dim["success_rate"] = 10
