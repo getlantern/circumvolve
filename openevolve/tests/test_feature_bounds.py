@@ -46,6 +46,12 @@ class TestFeatureBounds(unittest.TestCase):
         self.assertEqual(db._calculate_feature_coords(_prog(0, 1.0, 12)), [4, 11])
         self.assertEqual(db._calculate_feature_coords(_prog(1, -0.5, -1)), [0, 0])
 
+    def test_huge_values_take_the_end_bins(self):
+        db = _db({"success_rate": [0, 1], "family": [0, 12]})
+        self.assertEqual(db._calculate_feature_coords(_prog(0, 1e308, 1e308)), [4, 11])
+        self.assertEqual(db._calculate_feature_coords(_prog(1, -1e308, -1e308)), [0, 0])
+        self.assertEqual(db._calculate_feature_coords(_prog(2, float("inf"), float("-inf"))), [4, 0])
+
     def test_unbounded_dimension_still_scales(self):
         db = _db({"family": [0, 12]})
         db._calculate_feature_coords(_prog(0, 0.2, 1))

@@ -48,6 +48,10 @@ def evaluate_stage2(program_path, program_id=None):
         code = f.read()
     if "S2NONE" in code:
         return None
+    if "S2FLAGGED" in code:
+        return {"combined_score": 0.9, "timeout": True}
+    if "S2SLEEP" in code:
+        time.sleep(5)
     return {"combined_score": 0.6, "stage2_passed": 1.0}
 
 def evaluate_stage3(program_path, program_id=None):
@@ -55,6 +59,10 @@ def evaluate_stage3(program_path, program_id=None):
         code = f.read()
     if "S3NONE" in code:
         return None
+    if "S3FLAGGED" in code:
+        return {"combined_score": 0.9, "timeout": True}
+    if "S3SLEEP" in code:
+        time.sleep(5)
     return {"combined_score": 0.7, "stage3_passed": 1.0}
 """
 
@@ -115,6 +123,14 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         # combined_score of zero, which the target check reads, not its own.
         m = self._metrics("# S1FLAGGED", cascade=True)
         self.assertEqual(m["combined_score"], 0.0, m)
+
+    def test_every_failed_stage_scores_zero_raw(self):
+        # Whichever stage fails or times out, the combined_score leaving the
+        # evaluator is zero, not an earlier stage's score or its own.
+        for code in ("# S1FLAGGED", "# S2FLAGGED", "# S3FLAGGED", "# S2SLEEP", "# S3SLEEP"):
+            m = self._metrics(code, cascade=True)
+            self.assertTrue(m.get("timeout"), (code, m))
+            self.assertEqual(m["combined_score"], 0.0, (code, m))
 
     def test_failure_flags_beat_combined_score(self):
         self.assertEqual(get_fitness_score({"combined_score": 0.24, "timeout": True}, []), 0.0)

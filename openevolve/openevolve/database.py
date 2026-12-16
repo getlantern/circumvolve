@@ -906,7 +906,15 @@ class ProgramDatabase:
             if dim in program.metrics and dim in (self.config.feature_bounds or {}):
                 lo, hi = self.config.feature_bounds[dim]
                 num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
-                bin_idx = int((program.metrics[dim] - lo) * num_bins / (hi - lo))
+                value = program.metrics[dim]
+                # Values at or past a bound take its end bin before any
+                # scaling, which a huge value would overflow.
+                if value <= lo:
+                    bin_idx = 0
+                elif value >= hi:
+                    bin_idx = num_bins - 1
+                else:
+                    bin_idx = int((value - lo) * num_bins / (hi - lo))
                 coords.append(max(0, min(num_bins - 1, bin_idx)))
             elif dim in program.metrics:
                 # Use custom metric from evaluator

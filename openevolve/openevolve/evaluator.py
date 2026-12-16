@@ -172,6 +172,12 @@ class Evaluator:
                 # Process the result based on type
                 eval_result = self._process_evaluation_result(result)
 
+                # A failed or timed-out evaluation, at any stage, scores
+                # zero: prompt ranking, convergence and the target check
+                # read the raw combined_score.
+                if evaluation_failed(eval_result.metrics):
+                    eval_result.metrics["combined_score"] = 0.0
+
                 # Check if this was a timeout and capture artifacts if enabled
                 if artifacts_enabled and program_id and eval_result.metrics.get("timeout") is True:
                     if program_id not in self._pending_artifacts:
@@ -433,10 +439,9 @@ class Evaluator:
                     },
                 )
 
-            # A failed stage 1 ends the cascade, whatever the threshold, and
-            # scores zero: the target check reads the raw combined_score.
+            # A failed stage 1 ends the cascade, whatever the threshold;
+            # evaluate_program zeroes its score.
             if evaluation_failed(stage1_eval_result.metrics):
-                stage1_eval_result.metrics["combined_score"] = 0.0
                 return stage1_eval_result
 
             # Check threshold
