@@ -273,6 +273,20 @@ def _run_iteration_worker(
         return SerializableResult(error=str(e), iteration=iteration)
 
 
+
+def convergence_score(metrics: Dict[str, Any], metric: str) -> Any:
+    """The score early stopping tracks for these metrics: zero for a failed
+    or timed-out evaluation, whatever metrics it kept from an earlier stage."""
+    if evaluation_failed(metrics):
+        return 0.0
+    if metric in metrics:
+        return metrics[metric]
+    if metric != "combined_score":
+        # User specified a custom metric that doesn't exist
+        logger.warning(f"Early stopping metric '{metric}' not found, using safe numeric average")
+    # Default metric not found, use safe average (standard pattern)
+    return safe_numeric_average(metrics)
+
 class ProcessParallelController:
     """Controller for process-based parallel evolution"""
 
@@ -624,18 +638,9 @@ class ProcessParallelController:
                     # Check early stopping
                     if early_stopping_enabled and child_program.metrics:
                         # Get the metric to track for early stopping
-                        current_score = None
-                        if self.config.early_stopping_metric in child_program.metrics:
-                            current_score = child_program.metrics[self.config.early_stopping_metric]
-                        elif self.config.early_stopping_metric == "combined_score":
-                            # Default metric not found, use safe average (standard pattern)
-                            current_score = safe_numeric_average(child_program.metrics)
-                        else:
-                            # User specified a custom metric that doesn't exist
-                            logger.warning(
-                                f"Early stopping metric '{self.config.early_stopping_metric}' not found, using safe numeric average"
-                            )
-                            current_score = safe_numeric_average(child_program.metrics)
+                        current_score = convergence_score(
+                            child_program.metrics, self.config.early_stopping_metric
+                        )
 
                         if current_score is not None and isinstance(current_score, (int, float)):
                             # Check for improvement

@@ -144,6 +144,25 @@ class TestFailedEvaluationFitness(unittest.TestCase):
             self.assertIs(m.get(EVALUATION_FAILED), True, (code, m))
             self.assertEqual(m["combined_score"], 0.0, (code, m))
 
+    def test_failures_dont_touch_the_evaluators_dict(self):
+        # A later stage's failure marks and zeroes a copy, never the dict
+        # stage one returned, which an evaluator may hand out again.
+        shared = {"combined_score": 0.5, "stage1_passed": 1.0}
+        ev = Evaluator(config=EvaluatorConfig(), evaluation_file=self.path)
+        res = ev._process_evaluation_result(shared)
+        res.metrics[EVALUATION_FAILED] = True
+        res.metrics["combined_score"] = 0.0
+        self.assertEqual(shared, {"combined_score": 0.5, "stage1_passed": 1.0})
+
+    def test_convergence_scores_failures_zero(self):
+        from openevolve.process_parallel import convergence_score
+
+        failed = {"validation_accuracy": 0.35, EVALUATION_FAILED: True, "combined_score": 0.0}
+        self.assertEqual(convergence_score(failed, "validation_accuracy"), 0.0)
+        self.assertEqual(convergence_score({"stage1_passed": 1.0, EVALUATION_FAILED: True}, "combined_score"), 0.0)
+        self.assertEqual(convergence_score({"validation_accuracy": 0.3}, "validation_accuracy"), 0.3)
+        self.assertEqual(convergence_score({"a": 0.2, "b": 0.4}, "combined_score"), 0.30000000000000004)
+
     def test_failure_flags_beat_combined_score(self):
         self.assertEqual(get_fitness_score({"combined_score": 0.24, "timeout": True}, []), 0.0)
         self.assertEqual(get_fitness_score({"combined_score": 0.24, EVALUATION_FAILED: True}, []), 0.0)

@@ -318,8 +318,9 @@ class Evaluator:
             EvaluationResult instance
         """
         if isinstance(result, dict):
-            # Backward compatibility - wrap dict in EvaluationResult
-            return EvaluationResult.from_dict(result)
+            # Backward compatibility - wrap a copy of the dict, which the
+            # evaluator may reuse, since later steps mark and zero it
+            return EvaluationResult.from_dict(dict(result))
         elif isinstance(result, EvaluationResult):
             # New format - use directly
             return result
