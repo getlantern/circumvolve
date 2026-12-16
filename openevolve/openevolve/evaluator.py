@@ -489,6 +489,7 @@ class Evaluator:
                     }
                 )
                 stage1_eval_result.metrics["stage2_passed"] = 0.0
+                stage1_eval_result.metrics[EVALUATION_FAILED] = True
                 return stage1_eval_result
 
             # Merge results from stage 1 and 2
@@ -560,6 +561,7 @@ class Evaluator:
                     }
                 )
                 merged_result.metrics["stage3_passed"] = 0.0
+                merged_result.metrics[EVALUATION_FAILED] = True
                 return merged_result
 
             # Merge stage 3 results

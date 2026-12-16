@@ -35,7 +35,7 @@ def evaluate_stage1(program_path, program_id=None):
         code = f.read()
     if "# SLEEP" in code:
         time.sleep(5)
-    if "RAISE" in code:
+    if "# RAISE" in code:
         raise RuntimeError("boom")
     if "S1NONE" in code:
         return None
@@ -52,6 +52,8 @@ def evaluate_stage2(program_path, program_id=None):
         return {"combined_score": 0.9, "timeout": True}
     if "S2SLEEP" in code:
         time.sleep(5)
+    if "S2RAISE" in code:
+        raise RuntimeError("boom")
     return {"combined_score": 0.6, "stage2_passed": 1.0}
 
 def evaluate_stage3(program_path, program_id=None):
@@ -63,6 +65,8 @@ def evaluate_stage3(program_path, program_id=None):
         return {"combined_score": 0.9, "timeout": True}
     if "S3SLEEP" in code:
         time.sleep(5)
+    if "S3RAISE" in code:
+        raise RuntimeError("boom")
     return {"combined_score": 0.7, "stage3_passed": 1.0}
 """
 
@@ -130,6 +134,14 @@ class TestFailedEvaluationFitness(unittest.TestCase):
         for code in ("# S1FLAGGED", "# S2FLAGGED", "# S3FLAGGED", "# S2SLEEP", "# S3SLEEP"):
             m = self._metrics(code, cascade=True)
             self.assertTrue(m.get("timeout"), (code, m))
+            self.assertEqual(m["combined_score"], 0.0, (code, m))
+
+    def test_a_raising_later_stage_fails(self):
+        # A later stage that raises marks the result failed, so it scores
+        # zero like a timeout, not the earlier stage's score.
+        for code in ("# S2RAISE", "# S3RAISE"):
+            m = self._metrics(code, cascade=True)
+            self.assertIs(m.get(EVALUATION_FAILED), True, (code, m))
             self.assertEqual(m["combined_score"], 0.0, (code, m))
 
     def test_failure_flags_beat_combined_score(self):
