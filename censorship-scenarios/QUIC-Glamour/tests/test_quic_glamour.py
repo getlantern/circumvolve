@@ -945,8 +945,14 @@ def test_a_run_is_its_directory(tmp_path):
     # the run comes back marked.
     # The fork's own OpenEvolve, which the launcher runs, not whichever
     # one this environment has installed.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "openevolve"))
+    fork = Path(__file__).resolve().parents[3] / "openevolve"
+    sys.path.insert(0, str(fork))
+    from openevolve.prompt import templates
     from openevolve.prompt.templates import TemplateManager
+
+    # A session that imported another OpenEvolve first fails here, rather
+    # than testing that one's loader.
+    assert Path(templates.__file__).resolve().is_relative_to(fork), templates.__file__
 
     marked = out / "prompts" / "diff_user.txt"
     marked.write_text(marked.read_text() + "\nRUN-COPY-MARKER\n")
@@ -1225,6 +1231,8 @@ def test_build_sh_labels_the_images():
     # arguments, where a failure stops the script.
     assert src.count('--label "$label=$harness_sha"') == 1 and src.count('--label "$label=$opengfw_sha"') == 1
     assert 'harness_sha=$(sha ' in src and 'opengfw_sha=$(sha ' in src and f"label={opengfw.SOURCE_LABEL}" in src
+    first_build = src.index("docker build ")
+    assert src.index("harness_sha=$(sha ") < first_build and src.index("opengfw_sha=$(sha ") < first_build
     assert 'sha "$here/evaluator_setup/harness/glamour-loop"' in src and 'sha "$opengfw/Dockerfile.opengfw"' in src
 
 

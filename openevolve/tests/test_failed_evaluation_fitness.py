@@ -173,4 +173,5 @@ class TestTargetSkipsFailures(unittest.TestCase):
         from openevolve import process_parallel
 
         src = inspect.getsource(process_parallel)
-        self.assertIn("not evaluation_failed(child_program.metrics)", src)
+        self.assertIn("and not evaluation_failed(child_program.metrics)", src)
+        self.assertNotIn("or not evaluation_failed(child_program.metrics)", src)
