@@ -14,6 +14,7 @@ not a real censor, and nothing scored here is deployed or seeds a live
 search without being scored live.
 """
 
+import hashlib
 import io
 import logging
 import os
@@ -52,10 +53,26 @@ def render_config(dst: str, forbidden_domain: str) -> None:
         f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain))
 
 
-def ensure_images(client) -> None:
-    """Builds the images a run needs when they're missing. The harness
-    image needs the linux glamour-loop binary that build.sh puts in
-    evaluator_setup/harness."""
+# SOURCE_LABEL ties an image to what it was built from: the SHA-256 of the
+# linux glamour-loop in the harness image, and of Dockerfile.opengfw for
+# OpenGFW's. build.sh sets it.
+SOURCE_LABEL = "org.circumvolve.quic-glamour.source"
+HARNESS_BINARY = os.path.join(HARNESS_SETUP, "glamour-loop")
+OPENGFW_DOCKERFILE = os.path.join(OPENGFW_SETUP, "Dockerfile.opengfw")
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_images(client, sources: Dict[str, str]) -> None:
+    """Builds the images a run needs when they're missing, labeled with
+    their sources. The harness image needs the linux glamour-loop binary
+    that build.sh puts in evaluator_setup/harness."""
     import docker
 
     for tag, context, dockerfile in (
@@ -67,21 +84,31 @@ def ensure_images(client) -> None:
             continue
         except docker.errors.ImageNotFound:
             pass
-        if tag == HARNESS_IMAGE and not os.path.exists(os.path.join(HARNESS_SETUP, "glamour-loop")):
-            raise StageError("no linux glamour-loop binary in evaluator_setup/harness; run build.sh")
-        client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True)
+        client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True,
+                            labels={SOURCE_LABEL: sources[tag]})
 
 
-def image_ids(client=None) -> Dict[str, str]:
-    """The IDs the image tags name now, building any that are missing. A
-    run's snapshot records them once, and its batches start containers by
-    those IDs, so retagging an image mid-run changes nothing for it."""
+def image_ids(sources: Dict[str, str], client=None) -> Dict[str, str]:
+    """The IDs the image tags name now, building any that are missing, each
+    of which must carry the source hash given for it in sources: an image
+    built from other sources (an older glamour-loop, without the ready line
+    a batch waits for, say) is refused. A run's snapshot records the IDs
+    once, and its batches start containers by them, so retagging an image
+    mid-run changes nothing for it."""
     try:
         import docker
 
         client = client or docker.from_env()
-        ensure_images(client)
-        return {tag: client.images.get(tag).id for tag in (OPENGFW_IMAGE, HARNESS_IMAGE)}
+        ensure_images(client, sources)
+        ids = {}
+        for tag in (OPENGFW_IMAGE, HARNESS_IMAGE):
+            image = client.images.get(tag)
+            got = (image.labels or {}).get(SOURCE_LABEL)
+            if got != sources[tag]:
+                raise StageError(f"{tag} wasn't built from this checkout's sources ({SOURCE_LABEL} is {got}, "
+                                 f"want {sources[tag]}); run build.sh")
+            ids[tag] = image.id
+        return ids
     except StageError:
         raise
     except Exception as e:
@@ -115,9 +142,11 @@ def wait_ready(server, label: str) -> None:
     deadline = time.monotonic() + READY_TIMEOUT_S
     while True:
         out = server.logs(stdout=True, stderr=False) or b""
-        if any(l.startswith(b"ready ") for l in out.splitlines()):
-            return
         server.reload()
+        # A ready line counts only from a server still running now: the
+        # logs keep the line of one that has since exited.
+        if server.status == "running" and any(l.startswith(b"ready ") for l in out.splitlines()):
+            return
         if server.status not in ("created", "running") or time.monotonic() >= deadline:
             err = server.logs(stdout=False, stderr=True) or b""
             raise StageError(f"{label}: the server never got ready ({server.status}): "
@@ -178,7 +207,7 @@ def run_batch(
             sysctls={
                 "net.ipv4.ip_forward": "1",
             },
-            volumes={config_dir: {"bind": "/etc/opengfw", "mode": "ro"}},
+            volumes={os.path.abspath(config_dir): {"bind": "/etc/opengfw", "mode": "ro"}},
             network_mode="bridge",
             labels={"org.circumvolve.quic-glamour": "middlebox"},
         )

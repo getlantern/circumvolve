@@ -50,7 +50,7 @@ class NoRun(Exception):
 
 def run_dir(s) -> str:
     """The run's directory: run_dir from its config, else runs/<run_id>."""
-    return s.path(s.run_dir) if s.run_dir else os.path.join(HERE, "runs", s.run_id)
+    return os.path.abspath(s.path(s.run_dir) if s.run_dir else os.path.join(HERE, "runs", s.run_id))
 
 
 @contextmanager
@@ -83,7 +83,7 @@ class Snapshot:
     def __init__(self, directory: str):
         from evaluator import settings_from_dict
 
-        self.run_dir = directory
+        self.run_dir = directory = os.path.abspath(directory)
         self.dir = os.path.join(directory, "snapshot")
         if not os.path.exists(os.path.join(self.dir, "manifest.json")):
             raise NoRun(f"no run snapshot in {directory}")
@@ -135,7 +135,17 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         f.write(positive)
     opengfw.render_config(os.path.join(dst, "opengfw"), s.forbidden_domain)
     _write_json(os.path.join(dst, "settings.json"), asdict(s))
-    images = opengfw.image_ids() if freeze_images else None
+    images = None
+    if freeze_images:
+        # The harness image must hold this glamour-loop's linux build, the
+        # copy kept here, and OpenGFW's be built from this Dockerfile.
+        if not os.path.exists(opengfw.HARNESS_BINARY):
+            raise opengfw.StageError("no linux glamour-loop in evaluator_setup/harness; run build.sh")
+        shutil.copy2(opengfw.HARNESS_BINARY, os.path.join(dst, "bin", "glamour-loop-linux"))
+        images = opengfw.image_ids({
+            opengfw.HARNESS_IMAGE: _sha256(os.path.join(dst, "bin", "glamour-loop-linux")),
+            opengfw.OPENGFW_IMAGE: _sha256(opengfw.OPENGFW_DOCKERFILE),
+        })
     files = {}
     for root, _, names in os.walk(dst):
         for n in names:

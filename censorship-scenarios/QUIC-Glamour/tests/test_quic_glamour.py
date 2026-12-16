@@ -145,12 +145,16 @@ IMAGES = {"opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256
 
 
 @pytest.fixture(autouse=True)
-def fake_images(request):
-    """Image IDs without docker, except where image_ids itself is tested."""
-    if request.node.name in ("test_opengfw_in_docker", "test_image_ids"):
+def fake_images(request, tmp_path_factory):
+    """Image IDs without docker, and a linux glamour-loop to freeze, except
+    where those themselves are tested."""
+    if request.node.name in ("test_opengfw_in_docker",) or request.node.name.startswith("test_image_ids"):
         yield
         return
-    with mock.patch.object(opengfw, "image_ids", return_value=dict(IMAGES)) as m:
+    linux = tmp_path_factory.mktemp("harness") / "glamour-loop"
+    linux.write_bytes(b"glamour-loop for linux")
+    with mock.patch.object(opengfw, "image_ids", return_value=dict(IMAGES)) as m, \
+            mock.patch.object(opengfw, "HARNESS_BINARY", str(linux)):
         yield m
 
 
@@ -254,7 +258,7 @@ def _ensure_in_process(args):
     import snapshot as sn
 
     s = ev.Settings(run_dir=os.path.join(tmp, "run"), glamour_bin=os.path.join(tmp, "glamour"),
-                    harness_bin=os.path.join(tmp, "loop"))
+                    harness_bin=os.path.join(tmp, "loop"), fitness="loopback")
     return sn.ensure(s).manifest()["id"]
 
 
@@ -863,6 +867,44 @@ def test_launch_uses_only_the_run(tmp_path, monkeypatch):
     assert env[evaluator.RUN_ENV] == str(out) and "QUIC_GLAMOUR_CONFIG" not in env
 
 
+def test_relative_run_paths_become_absolute(tmp_path, monkeypatch):
+    import run_search
+
+    monkeypatch.chdir(tmp_path)
+    out = run_search.run_dir("runs", "rules-only", "cn")
+    assert os.path.isabs(out) and out.startswith(str(tmp_path))
+    rel = os.path.relpath(out, tmp_path)
+    with open(os.path.join(out, "config.yaml"), "w") as f:
+        f.write(f"database:\n  seed_programs_paths: [{out}/seeds/00-empty.json]\n")
+    cmd, env = run_search.launch(rel)
+    assert env[evaluator.RUN_ENV] == out and cmd[3] == f"{out}/code/evaluator.py"
+    # A run named relatively is opened absolutely, and its batches mount
+    # absolute paths.
+    snapshot.ensure(settings(tmp_path, run="r"))
+    monkeypatch.setenv(evaluator.RUN_ENV, "r")
+    assert evaluator.launch_run() == str(tmp_path / "r")
+    snap = snapshot.open_run("r")
+    assert os.path.isabs(snap.run_dir) and os.path.isabs(snap.opengfw_config)
+    client, _ = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    batch(client, [("a", b"{}")], 2, config_dir="r/snapshot/opengfw")
+    (source,) = client.containers.run.call_args.kwargs["volumes"]
+    assert source == str(tmp_path / "r" / "snapshot" / "opengfw")
+
+
+def test_seeds_are_scored_by_the_runs_own_evaluator(tmp_path):
+    run = tmp_path / "run"
+    (run / "code").mkdir(parents=True)
+    (run / "code" / "evaluator.py").write_text(
+        "import os\nfrom types import SimpleNamespace\n"
+        "def evaluate(p):\n"
+        "    return SimpleNamespace(metrics={'combined_score': 0.25, 'success_rate': 0.5},\n"
+        "                           artifacts={'family': 'frozen', 'stage': os.environ['QUIC_GLAMOUR_RUN']})\n")
+    seed = tmp_path / "s.json"
+    seed.write_text("{}")
+    (r,) = make_config.score_seeds(str(run), [str(seed)])
+    assert r == {"seed": "s", "score": 0.25, "success_rate": 0.5, "family": "frozen", "stage": str(run), "error": ""}
+
+
 def _checkout_copy(tmp_path):
     """A copy of this scenario's checkout, to edit during a run."""
     import shutil
@@ -872,6 +914,7 @@ def _checkout_copy(tmp_path):
     shutil.copytree(HERE, co, ignore=shutil.ignore_patterns("runs", "cache", "harness", "tests", "__pycache__",
                                                            "evaluator_setup", ".pytest_cache"))
     os.symlink(os.path.join(HERE, "..", "QUIC-SNI-Blocking"), root / "QUIC-SNI-Blocking")
+    os.symlink(os.path.join(HERE, "..", "..", "openevolve"), tmp_path / "openevolve")
     return co
 
 
@@ -881,17 +924,22 @@ def test_a_run_is_its_directory(tmp_path):
     out = tmp_path / "run"
     env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH", evaluator.RUN_ENV)}
     py = sys.executable
-    subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "loopback"],
+    subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "loopback", "--score-seeds"],
                    check=True, capture_output=True, env=env)
     manifest = (out / "snapshot" / "manifest.json").read_text()
     seed = out / "seeds" / "04-builtin-initial-decoy.json"
     seed_bytes = seed.read_bytes()
     assert sorted(os.listdir(out / "code")) == sorted(make_config.CODE)
+    scored = json.loads((out / "seed_results.json").read_text())
+    assert len(scored) == 9 and all(r["stage"] == "loopback" for r in scored), scored
     import yaml
 
     cfg = yaml.safe_load((out / "config.yaml").read_text())
     assert all(p.startswith(str(out / "seeds")) for p in cfg["database"]["seed_programs_paths"])
     assert cfg["scenario_config"]["run_dir"] == str(out)
+    # OpenEvolve's prompt templates are the run's copy, every one of them.
+    assert cfg["prompt"]["template_dir"] == str(out / "prompts")
+    assert sorted(os.listdir(out / "prompts")) == sorted(os.listdir(make_config.OPENEVOLVE_PROMPTS))
 
     # The checkout changes mid-run: its config, its seeds, its evaluator.
     (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n")
@@ -945,21 +993,33 @@ def test_render_config_has_the_domain(tmp_path):
     assert (tmp_path / "cfg" / "config.toml").exists()
 
 
-def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True):
+def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=()):
     """A mock docker client: run makes the middlebox, create the servers
     and clients, each with the next IP; servers print their ready line
     unless ready is False; clients print client_logs in turn and exit with
-    exit_code; the kinds in stopped have stopped running."""
+    exit_code; the kinds in stopped have stopped running, and those in dies
+    stop during the trials (seen at their last reload)."""
     client = mock.MagicMock()
     made = []
     ip = iter(ips)
     logs = iter(client_logs)
+    # Reloads before the post-trial check: the server's ready check and
+    # address, the middlebox's address.
+    alive = {"server": 2, "middlebox": 1}
 
     def container(kind):
         c = mock.MagicMock(name=kind)
         c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": next(ip)}}}}
         c.kind = kind
         c.status = "exited" if kind in stopped else "running"
+        if kind in dies:
+            reloads = []
+
+            def reload():
+                reloads.append(1)
+                c.status = "running" if len(reloads) <= alive[kind] else "exited"
+
+            c.reload.side_effect = reload
         if kind == "server":
             line = b"ready 0.0.0.0:4433\n" if ready else b""
             c.logs.side_effect = lambda stdout, stderr: line if stdout else b"bind: address in use"
@@ -1023,8 +1083,10 @@ ONE = b'{"stage":"done","byte_exact":true}\n'
     (ONE, {"exit_code": 1}, "after 1 of 2"),
     (ONE, {"exit_code": 0}, "after 1 of 2"),
     (TWO + ONE, {"exit_code": 0}, "after 3 of 2"),
-    (TWO, {"stopped": ("server",)}, "server container stopped"),
-    (TWO, {"stopped": ("middlebox",)}, "middlebox container stopped"),
+    (TWO, {"dies": ("server",)}, "server container stopped"),
+    (TWO, {"dies": ("middlebox",)}, "middlebox container stopped"),
+    # A server that printed its ready line and exited isn't ready.
+    (TWO, {"stopped": ("server",)}, "server never got ready \\(exited\\)"),
 ])
 def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
     client, made = docker_client([logs], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], **kw)
@@ -1084,16 +1146,72 @@ def test_a_server_that_never_gets_ready_is_the_stage_failing(stopped):
         c.remove.assert_called_once_with(force=True)
 
 
-def test_image_ids():
+SOURCES = {opengfw.OPENGFW_IMAGE: "f" * 64, opengfw.HARNESS_IMAGE: "h" * 64}
+
+
+def labeled_client(labels):
     client = mock.MagicMock()
-    client.images.get.side_effect = lambda tag: SimpleNamespace(id="id-" + tag)
+    client.images.get.side_effect = lambda tag: SimpleNamespace(id="id-" + tag, labels={opengfw.SOURCE_LABEL: labels[tag]})
+    return client
+
+
+def test_image_ids():
+    client = labeled_client(SOURCES)
     with mock.patch.object(opengfw, "ensure_images") as ensure:
-        ids = opengfw.image_ids(client)
-    ensure.assert_called_once_with(client)
+        ids = opengfw.image_ids(SOURCES, client)
+    ensure.assert_called_once_with(client, SOURCES)
     assert ids == {opengfw.OPENGFW_IMAGE: "id-" + opengfw.OPENGFW_IMAGE, opengfw.HARNESS_IMAGE: "id-" + opengfw.HARNESS_IMAGE}
     client.images.get.side_effect = RuntimeError("gone")
     with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="gone"):
-        opengfw.image_ids(client)
+        opengfw.image_ids(SOURCES, client)
+
+
+@pytest.mark.parametrize("tag", [opengfw.HARNESS_IMAGE, opengfw.OPENGFW_IMAGE])
+def test_image_ids_refuses_an_image_built_from_other_sources(tag):
+    client = labeled_client({**SOURCES, tag: "0" * 64})
+    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match=f"{tag}.*run build.sh"):
+        opengfw.image_ids(SOURCES, client)
+    unlabeled = mock.MagicMock()
+    unlabeled.images.get.side_effect = lambda t: SimpleNamespace(id="x", labels=None)
+    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="run build.sh"):
+        opengfw.image_ids(SOURCES, unlabeled)
+
+
+def test_image_ids_builds_missing_images_labeled():
+    import docker
+
+    client = mock.MagicMock()
+    client.images.get.side_effect = docker.errors.ImageNotFound("no")
+    opengfw.ensure_images(client, SOURCES)
+    labels = {c.kwargs["tag"]: c.kwargs["labels"][opengfw.SOURCE_LABEL] for c in client.images.build.call_args_list}
+    assert labels == SOURCES
+
+
+def test_image_ids_the_snapshot_wants(tmp_path):
+    # The harness image's label must be the hash of the linux glamour-loop
+    # the snapshot keeps, OpenGFW's that of its Dockerfile.
+    linux = tmp_path / "glamour-loop-linux"
+    linux.write_bytes(b"linux build")
+    got = {}
+    with mock.patch.object(opengfw, "HARNESS_BINARY", str(linux)), \
+            mock.patch.object(opengfw, "image_ids", side_effect=lambda s: got.update(s) or dict(IMAGES)):
+        snap = snapshot.ensure(settings(tmp_path))
+    with open(snap.dir + "/bin/glamour-loop-linux", "rb") as f:
+        assert f.read() == b"linux build"
+    assert got == {opengfw.HARNESS_IMAGE: hashlib.sha256(b"linux build").hexdigest(),
+                   opengfw.OPENGFW_IMAGE: opengfw.sha256_file(opengfw.OPENGFW_DOCKERFILE)}
+    assert snap.manifest()["files"]["bin/glamour-loop-linux"] == got[opengfw.HARNESS_IMAGE]
+    # With no linux build at all, an OpenGFW run isn't created.
+    with mock.patch.object(opengfw, "HARNESS_BINARY", str(tmp_path / "none")), \
+            pytest.raises(opengfw.StageError, match="run build.sh"):
+        snapshot.ensure(settings(tmp_path, run="other"))
+
+
+def test_build_sh_labels_the_images():
+    with open(os.path.join(HERE, "build.sh")) as f:
+        src = f.read()
+    assert src.count(f'--label "$label=$(sha ') == 2 and f"label={opengfw.SOURCE_LABEL}" in src
+    assert 'sha "$here/evaluator_setup/harness/glamour-loop"' in src and 'sha "$opengfw/Dockerfile.opengfw"' in src
 
 
 def test_opengfw_docker_errors_are_stage_errors():

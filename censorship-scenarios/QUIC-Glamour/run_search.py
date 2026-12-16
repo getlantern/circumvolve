@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Runs one QUIC-Glamour search: creates a new run with make_config.py,
 then runs OpenEvolve on the run's own copies of the seeds and evaluator.
-Run build.sh first."""
+Run build.sh first.
+
+The rule for a run: it reads only its own directory (its config, snapshot,
+code, seeds and prompt templates, all frozen when it was created), and the
+checkout must not be rebuilt or edited while a run is going. Rebuild or
+edit between runs, and start a new run to use the change."""
 
 import argparse
 import json
@@ -23,7 +28,7 @@ def run_dir(output: str, scenario: str, country: str) -> str:
     """Creates a directory no other run shares, launched in the same second
     or not: its config, logs and OpenEvolve output go there."""
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    out = os.path.join(output, scenario, country, f"{stamp}-{uuid.uuid4().hex[:8]}")
+    out = os.path.abspath(os.path.join(output, scenario, country, f"{stamp}-{uuid.uuid4().hex[:8]}"))
     os.makedirs(out)
     return out
 
@@ -53,7 +58,8 @@ def main():
 def launch(out: str, iterations=None) -> tuple:
     """OpenEvolve's command for the run in out, made by make_config.py: its
     config, its frozen seeds and its frozen evaluator, never the checkout's,
-    with the run named in QUIC_GLAMOUR_RUN."""
+    with the run named in QUIC_GLAMOUR_RUN, by its absolute path."""
+    out = os.path.abspath(out)
     with open(os.path.join(out, "config.yaml"), encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     initial = cfg["database"]["seed_programs_paths"][0]

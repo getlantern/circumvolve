@@ -62,21 +62,34 @@ def seeds_section(results: list) -> str:
     return "\n".join(lines) + "\n"
 
 
-def score_seeds(paths: list, settings) -> list:
-    import evaluator
+_SCORE = """
+import importlib.util, json, os, sys
+code = os.path.join(os.environ["QUIC_GLAMOUR_RUN"], "code")
+sys.path.insert(0, code)
+spec = importlib.util.spec_from_file_location("evaluator", os.path.join(code, "evaluator.py"))
+ev = importlib.util.module_from_spec(spec)
+sys.modules["evaluator"] = ev
+spec.loader.exec_module(ev)
+out = []
+for p in sys.argv[1:]:
+    r = ev.evaluate(p)
+    out.append({"seed": os.path.splitext(os.path.basename(p))[0],
+                "score": r.metrics.get("combined_score", 0.0), "success_rate": r.metrics.get("success_rate", 0.0),
+                "family": r.artifacts.get("family", ""), "stage": r.artifacts.get("stage", ""),
+                "error": r.artifacts.get("error", "")})
+print(json.dumps(out))
+"""
 
-    out = []
-    for p in paths:
-        res = evaluator.evaluate(p, settings)
-        out.append({
-            "seed": os.path.splitext(os.path.basename(p))[0],
-            "score": res.metrics.get("combined_score", 0.0),
-            "success_rate": res.metrics.get("success_rate", 0.0),
-            "family": res.artifacts.get("family", ""),
-            "stage": res.artifacts.get("stage", ""),
-            "error": res.artifacts.get("error", ""),
-        })
-    return out
+
+def score_seeds(run: str, paths: list) -> list:
+    """Scores the seeds with the run's own frozen evaluator, in a process of
+    its own, as OpenEvolve will, never with the checkout's."""
+    env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH")}
+    env["QUIC_GLAMOUR_RUN"] = run
+    p = subprocess.run([sys.executable, "-c", _SCORE, *paths], capture_output=True, text=True, env=env, cwd=run)
+    if p.returncode != 0:
+        raise SystemExit(f"scoring the seeds failed: {p.stderr.strip()[-2000:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1])
 
 
 def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md: str) -> str:
@@ -117,6 +130,20 @@ def freeze_run_files(out: str, seeds: list) -> list:
     return copies
 
 
+# The prompt templates OpenEvolve loads by default, from the OpenEvolve the
+# run is launched with (run_search.py).
+OPENEVOLVE_PROMPTS = os.path.join(HERE, "..", "..", "openevolve", "openevolve", "prompts", "defaults")
+
+
+def freeze_prompts(out: str) -> str:
+    """Copies OpenEvolve's prompt templates into <out>/prompts, whose copy
+    of every template overrides the default (prompt.template_dir), so its
+    workers never read the checkout's."""
+    dst = os.path.join(out, "prompts")
+    shutil.copytree(OPENEVOLVE_PROMPTS, dst)
+    return dst
+
+
 def build(args) -> tuple:
     out = getattr(args, "out", None)
     if out and os.path.exists(out) and os.listdir(out):
@@ -147,16 +174,16 @@ def build(args) -> tuple:
         snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "opengfw")
         glamour_bin = snap.glamour
         paths = freeze_run_files(out, paths)
+        cfg["prompt"]["template_dir"] = freeze_prompts(out)
 
     results = []
     if args.seed_results:
         with open(args.seed_results, encoding="utf-8") as f:
             results = json.load(f)
     elif args.score_seeds:
-        import evaluator
-
-        settings = evaluator.settings_from_dict(sc)
-        results = score_seeds(paths, settings)
+        if not out:
+            raise SystemExit("--score-seeds needs a run: give --out")
+        results = score_seeds(out, paths)
 
     cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))
     cfg["database"]["seed_programs_paths"] = paths

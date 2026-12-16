@@ -21,6 +21,12 @@ arm64 | aarch64) arch=arm64 ;;
 *) arch=amd64 ;;
 esac
 (cd "$here/harness" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$here/evaluator_setup/harness/glamour-loop" .)
-docker build -q -t quic-glamour-harness:latest -f "$here/evaluator_setup/harness/Dockerfile.harness" "$here/evaluator_setup/harness"
+# Each image is labeled with what it was built from, and a run's snapshot
+# refuses one whose label doesn't match (opengfw.py's SOURCE_LABEL).
+label=org.circumvolve.quic-glamour.source
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+docker build -q -t quic-glamour-harness:latest --label "$label=$(sha "$here/evaluator_setup/harness/glamour-loop")" \
+	-f "$here/evaluator_setup/harness/Dockerfile.harness" "$here/evaluator_setup/harness"
 opengfw=$here/../QUIC-SNI-Blocking/evaluator_setup/opengfw
-docker build -q -t opengfw:latest -f "$opengfw/Dockerfile.opengfw" "$opengfw"
+docker build -q -t opengfw:latest --label "$label=$(sha "$opengfw/Dockerfile.opengfw")" \
+	-f "$opengfw/Dockerfile.opengfw" "$opengfw"

@@ -231,7 +231,7 @@ def launch_run() -> str:
     the run whose code/ directory this file is a frozen copy in. Never the
     checkout's config."""
     if os.environ.get(RUN_ENV):
-        return os.environ[RUN_ENV]
+        return os.path.abspath(os.environ[RUN_ENV])
     parent = os.path.dirname(HERE)
     if os.path.basename(HERE) == "code" and os.path.exists(os.path.join(parent, "snapshot", "manifest.json")):
         return parent
