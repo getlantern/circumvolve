@@ -28,7 +28,7 @@ import (
 	"math/big"
 	"net"
 	"os"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/getlantern/glamour"
@@ -238,7 +238,7 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 	}
 	wire := &counter{Conn: raw}
 	defer func() {
-		r.WireOut, r.WireIn, r.Datagrams = wire.out.Load(), wire.in.Load(), wire.dgs.Load()
+		r.WireOut, r.WireIn, r.Datagrams = wire.totals()
 		r.WireBytes = r.WireOut + r.WireIn
 		r.ElapsedMS = time.Since(start).Milliseconds()
 	}()
@@ -319,23 +319,39 @@ func checkBytes(n int) error {
 	return nil
 }
 
-// counter counts the UDP payload bytes a client socket sends and receives.
+// counter counts the UDP payload bytes a client socket sends and receives,
+// and the datagrams it sent. A write and its count happen under mu, which
+// totals takes too, so a total read after Close includes any write a timer
+// had already begun.
 type counter struct {
 	net.Conn
-	out, in, dgs atomic.Int64
+	mu           sync.Mutex
+	out, in, dgs int64
 }
 
 func (c *counter) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	n, err := c.Conn.Write(b)
-	c.out.Add(int64(n))
-	c.dgs.Add(1)
+	c.out += int64(n)
+	if err == nil {
+		c.dgs++
+	}
 	return n, err
 }
 
 func (c *counter) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	c.in.Add(int64(n))
+	c.mu.Lock()
+	c.in += int64(n)
+	c.mu.Unlock()
 	return n, err
+}
+
+func (c *counter) totals() (out, in, dgs int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.out, c.in, c.dgs
 }
 
 // connPacketConn presents a connected glamour.Conn to quic-go as the

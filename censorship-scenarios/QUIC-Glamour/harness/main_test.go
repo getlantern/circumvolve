@@ -14,6 +14,63 @@ import (
 	"github.com/getlantern/glamour"
 )
 
+// fakeConn is a net.Conn whose writes fail with err, or block until
+// release is closed.
+type fakeConn struct {
+	net.Conn
+	err     error
+	started chan struct{}
+	release chan struct{}
+}
+
+func (f *fakeConn) Write(b []byte) (int, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	if f.release != nil {
+		close(f.started)
+		<-f.release
+	}
+	return len(b), nil
+}
+
+// A datagram is counted only when its write succeeds.
+func TestCounterCountsSentDatagrams(t *testing.T) {
+	c := &counter{Conn: &fakeConn{err: errors.New("no route")}}
+	c.Write(make([]byte, 100))
+	if out, _, dgs := c.totals(); out != 0 || dgs != 0 {
+		t.Fatalf("a failed write counted: %d bytes, %d datagrams", out, dgs)
+	}
+	c = &counter{Conn: &fakeConn{}}
+	c.Write(make([]byte, 100))
+	if out, _, dgs := c.totals(); out != 100 || dgs != 1 {
+		t.Fatalf("%d bytes, %d datagrams", out, dgs)
+	}
+}
+
+// Totals read while a write is under way, as after Close with a timer
+// still sending, wait for it and include it.
+func TestCounterTotalsWaitForAWriteInProgress(t *testing.T) {
+	f := &fakeConn{started: make(chan struct{}), release: make(chan struct{})}
+	c := &counter{Conn: f}
+	go c.Write(make([]byte, 100))
+	<-f.started
+	got := make(chan int64, 1)
+	go func() {
+		out, _, _ := c.totals()
+		got <- out
+	}()
+	select {
+	case out := <-got:
+		t.Fatalf("totals returned %d during a write", out)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(f.release)
+	if out := <-got; out != 100 {
+		t.Fatalf("totals %d, want the write's 100", out)
+	}
+}
+
 // Each failure reports the stage that tells the evaluator whose it is: the
 // host's sockets fail at listen and dial, the spec's server side at serve.
 func TestSetupStages(t *testing.T) {
@@ -68,9 +125,9 @@ func builtin(t *testing.T, name string) *glamour.Program {
 }
 
 func TestMain(m *testing.M) {
-	if args := os.Getenv("GLAMOUR_LOOP_ARGS"); args != "" {
-		// Run as glamour-loop itself, for tests of the command.
-		os.Args = append([]string{"glamour-loop"}, strings.Split(args, " ")...)
+	if os.Getenv("GLAMOUR_LOOP_CHILD") == "1" {
+		// Run as glamour-loop itself, with this process's own arguments,
+		// for tests of the command.
 		main()
 		os.Exit(0)
 	}
@@ -81,12 +138,17 @@ func TestMain(m *testing.M) {
 // The server prints its ready line on stdout only once it listens: a
 // client dialing the printed address completes a transfer.
 func TestServerReadyLine(t *testing.T) {
-	spec := filepath.Join(t.TempDir(), "spec.json")
+	// A path with a space, passed as one argument.
+	dir := filepath.Join(t.TempDir(), "with space")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spec := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "GLAMOUR_LOOP_ARGS=server --spec "+spec+" --listen 127.0.0.1:0")
+	cmd := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0")
+	cmd.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

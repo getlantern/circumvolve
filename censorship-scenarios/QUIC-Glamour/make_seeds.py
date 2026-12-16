@@ -119,10 +119,12 @@ def scenarios(glamour_specs: str, domain: str) -> dict:
 
 def write(dest: str, glamour_specs: str, domain: str) -> None:
     sdir, seeds = os.path.join(dest, "scenarios"), os.path.join(dest, "seeds")
+    # Load everything first: a failed load leaves the old outputs as they are.
+    all_scenarios = scenarios(glamour_specs, domain)
     shutil.rmtree(sdir, ignore_errors=True)
     shutil.rmtree(seeds, ignore_errors=True)
     os.makedirs(sdir)
-    for name, (base, seed_list) in scenarios(glamour_specs, domain).items():
+    for name, (base, seed_list) in all_scenarios.items():
         with open(os.path.join(sdir, name + ".json"), "w", encoding="utf-8") as f:
             json.dump(base, f, indent=2)
             f.write("\n")

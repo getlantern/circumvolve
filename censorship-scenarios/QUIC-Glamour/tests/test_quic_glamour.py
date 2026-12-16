@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -121,14 +120,29 @@ def test_family_table_is_fixed():
     assert names[0] == "unshaped" and names[-1] == "unknown"
 
 
-def test_config_bins_family_by_its_index():
-    from openevolve.config import load_config
+FORK_OPENEVOLVE = os.path.abspath(os.path.join(HERE, "..", "..", "openevolve"))
 
-    cfg = load_config(os.path.join(HERE, "config.yaml"))
-    assert cfg.database.feature_dimensions == ["success_rate", "family"]
-    assert cfg.database.feature_bins["family"] == families.NUM_FAMILIES
-    assert cfg.database.feature_bounds["family"] == [0, families.NUM_FAMILIES]
-    assert cfg.database.feature_bounds["success_rate"] == [0, 1]
+
+def in_fork_openevolve(code: str) -> None:
+    """Runs code in a fresh interpreter with the fork's own OpenEvolve, the
+    one the launcher runs, first on sys.path, so no OpenEvolve imported or
+    installed elsewhere can stand in; fails if code fails or if another
+    OpenEvolve was loaded."""
+    prelude = (f"import sys, os\nsys.path.insert(0, {FORK_OPENEVOLVE!r})\nimport openevolve\n"
+               f"assert os.path.realpath(openevolve.__file__).startswith(os.path.realpath({FORK_OPENEVOLVE!r}) + os.sep), "
+               "openevolve.__file__\n")
+    p = subprocess.run([sys.executable, "-c", prelude + code], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+def test_config_bins_family_by_its_index():
+    in_fork_openevolve(
+        "from openevolve.config import load_config\n"
+        f"cfg = load_config({os.path.join(HERE, 'config.yaml')!r})\n"
+        "assert cfg.database.feature_dimensions == ['success_rate', 'family'], cfg.database.feature_dimensions\n"
+        f"assert cfg.database.feature_bins['family'] == {families.NUM_FAMILIES}\n"
+        f"assert cfg.database.feature_bounds['family'] == [0, {families.NUM_FAMILIES}]\n"
+        "assert cfg.database.feature_bounds['success_rate'] == [0, 1]\n")
 
 
 @built
@@ -487,7 +501,7 @@ class Fake:
             stages = self.cand_stage if isinstance(self.cand_stage, list) else [self.cand_stage]
             self.n = getattr(self, "n", 0) + 1
             r = loop_run(self.cand_wire, stages[(self.n - 1) % len(stages)])
-        return SimpleNamespace(stdout=json.dumps(r) + "\n", returncode=0, stderr="")
+        return SimpleNamespace(stdout=json.dumps(r) + "\n", returncode=0 if r["stage"] == "done" else 1, stderr="")
 
     def count(self, cmd):
         return sum(1 for a in self.calls if a[1] == cmd)
@@ -941,22 +955,17 @@ def test_a_run_is_its_directory(tmp_path):
     # OpenEvolve's prompt templates are the run's copy, every one of them.
     assert cfg["prompt"]["template_dir"] == str(out / "prompts")
     assert sorted(os.listdir(out / "prompts")) == sorted(os.listdir(make_config.OPENEVOLVE_PROMPTS))
-    # And OpenEvolve's own loader serves the run's copy: a template marked in
-    # the run comes back marked.
-    # The fork's own OpenEvolve, which the launcher runs, not whichever
-    # one this environment has installed.
-    fork = Path(__file__).resolve().parents[3] / "openevolve"
-    sys.path.insert(0, str(fork))
-    from openevolve.prompt import templates
-    from openevolve.prompt.templates import TemplateManager
-
-    # A session that imported another OpenEvolve first fails here, rather
-    # than testing that one's loader.
-    assert Path(templates.__file__).resolve().is_relative_to(fork), templates.__file__
-
+    # And the fork's own OpenEvolve, loading the run's config, serves the
+    # run's copy: a template marked in the run comes back marked.
     marked = out / "prompts" / "diff_user.txt"
     marked.write_text(marked.read_text() + "\nRUN-COPY-MARKER\n")
-    assert "RUN-COPY-MARKER" in TemplateManager(cfg["prompt"]["template_dir"]).get_template("diff_user")
+    in_fork_openevolve(
+        "from openevolve.config import load_config\n"
+        "from openevolve.prompt.sampler import PromptSampler\n"
+        f"cfg = load_config({str(out / 'config.yaml')!r})\n"
+        f"assert cfg.prompt.template_dir == {str(out / 'prompts')!r}, cfg.prompt.template_dir\n"
+        "t = PromptSampler(cfg.prompt).template_manager.get_template('diff_user')\n"
+        "assert 'RUN-COPY-MARKER' in t\n")
 
     # The checkout changes mid-run: its config, its seeds, its evaluator.
     (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n")
@@ -1218,25 +1227,124 @@ def test_image_ids_the_snapshot_wants(tmp_path):
         snap = snapshot.ensure(settings(tmp_path))
     with open(snap.dir + "/bin/glamour-loop-linux", "rb") as f:
         assert f.read() == b"linux build"
-    assert got == {opengfw.HARNESS_IMAGE: hashlib.sha256(b"linux build").hexdigest(),
+    # The harness label covers its Dockerfile too, as kept in the snapshot.
+    dockerfile_sha = opengfw.sha256_file(opengfw.HARNESS_DOCKERFILE)
+    binary_sha = hashlib.sha256(b"linux build").hexdigest()
+    assert got == {opengfw.HARNESS_IMAGE: hashlib.sha256(f"{dockerfile_sha} {binary_sha}".encode()).hexdigest(),
                    opengfw.OPENGFW_IMAGE: opengfw.sha256_file(opengfw.OPENGFW_DOCKERFILE)}
-    assert snap.manifest()["files"]["bin/glamour-loop-linux"] == got[opengfw.HARNESS_IMAGE]
+    files = snap.manifest()["files"]
+    assert files["bin/glamour-loop-linux"] == binary_sha and files["Dockerfile.harness"] == dockerfile_sha
     # With no linux build at all, an OpenGFW run isn't created.
     with mock.patch.object(opengfw, "HARNESS_BINARY", str(tmp_path / "none")), \
             pytest.raises(opengfw.StageError, match="run build.sh"):
         snapshot.ensure(settings(tmp_path, run="other"))
 
 
-def test_build_sh_labels_the_images():
-    with open(os.path.join(HERE, "build.sh")) as f:
-        src = f.read()
-    # Both images get the label, from digests computed outside docker's
-    # arguments, where a failure stops the script.
-    assert src.count('--label "$label=$harness_sha"') == 1 and src.count('--label "$label=$opengfw_sha"') == 1
-    assert 'harness_sha=$(sha ' in src and 'opengfw_sha=$(sha ' in src and f"label={opengfw.SOURCE_LABEL}" in src
-    first_build = src.index("docker build ")
-    assert src.index("harness_sha=$(sha ") < first_build and src.index("opengfw_sha=$(sha ") < first_build
-    assert 'sha "$here/evaluator_setup/harness/glamour-loop"' in src and 'sha "$opengfw/Dockerfile.opengfw"' in src
+def _run_build_sh(tmp_path, daemon_arch, platform=None):
+    """Runs a copy of build.sh in a scratch tree, with fake go and docker
+    that record what they were asked: returns the docker builds' argument
+    lists, the GOARCH of the linux build and the tree."""
+    import shutil
+    import stat
+
+    root = tmp_path / "tree"
+    co = root / "QUIC-Glamour"
+    (co / "harness").mkdir(parents=True)
+    (co / "evaluator_setup" / "harness").mkdir(parents=True)
+    shutil.copy2(os.path.join(HERE, "build.sh"), co / "build.sh")
+    shutil.copy2(opengfw.HARNESS_DOCKERFILE, co / "evaluator_setup" / "harness" / "Dockerfile.harness")
+    og = root / "QUIC-SNI-Blocking" / "evaluator_setup" / "opengfw"
+    og.mkdir(parents=True)
+    shutil.copy2(opengfw.OPENGFW_DOCKERFILE, og / "Dockerfile.opengfw")
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    log = tmp_path / "log"
+    (fake / "go").write_text('#!/bin/sh\n'
+                             'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+                             f'echo "go GOOS=${{GOOS:-}} GOARCH=${{GOARCH:-}} $out" >> {log}\n'
+                             'printf "binary for %s" "${GOARCH:-host}" > "$out"\n')
+    (fake / "docker").write_text('#!/bin/sh\n'
+                                 f'if [ "$1" = version ]; then echo {daemon_arch}; exit 0; fi\n'
+                                 'printf "docker" >> ' f'{log}\n'
+                                 f'for a in "$@"; do printf " [%s]" "$a" >> {log}; done\n'
+                                 f'echo >> {log}\n')
+    for f in ("go", "docker"):
+        (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
+    env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER")}
+    env["PATH"] = f"{fake}:{env['PATH']}"
+    if platform:
+        env["DOCKER_DEFAULT_PLATFORM"] = platform
+    p = subprocess.run(["sh", str(co / "build.sh")], capture_output=True, text=True, env=env)
+    lines = log.read_text().splitlines() if log.exists() else []
+    builds = [l.split(" [")[1:] for l in lines if l.startswith("docker")]
+    builds = [[a.rstrip("]") for a in b] for b in builds]
+    goarch = [l.split("GOARCH=")[1].split()[0] for l in lines if l.startswith("go GOOS=linux")]
+    return p, builds, goarch, co, og
+
+
+@pytest.mark.parametrize("daemon, platform, want_platform, want_arch", [
+    ("arm64", None, "linux/arm64", "arm64"),
+    ("amd64", None, "linux/amd64", "amd64"),
+    ("arm64", "linux/amd64", "linux/amd64", "amd64"),
+    ("amd64", "linux/arm64/v8", "linux/arm64/v8", "arm64"),
+])
+def test_build_sh_builds_the_harness_for_one_platform(tmp_path, daemon, platform, want_platform, want_arch):
+    p, builds, goarch, co, og = _run_build_sh(tmp_path, daemon, platform)
+    assert p.returncode == 0, p.stderr
+    assert goarch == [want_arch]
+    harness = next(b for b in builds if "quic-glamour-harness:latest" in b)
+    assert harness[harness.index("--platform") + 1] == want_platform
+
+
+def test_build_sh_refuses_an_unsupported_platform(tmp_path):
+    p, builds, _, _, _ = _run_build_sh(tmp_path, "amd64", "linux/riscv64")
+    assert p.returncode != 0 and "unsupported platform" in p.stderr and builds == []
+
+
+def test_build_sh_labels_the_images_as_the_snapshot_checks(tmp_path):
+    p, builds, _, co, og = _run_build_sh(tmp_path, "arm64")
+    assert p.returncode == 0, p.stderr
+    labels = {}
+    for b in builds:
+        tag = b[b.index("-t") + 1]
+        key, value = b[b.index("--label") + 1].split("=", 1)
+        assert key == opengfw.SOURCE_LABEL
+        labels[tag] = value
+    harness_dir = co / "evaluator_setup" / "harness"
+    assert labels == {
+        opengfw.HARNESS_IMAGE: opengfw.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")),
+        opengfw.OPENGFW_IMAGE: opengfw.sha256_file(str(og / "Dockerfile.opengfw")),
+    }
+    # A Dockerfile change alone changes the harness label.
+    with open(harness_dir / "Dockerfile.harness", "a") as f:
+        f.write("# changed\n")
+    assert opengfw.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")) != labels[opengfw.HARNESS_IMAGE]
+
+
+@built
+def test_fake_harness_exits_as_the_real_one(tmp_path):
+    spec = tmp_path / "drop.json"
+    spec.write_text('{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"drop":{}}]}]}')
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"shaping":1}')
+    fake = Fake(cand_stage="handshake")
+    for path in (empty, spec):
+        argv = [LOOP, "loopback", "--spec", str(path), "--timeout", "2s"]
+        real = subprocess.run(argv, capture_output=True, text=True)
+        stage = json.loads(real.stdout)["stage"]
+        assert real.returncode == (0 if stage == "done" else 1)
+        assert fake(argv).returncode == real.returncode, path
+
+
+def test_make_seeds_keeps_outputs_when_loading_fails(tmp_path):
+    import make_seeds
+
+    for d in ("scenarios", "seeds"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "old.json").write_text("{}")
+    with pytest.raises(FileNotFoundError):
+        make_seeds.write(str(tmp_path), str(tmp_path / "no-specs"), "blocked.example")
+    assert (tmp_path / "scenarios" / "old.json").exists() and (tmp_path / "seeds" / "old.json").exists()
 
 
 def test_opengfw_docker_errors_are_stage_errors():

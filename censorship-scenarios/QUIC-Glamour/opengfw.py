@@ -54,11 +54,12 @@ def render_config(dst: str, forbidden_domain: str) -> None:
         f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain))
 
 
-# SOURCE_LABEL ties an image to what it was built from: the SHA-256 of the
-# linux glamour-loop in the harness image, and of Dockerfile.opengfw for
-# OpenGFW's. build.sh sets it.
+# SOURCE_LABEL ties an image to what it was built from: harness_source of
+# the harness image's Dockerfile and linux glamour-loop, and the SHA-256 of
+# Dockerfile.opengfw for OpenGFW's. build.sh sets it.
 SOURCE_LABEL = "org.circumvolve.quic-glamour.source"
 HARNESS_BINARY = os.path.join(HARNESS_SETUP, "glamour-loop")
+HARNESS_DOCKERFILE = os.path.join(HARNESS_SETUP, "Dockerfile.harness")
 OPENGFW_DOCKERFILE = os.path.join(OPENGFW_SETUP, "Dockerfile.opengfw")
 
 
@@ -68,6 +69,13 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def harness_source(dockerfile: str, binary: str) -> str:
+    """The harness image's source label: the SHA-256 of its Dockerfile's
+    and its glamour-loop's digests, space-separated, as build.sh computes
+    it, so a change to either needs a rebuild."""
+    return hashlib.sha256(f"{sha256_file(dockerfile)} {sha256_file(binary)}".encode()).hexdigest()
 
 
 def ensure_images(client, sources: Dict[str, str]) -> None:

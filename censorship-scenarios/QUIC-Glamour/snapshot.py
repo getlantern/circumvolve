@@ -137,13 +137,16 @@ def _build(dst: str, s, freeze_images: bool) -> None:
     _write_json(os.path.join(dst, "settings.json"), asdict(s))
     images = None
     if freeze_images:
-        # The harness image must hold this glamour-loop's linux build, the
-        # copy kept here, and OpenGFW's be built from this Dockerfile.
+        # The harness image must be built from this Dockerfile and hold
+        # this glamour-loop's linux build, the copies kept here, and
+        # OpenGFW's be built from its Dockerfile.
         if not os.path.exists(opengfw.HARNESS_BINARY):
             raise opengfw.StageError("no linux glamour-loop in evaluator_setup/harness; run build.sh")
         shutil.copy2(opengfw.HARNESS_BINARY, os.path.join(dst, "bin", "glamour-loop-linux"))
+        shutil.copy2(opengfw.HARNESS_DOCKERFILE, os.path.join(dst, "Dockerfile.harness"))
         images = opengfw.image_ids({
-            opengfw.HARNESS_IMAGE: _sha256(os.path.join(dst, "bin", "glamour-loop-linux")),
+            opengfw.HARNESS_IMAGE: opengfw.harness_source(os.path.join(dst, "Dockerfile.harness"),
+                                                          os.path.join(dst, "bin", "glamour-loop-linux")),
             opengfw.OPENGFW_IMAGE: _sha256(opengfw.OPENGFW_DOCKERFILE),
         })
     files = {}
