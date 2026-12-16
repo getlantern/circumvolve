@@ -2,8 +2,6 @@
 Program database for OpenEvolve
 """
 
-from fractions import Fraction
-import numbers
 import base64
 import json
 import logging
@@ -19,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
-from openevolve.config import DatabaseConfig
+from openevolve.config import DatabaseConfig, exact_number
 from openevolve.utils.code_utils import calculate_edit_distance
 from openevolve.utils.metrics_utils import safe_numeric_average, get_fitness_score
 
@@ -134,14 +132,6 @@ class Program:
         return cls(**filtered_data)
 
 
-
-def _exact(x) -> Fraction:
-    """x as an exact Fraction. An integer, NumPy's included, converts
-    through int and anything else through float, so NumPy scalars whose
-    own conversion overflows or isn't supported come out exact."""
-    if isinstance(x, numbers.Integral):
-        return Fraction(int(x))
-    return Fraction(float(x))
 
 class ProgramDatabase:
     """
@@ -918,16 +908,18 @@ class ProgramDatabase:
                 lo, hi = self.config.feature_bounds[dim]
                 num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
                 value = program.metrics[dim]
-                # Values at or past a bound take its end bin, and NaN the
-                # first. Inside, the bin is computed exactly: a Fraction holds
-                # a finite float without rounding, so no step overflows and a
-                # category always lands in its own bin.
-                if value != value or value <= lo:
+                # Every comparison and the bin itself are exact, so no step
+                # rounds or overflows and a category always lands in its own
+                # bin. NaN takes the first bin, an infinity its end one, as
+                # does any value at or past a bound.
+                v, l, h = exact_number(value), exact_number(lo), exact_number(hi)
+                if v is None:
+                    bin_idx = num_bins - 1 if float(value) > 0 else 0
+                elif v <= l:
                     bin_idx = 0
-                elif value >= hi:
+                elif v >= h:
                     bin_idx = num_bins - 1
                 else:
-                    v, l, h = _exact(value), _exact(lo), _exact(hi)
                     bin_idx = int((v - l) * num_bins / (h - l))
                 coords.append(max(0, min(num_bins - 1, bin_idx)))
             elif dim in program.metrics:

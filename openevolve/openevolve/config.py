@@ -2,9 +2,11 @@
 Configuration handling for OpenEvolve
 """
 
-import math
+import numbers
 import os
 import re
+from decimal import Decimal
+from fractions import Fraction
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
@@ -274,6 +276,18 @@ class PromptConfig:
     )
 
 
+def exact_number(x) -> Optional[Fraction]:
+    """x as an exact Fraction, or None when it is NaN or infinite. Integers,
+    NumPy's included, convert through int, and Fractions and Decimals as they
+    are; anything else through float, so a NumPy float comes out exact too."""
+    if isinstance(x, numbers.Integral):
+        return Fraction(int(x))
+    if isinstance(x, numbers.Rational) or (isinstance(x, Decimal) and x.is_finite()):
+        return Fraction(x)
+    f = float(x)
+    return Fraction(f) if f - f == 0 else None
+
+
 @dataclass
 class DatabaseConfig:
     """Configuration for the program database"""
@@ -351,13 +365,14 @@ class DatabaseConfig:
 
     def __post_init__(self):
         for dim, bounds in (self.feature_bounds or {}).items():
-            if (
-                not isinstance(bounds, (list, tuple))
-                or len(bounds) != 2
-                or not all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bounds)
-                or not all(math.isfinite(b) for b in bounds)
-                or not bounds[0] < bounds[1]
-            ):
+            ends = (
+                [exact_number(b) for b in bounds]
+                if isinstance(bounds, (list, tuple))
+                and len(bounds) == 2
+                and all(isinstance(b, numbers.Real) and not isinstance(b, bool) for b in bounds)
+                else None
+            )
+            if ends is None or None in ends or not ends[0] < ends[1]:
                 raise ValueError(
                     f"feature_bounds[{dim!r}] must be two finite numbers, low then high: {bounds!r}"
                 )

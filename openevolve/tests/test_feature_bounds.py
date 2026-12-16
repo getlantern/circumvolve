@@ -93,6 +93,24 @@ class TestFeatureBounds(unittest.TestCase):
                 DatabaseConfig(feature_bounds={"family": bad})
         DatabaseConfig(feature_bounds={"family": [0, 12], "success_rate": [0.0, 1.0]})
 
+    def test_mixed_and_exact_types(self):
+        import numpy as np
+        from decimal import Decimal
+        from fractions import Fraction
+        from openevolve.config import DatabaseConfig
+
+        db = _db({"success_rate": [16777215, 16777217], "family": [0, 1]})
+        db.feature_bins_per_dim["family"] = 5
+        self.assertEqual(db._calculate_feature_coords(_prog(0, np.float32(16777216), Fraction(3, 5))), [2, 3])
+        self.assertEqual(db._calculate_feature_coords(_prog(1, float("inf"), Decimal("0.6"))), [4, 3])
+        self.assertEqual(db._calculate_feature_coords(_prog(2, float("-inf"), Decimal("NaN"))), [0, 0])
+        # NumPy rounds 16777219 to float32 16777220 when comparing them.
+        db = _db({"success_rate": [16777219, 16777229], "family": [0, 1]})
+        db.feature_bins_per_dim["success_rate"] = 10
+        self.assertEqual(db._calculate_feature_coords(_prog(3, np.float32(16777220), 0))[0], 1)
+        DatabaseConfig(feature_bounds={"a": [np.int64(0), np.int64(12)], "b": [np.float64(2**53), 2**53 + 1],
+                                       "c": [0, 10**309]})
+
     def test_config_loads_bounds(self):
         import tempfile, os
 
