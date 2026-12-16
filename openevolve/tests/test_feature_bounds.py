@@ -78,6 +78,21 @@ class TestFeatureBounds(unittest.TestCase):
         # Min-max over the two values seen: 0.4 is the top of the range.
         self.assertEqual(db._calculate_feature_coords(_prog(2, 0.4, 1)), [4, 1])
 
+    def test_numpy_metrics_bin_exactly(self):
+        import numpy as np
+
+        db = _db({"success_rate": [0, 1], "family": [0, 2**63 - 1]})
+        db.feature_bins_per_dim["family"] = 12
+        self.assertEqual(db._calculate_feature_coords(_prog(0, np.float32(0.5), np.int64(2**62))), [2, 6])
+
+    def test_bounds_must_be_finite_and_ordered(self):
+        from openevolve.config import DatabaseConfig
+
+        for bad in ([0, float("inf")], [float("nan"), 1], [1, 1], [2, 1], [0], ["0", 1], [True, 2]):
+            with self.assertRaises(ValueError, msg=bad):
+                DatabaseConfig(feature_bounds={"family": bad})
+        DatabaseConfig(feature_bounds={"family": [0, 12], "success_rate": [0.0, 1.0]})
+
     def test_config_loads_bounds(self):
         import tempfile, os
 

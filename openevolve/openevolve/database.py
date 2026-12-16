@@ -3,6 +3,7 @@ Program database for OpenEvolve
 """
 
 from fractions import Fraction
+import numbers
 import base64
 import json
 import logging
@@ -132,6 +133,15 @@ class Program:
 
         return cls(**filtered_data)
 
+
+
+def _exact(x) -> Fraction:
+    """x as an exact Fraction. An integer, NumPy's included, converts
+    through int and anything else through float, so NumPy scalars whose
+    own conversion overflows or isn't supported come out exact."""
+    if isinstance(x, numbers.Integral):
+        return Fraction(int(x))
+    return Fraction(float(x))
 
 class ProgramDatabase:
     """
@@ -917,7 +927,7 @@ class ProgramDatabase:
                 elif value >= hi:
                     bin_idx = num_bins - 1
                 else:
-                    v, l, h = Fraction(value), Fraction(lo), Fraction(hi)
+                    v, l, h = _exact(value), _exact(lo), _exact(hi)
                     bin_idx = int((v - l) * num_bins / (h - l))
                 coords.append(max(0, min(num_bins - 1, bin_idx)))
             elif dim in program.metrics:

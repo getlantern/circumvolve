@@ -2,6 +2,7 @@
 Configuration handling for OpenEvolve
 """
 
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -347,6 +348,19 @@ class DatabaseConfig:
     novelty_llm: Optional["LLMInterface"] = None
     embedding_model: Optional[str] = None
     similarity_threshold: float = 0.99
+
+    def __post_init__(self):
+        for dim, bounds in (self.feature_bounds or {}).items():
+            if (
+                not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2
+                or not all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bounds)
+                or not all(math.isfinite(b) for b in bounds)
+                or not bounds[0] < bounds[1]
+            ):
+                raise ValueError(
+                    f"feature_bounds[{dim!r}] must be two finite numbers, low then high: {bounds!r}"
+                )
 
 
 @dataclass
