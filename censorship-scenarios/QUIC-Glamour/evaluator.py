@@ -579,8 +579,12 @@ def accept_result(metrics: dict, artifacts: dict, settings: Optional[Settings] =
     OpenEvolve received it. OpenEvolve's fork calls it only for a result
     that didn't time out and that it added to its database; a void, failed
     or timed-out result, or one served from the cache, is never written.
-    Returns whether it wrote."""
+    Nor is one OpenEvolve mixed LLM feedback into (llm_* metrics): its
+    combined_score is no longer this evaluator's, and a cache hit would get
+    the feedback mixed in a second time. Returns whether it wrote."""
     if metrics.get(VOID) is True or metrics.get("timeout") is True or metrics.get("evaluation_failed") is True:
+        return False
+    if any(k.startswith("llm_") for k in metrics):
         return False
     if artifacts.get("stage") not in CACHED_STAGES or "cached" in artifacts or not artifacts.get("content_hash"):
         return False

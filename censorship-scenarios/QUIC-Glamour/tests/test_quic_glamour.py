@@ -717,6 +717,8 @@ def test_the_evaluation_never_writes_the_cache(tmp_path):
     ({}, {"stage": "compile"}),
     ({}, {"stage": "ladder", "cached": "/run"}),
     ({}, {"stage": "ladder", "content_hash": ""}),
+    # OpenEvolve mixed LLM feedback into it: a hit would mix it in again.
+    ({"llm_average": 0.24, "llm_quality": 0.24}, {"stage": "ladder"}),
 ])
 def test_accept_result_writes_only_a_scored_result(tmp_path, metrics, artifacts):
     snapshot.ensure(settings(tmp_path))
