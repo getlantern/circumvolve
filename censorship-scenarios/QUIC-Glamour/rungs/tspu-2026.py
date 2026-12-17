@@ -12,7 +12,7 @@
 # host.state is the client's for forwarded traffic.
 #
 # Every verdict is logged with its flow (§19.9, "Onset"):
-#   QG verdict=<trigger|drop|pass> flow=<src ip:port>><dst ip:port> basis=<measured|assumed> reason=<why>
+#   QG verdict=<drop|pass> flow=<src ip:port>><dst ip:port> basis=<measured|assumed> reason=<why>
 #
 # Not modeled:
 # - the 31 domain patterns with "residual clearance" (§4.7, "A datagram
@@ -86,5 +86,5 @@ def process(packet):
     st[seen] = True
     if blocked(info.sni):
         st[key] = now + BLOCK_S
-        verdict("trigger", flow, "measured", "blocked SNI in a v1 Initial; 4-tuple blocked at once (§4.7)")
+        verdict("drop", flow, "measured", "blocked SNI in a v1 Initial; 4-tuple blocked at once (§4.7)")
         return "drop"

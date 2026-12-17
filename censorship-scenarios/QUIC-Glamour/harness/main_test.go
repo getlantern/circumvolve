@@ -511,3 +511,68 @@ func TestTransferSize(t *testing.T) {
 		}
 	}
 }
+
+// stallingSocket passes writes until stall is closed, then blocks every
+// write until the socket is closed, as a full socket buffer does.
+type stallingSocket struct {
+	net.Conn
+	stall   chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	blocked chan struct{}
+	bOnce   sync.Once
+}
+
+func (s *stallingSocket) Write(b []byte) (int, error) {
+	select {
+	case <-s.stall:
+		s.bOnce.Do(func() { close(s.blocked) })
+		<-s.closed
+		return 0, net.ErrClosed
+	default:
+		return s.Conn.Write(b)
+	}
+}
+
+func (s *stallingSocket) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// A run whose socket blocks once its transfer is done still ends, and
+// reports its result and counts: teardown closes the socket rather than
+// waiting behind the blocked write, and QUIC's close is bounded.
+func TestTeardownDoesntWaitOnABlockedSocket(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Serve(p, pc, "blocked.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sock := &stallingSocket{stall: make(chan struct{}), closed: make(chan struct{}), blocked: make(chan struct{})}
+	wrap := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { sock.Conn = c; return sock }
+	defer func() { wrapSocket = wrap }()
+	// The socket stalls during the late exchange's wait.
+	go func() {
+		time.Sleep(time.Second)
+		close(sock.stall)
+	}()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Dial(p, pc.LocalAddr().(*net.UDPAddr), "blocked.example", MinBytes, 5*time.Second,
+			Late{After: 1500 * time.Millisecond, Timeout: time.Second})
+	}()
+	select {
+	case r := <-done:
+		if r.Stage != StageLate || !r.ByteExact || r.Attempted <= r.Datagrams || r.Datagrams == 0 {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("teardown hung behind a write blocked on the socket")
+	}
+}

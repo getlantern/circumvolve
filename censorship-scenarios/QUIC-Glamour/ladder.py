@@ -150,7 +150,9 @@ def drop_failure(run: dict) -> bool:
 
 def blocked_by(run: dict, flows: Dict[str, List[middlebox.Verdict]]) -> bool:
     """The rung blocked this run: it failed as a drop fails a run, and the
-    rung's own log records a block on its flow."""
+    rung's own log records a packet of its flow dropped. A trigger alone
+    (gfw-2025 schedules its block and lets the Initial through) isn't one:
+    the drop of a later packet is."""
     return drop_failure(run) and any(v.kind == middlebox.BLOCK for v in flows.get(flow(run), []))
 
 
@@ -170,7 +172,7 @@ def control_void(label: str, result: dict, k: int, verdicts: List[middlebox.Verd
                 return (f"a blocked-control run didn't fail as a drop fails it ({summary([r])}): "
                         "the censor isn't what stopped it, or nothing did")
             if not blocked_by(r, flows):
-                return f"the rung's log records no block on the blocked control's flow {flow(r)}"
+                return f"the rung's log records no drop on the blocked control's flow {flow(r)}"
         return None
     if label == POSITIVE and success_rate(runs, k, mtu) < 1:
         return f"the allowed control failed on this path ({summary(runs) or 'no runs'})"
@@ -204,11 +206,15 @@ def judge(rung: Rung, candidate: dict, verdicts: List[middlebox.Verdict], k: int
                       if v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED})
     if assumed:
         out["assumed"] = "unmeasured verdicts, assumed to pass: " + "; ".join(assumed)
-    seen_through = [APPROXIMATED[u] for u in sorted(set(uses)) if u in APPROXIMATED]
-    if rung.name == "gfw-2025" and seen_through and any(blocked_by(r, flows) for r in runs):
+    # The harness can't see which of a spec's operations fired on a flow
+    # (glamour's client keeps no per-operation record), so this rests on
+    # the vocabulary the spec uses, and says so.
+    used = [f"{u} ({APPROXIMATED[u]})" for u in sorted(set(uses)) if u in APPROXIMATED]
+    if rung.name == "gfw-2025" and used and any(blocked_by(r, flows) for r in runs):
         out["approximation"] = (
-            "blocked through " + ", ".join(seen_through) + ", which CensorLab's parser sees through and the "
-            "GFW doesn't (§4.8): a stricter verdict than the GFW's, not a measured one")
+            "the spec uses " + ", ".join(used) + ": CensorLab's parser sees through these and the GFW "
+            "doesn't (§4.8), so this block may be stricter than the GFW's verdict, not a measured one. "
+            "Whether the operation fired on the blocked flow isn't recorded")
     return out
 
 

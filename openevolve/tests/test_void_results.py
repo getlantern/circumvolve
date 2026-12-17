@@ -170,3 +170,99 @@ class TestEvaluatorAcceptResult(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeedEvaluator:
+    """Stands in for the Evaluator at startup: a program whose code holds
+    VOID comes back void, others scored, each with artifacts naming it."""
+
+    def __init__(self):
+        self.accepted, self.pending = [], {}
+
+    async def evaluate_program(self, code, program_id):
+        self.pending[program_id] = {"content_hash": program_id}
+        if "VOID" in code:
+            return {"combined_score": 0.0, EVALUATION_VOID: True}
+        return {"combined_score": 0.4}
+
+    def get_pending_artifacts(self, program_id):
+        return self.pending.pop(program_id, None)
+
+    def accept_result(self, metrics, artifacts):
+        if not kept_out_of_database(metrics):
+            self.accepted.append(dict(artifacts or {}))
+
+
+class TestStartupSeedsKeepVoidsOut(unittest.TestCase):
+    def _run(self, seeds, llm, generate=None):
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from openevolve.controller import OpenEvolve
+
+        d = tempfile.mkdtemp()
+        paths = []
+        for i, code in enumerate(seeds):
+            p = os.path.join(d, f"seed{i}.json")
+            with open(p, "w") as f:
+                f.write(code)
+            paths.append(p)
+        with open(os.path.join(d, "eval.py"), "w") as f:
+            f.write("def evaluate(p):\n    return {'combined_score': 0.0}\n")
+        config = Config()
+        config.database.in_memory = True
+        config.database.num_islands = 3
+        config.database.seed_programs_paths = paths
+        os.environ.setdefault("OPENAI_API_KEY", "test")
+        ev = SeedEvaluator()
+        with patch("openevolve.controller.Evaluator", return_value=ev):
+            oe = OpenEvolve(initial_program_path=paths[0], evaluation_file=os.path.join(d, "eval.py"),
+                            config=config, output_dir=d)
+        oe.llm_ensemble.generate_with_context = llm
+        if generate is not None:
+            oe._generate_island_seeds = generate
+        with patch("openevolve.controller.ProcessParallelController") as pc:
+            ctl = Mock()
+            ctl.run_evolution = AsyncMock(return_value=None)
+            ctl.shutdown_event.is_set.return_value = False
+            pc.return_value = ctl
+            asyncio.run(oe.run(iterations=0))
+        return oe.database, ev
+
+    def test_a_void_seed_is_never_copied_into_another_island(self):
+        # Two seeds for three islands: the third island's variation is made
+        # from the last seed, which is void; with the LLM failing, the
+        # fallback would copy its metrics.
+        async def broken(*a, **k):
+            raise RuntimeError("no LLM")
+
+        db, ev = self._run(["{\"rules\": []}", "{\"rules\": [] } VOID"], broken)
+        self.assertTrue(db.programs)
+        for p in db.programs.values():
+            self.assertFalse(kept_out_of_database(p.metrics), p.metadata)
+            self.assertNotIn("VOID", p.code)
+
+    def test_no_fallback_copies_a_void_seed(self):
+        # When variation fails outright, or yields nothing, the controller
+        # copies the last seed: never a void one.
+        async def raises(*a, **k):
+            raise RuntimeError("no variation")
+
+        async def nothing(base, n, start):
+            return [base]
+
+        for generate in (raises, nothing):
+            db, ev = self._run(["{\"rules\": []}", "{\"rules\": [] } VOID"], None, generate)
+            self.assertTrue(db.programs)
+            for p in db.programs.values():
+                self.assertFalse(kept_out_of_database(p.metrics), (generate, p.metadata))
+
+    def test_a_void_variation_stays_out_and_a_scored_one_is_accepted(self):
+        async def variation(*a, **k):
+            return "```json\nVARIANT VOID\n```"
+
+        db, ev = self._run(["{\"rules\": []}", "{\"rules\": [1]}"], variation)
+        self.assertFalse(any(kept_out_of_database(p.metrics) for p in db.programs.values()))
+        # Every program added went through accept_result with its artifacts.
+        hashes = {a.get("content_hash") for a in ev.accepted}
+        added = {pid for pid in db.programs}
+        self.assertTrue(added <= hashes | {None} and hashes - {None} <= added, (hashes, added))

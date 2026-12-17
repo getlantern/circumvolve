@@ -88,7 +88,10 @@ type Late struct {
 var (
 	listenPacket = net.ListenPacket
 	dialUDP      = net.DialUDP
-	wrapServer   = func(prog *glamour.Program, pc net.PacketConn) (net.PacketConn, error) {
+	// wrapSocket stands between the client's socket and the counting
+	// wrapper; tests replace it to make the socket block.
+	wrapSocket = func(c net.Conn) net.Conn { return c }
+	wrapServer = func(prog *glamour.Program, pc net.PacketConn) (net.PacketConn, error) {
 		return prog.WrapPacketConn(pc, glamour.Env{Key: Secret, Role: glamour.RoleServer}, glamour.ServerLimits{})
 	}
 )
@@ -312,7 +315,7 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 	if err != nil {
 		return Result{Stage: StageDial, Error: err.Error()}
 	}
-	wire := &counter{Conn: raw}
+	wire := &counter{Conn: wrapSocket(raw)}
 	local := raw.LocalAddr().String()
 	defer func() {
 		r.LocalAddr, r.ServerAddr = local, srv.String()
@@ -354,7 +357,7 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 	if err != nil {
 		return Result{Stage: StageHandshake, Error: err.Error()}
 	}
-	defer conn.CloseWithError(0, "")
+	defer closeConn(conn, wire)
 	r.Stage = StageTransfer
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -398,6 +401,27 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 		r.Stage = StageDone
 	}
 	return r
+}
+
+// closeWait bounds QUIC's graceful close at teardown.
+const closeWait = time.Second
+
+// closeConn closes the QUIC connection, waiting at most closeWait: the
+// pinned quic-go's close waits for its send queue, which a write blocked
+// on the socket, or on glamour's lock behind one, would hold forever. Then
+// it seals the counting wrapper and closes the socket, which releases any
+// such write, so teardown always ends and the run reports its counts.
+func closeConn(conn *quic.Conn, wire *counter) {
+	done := make(chan struct{})
+	go func() {
+		conn.CloseWithError(0, "")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(closeWait):
+	}
+	wire.Close()
 }
 
 // exchange echoes LateBytes random bytes on a new stream within timeout.

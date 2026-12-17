@@ -201,6 +201,9 @@ def settings_from_dict(sc: dict) -> Settings:
         if s.port_high - s.port_low < need:
             raise ValueError(f"the port pool [{s.port_low}, {s.port_high}) is smaller than the {need} runs "
                              "an evaluation can make")
+    if s.late_margin_s <= 0 or s.late_timeout_s <= 0:
+        # A zero-onset rung would make no late exchange at all.
+        raise ValueError("late_margin_s and late_timeout_s must be positive: every run makes its late exchange")
     if s.forbidden_domain.lower() == s.allowed_domain.lower():
         raise ValueError("the allowed control's domain must differ from the blocked one")
     return s
@@ -373,6 +376,10 @@ def run_rung(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports:
         if r.get("void"):
             whys.append(r["void"])
             continue
+        # The rung's whole work, its logs and teardown included, must end
+        # within the deadline for its result to stand.
+        if time.monotonic() >= deadline:
+            raise Void(f"the scenario's deadline passed while rung {name} finished")
         return r
     raise Void(f"rung {name} stayed void after {len(whys)} batches: " + " | ".join(whys))
 

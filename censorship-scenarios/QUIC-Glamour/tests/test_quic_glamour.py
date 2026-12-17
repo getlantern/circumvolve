@@ -638,8 +638,9 @@ class FakeBatch:
                 r["server_addr"] = f"10.0.0.8:{mine[i] if i < len(mine) else 1}"
                 if self.logged and (spec.label == evaluator.NEGATIVE or
                                     (spec.label == evaluator.CANDIDATE and r.get("stage") != "done")):
-                    verdicts.append(middlebox.Verdict(middlebox.BLOCK, r["local_addr"], r["server_addr"],
-                                                      middlebox.MEASURED, "trigger"))
+                    kind = middlebox.TRIGGER if self.logged == "trigger" else middlebox.BLOCK
+                    verdicts.append(middlebox.Verdict(kind, r["local_addr"], r["server_addr"],
+                                                      middlebox.MEASURED, "x"))
                 for (vr, vl, kind, basis) in self.extra_verdicts:
                     if vr == rung and vl == spec.label:
                         verdicts.append(middlebox.Verdict(kind, r["local_addr"], r["server_addr"], basis, "x"))
@@ -828,7 +829,9 @@ def test_loopback_needs_no_docker(tmp_path, fake_images):
     (og_result(0.0, fail={"stage": "none", "error": "exit 1"}), True, "failed at none"),
     ({"runs": [CUT, CUT]}, True, "2 of 3 runs"),
     # Timeouts the rung's own log doesn't account for.
-    (og_result(0.0), False, "records no block"),
+    (og_result(0.0), False, "records no drop"),
+    # A trigger alone: gfw-2025 schedules its block and drops nothing then.
+    (og_result(0.0), "trigger", "records no drop"),
 ])
 def test_blocked_control_must_be_blocked_by_the_rung(tmp_path, negative, logged, why):
     fake, batch = Fake(), FakeBatch(logged=logged)
@@ -1682,8 +1685,9 @@ def test_vocab_is_compact():
 # passes OpenGFW, as in the paper's OpenGFW column, but CensorLab's parser
 # sees through it, so gfw-2025 blocks it (labeled an approximation) and so
 # does tspu-2026; the reserved-bits seed is the other way round, blocked by
-# OpenGFW and passed by both scripts, as measured for the GFW (§4.8) and
-# assumed for the TSPU.
+# OpenGFW and passed by both scripts, assumed on both: §4.8 measured only
+# the bits set to 11 against the GFW, which header protection hides from
+# the script, and nothing against the TSPU.
 
 def _per_rung(r):
     return {k.split(" ", 1)[1]: json.loads(v) for k, v in r.artifacts.items() if k.startswith("rung ")}
@@ -1707,7 +1711,7 @@ def test_ladder_in_docker(tmp_path):
     assert reserved.artifacts["stage"] == "ladder", reserved.artifacts
     rungs = _per_rung(reserved)
     assert rungs["opengfw"]["success_rate"] == 0.0, rungs
-    assert rungs["gfw-2025"]["success_rate"] == 1.0 and "assumed" not in rungs["gfw-2025"], rungs
+    assert rungs["gfw-2025"]["success_rate"] == 1.0 and "reserved bits" in rungs["gfw-2025"]["assumed"], rungs
     assert rungs["tspu-2026"]["success_rate"] == 1.0 and "assumed" in rungs["tspu-2026"], rungs
     assert reserved.metrics["ladder_rung"] == 2.0
 
@@ -1837,7 +1841,7 @@ def test_censorlab_verdicts():
            "2026 INFO censorlab::censor::nfq: Censorship event on packet 0: Drop\n")
     vs = middlebox.censorlab_verdicts(log)
     assert [(v.kind, v.flow, v.basis) for v in vs] == [
-        (middlebox.BLOCK, "172.17.0.4:47401>172.17.0.3:23687", middlebox.MEASURED),
+        (middlebox.TRIGGER, "172.17.0.4:47401>172.17.0.3:23687", middlebox.MEASURED),
         (middlebox.PASS, "172.17.0.5:1>172.17.0.4:2", middlebox.ASSUMED)]
     assert vs[0].reason.startswith("trigger: blocked SNI")
 
@@ -1971,6 +1975,8 @@ def test_gfw_blocks_of_strategies_its_parser_sees_through_are_approximations(tmp
         r = evaluator.evaluate(candidate(tmp_path, rules=split), settings(tmp_path))
     gfw = json.loads(r.artifacts["rung gfw-2025"])
     assert "approximation" in gfw and "split across CRYPTO frames" in gfw["approximation"]
+    # It rests on the vocabulary, and says so, not that the split fired.
+    assert gfw["approximation"].startswith("the spec uses split (") and "isn't recorded" in gfw["approximation"]
     # Only gfw-2025 is stricter than the censor it models there.
     assert "approximation" not in json.loads(r.artifacts["rung tspu-2026"])
     assert "approximation" not in json.loads(r.artifacts["rung opengfw"])
@@ -2049,11 +2055,13 @@ def test_gfw_script_lets_the_initial_through_then_blocks_the_server_port():
     r = Rung("gfw-2025")
     assert r.send(0, V1 + b"BLOCK") is None
     (v,) = r.verdicts()
-    assert v.kind == middlebox.BLOCK and v.flow == "10.0.0.9:40000>10.0.0.8:20000"
+    # A trigger, not a drop: nothing was dropped yet.
+    assert v.kind == middlebox.TRIGGER and v.flow == "10.0.0.9:40000>10.0.0.8:20000"
     # Within the onset, traffic passes; after it, every packet to that
     # server port drops, from any source port, for 180 s (§4.7).
     assert r.send(ladder.GFW_ONSET_S - 0.1, b"\x40short header") is None
     assert r.send(ladder.GFW_ONSET_S + 0.1, b"\x40short header") == "drop"
+    assert r.verdicts()[-1].kind == middlebox.BLOCK and r.verdicts()[-1].flow == v.flow
     assert r.send(10, V1 + b"ALLOW", sport=50000) == "drop"
     assert r.send(10, V1 + b"ALLOW", sport=50001, dport=20001) is None
     assert r.send(ladder.GFW_ONSET_S + 179.9, b"x", sport=50002) == "drop"
@@ -2069,7 +2077,7 @@ def test_gfw_script_inspects_only_a_flows_first_datagram():
     assert r.verdicts() == [] and r.send(5, b"x") is None
     # The flow, unseen for 60 s, starts again.
     assert r.send(70, V1 + b"BLOCK") is None
-    assert [v.kind for v in r.verdicts()] == [middlebox.BLOCK]
+    assert [v.kind for v in r.verdicts()] == [middlebox.TRIGGER]
 
 
 @pytest.mark.parametrize("payload, sport, dport", [
@@ -2084,7 +2092,8 @@ def test_gfw_script_skips_what_the_gfw_skips(payload, sport, dport):
 
 
 @pytest.mark.parametrize("payload, basis", [
-    (V1 + b"RESERVED BLOCK", middlebox.MEASURED),
+    # §4.8 measured only 11, and the script can't see which bits are set.
+    (V1 + b"RESERVED BLOCK", middlebox.ASSUMED),
     (V1 + b"PARTIAL BLOCK", middlebox.MEASURED),
     (V1 + b"WEIRD BLOCK", middlebox.ASSUMED),
 ])
@@ -2141,3 +2150,76 @@ def test_each_script_cites_its_measurements(name):
         text = f.read()
     assert "§4.7" in text and "DESIGN.md" in text and "assumed" in text
     assert ("USENIX Security 2025" if name == "gfw-2025" else "FOCI 2026") in text
+
+
+def test_tspu_logs_its_triggering_drop_as_a_drop():
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"BLOCK") == "drop"
+    assert [v.kind for v in r.verdicts()] == [middlebox.BLOCK]
+
+
+def test_a_rung_finishing_past_the_deadline_is_void(tmp_path):
+    import time
+
+    batch_ = FakeBatch()
+    real = batch_.__call__
+
+    def slow_last(backend, *a, **k):
+        out = real(backend, *a, **k)
+        if rung_of(backend) == "opengfw":
+            time.sleep(0.6)
+        return out
+
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", slow_last), \
+            mock.patch.object(evaluator, "deadline_s", return_value=0.5):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"], r.artifacts
+
+
+def test_a_client_returning_past_the_deadline_still_stops_the_batch():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    create = client.containers.create.side_effect
+
+    def slow(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "client":
+            def wait(timeout):
+                time.sleep(timeout)
+                return {"StatusCode": 1}
+
+            c.wait.side_effect = wait
+        return c
+
+    client.containers.create.side_effect = slow
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.2)
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+
+
+def test_container_removal_is_bounded():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    run = client.containers.run.side_effect
+
+    def hung(*a, **k):
+        c = run(*a, **k)
+        c.remove.side_effect = lambda force: time.sleep(5)
+        return c
+
+    client.containers.run.side_effect = hung
+    start = time.monotonic()
+    with mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.3):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 3
+
+
+@pytest.mark.parametrize("key", ["late_margin_s", "late_timeout_s"])
+def test_every_run_makes_its_late_exchange(key):
+    # A zero margin on a zero-onset rung would skip the late exchange.
+    with pytest.raises(ValueError, match="late exchange"):
+        evaluator.settings_from_dict({key: 0})
+    assert all(evaluator.Settings().late_margin_s + ladder.RUNGS[n].onset_s > 0 for n in ladder.RUNGS)

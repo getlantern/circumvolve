@@ -14,6 +14,8 @@
 # Every verdict is logged with its flow, for the evaluator to match
 # against its runs (§19.9, "Onset"):
 #   QG verdict=<trigger|drop|pass> flow=<src ip:port>><dst ip:port> basis=<measured|assumed> reason=<why>
+# A trigger schedules the residual block and drops nothing; each packet
+# the block then drops is logged as a drop.
 #
 # Where CensorLab's parser, not this script, decides (§19.9):
 # - parse_initial reassembles CRYPTO frames within one datagram and exposes
@@ -24,10 +26,13 @@
 #   it blocks all three, stricter than the GFW, never looser. The evaluator
 #   labels such a block an approximation from the candidate's vocabulary
 #   (ladder.py), not from anything this script sees.
-# - An Initial parse_initial refuses: reserved bits set to 11 evade the GFW
-#   (§4.8, column 🇨🇳), and an Initial whose ClientHello doesn't fit in the
-#   datagram isn't reassembled (§4.7, "Initial split across datagrams"):
-#   both pass, measured. Any other refusal passes too, marked assumed.
+# - An Initial parse_initial refuses passes. One whose ClientHello doesn't
+#   fit in the datagram isn't reassembled (§4.7, "Initial split across
+#   datagrams"): measured. Reserved bits set evade the GFW only as §4.8
+#   measured them, set to 11, but header protection hides which bits are
+#   set and the parser's error doesn't say, and unprotecting them needs AES,
+#   which PyCL lacks: so a reserved-bits pass is marked assumed, as is any
+#   other refusal.
 from rust import log_info
 from quic import parse_initial
 
@@ -102,7 +107,7 @@ def process(packet):
     except Exception as e:
         why = str(e)
         if "Reserved header bits" in why:
-            verdict("pass", flow, "measured", "reserved bits set evade the GFW (§4.8)")
+            verdict("pass", flow, "assumed", "reserved bits set; §4.8 measured only 11, and which are set is hidden")
         elif "Data ends before the ClientHello is complete" in why:
             verdict("pass", flow, "measured", "ClientHello not whole in the first datagram is not reassembled (§4.7): " + why)
         else:

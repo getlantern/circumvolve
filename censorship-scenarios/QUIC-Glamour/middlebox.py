@@ -157,12 +157,12 @@ def image_ids(sources: Dict[str, str], client=None, harness_context: Optional[st
 
 # Verdicts, as both backends' logs give them: one per packet a censor acts
 # on or (CensorLab's scripts) explicitly lets through.
-BLOCK, PASS = "block", "pass"
+BLOCK, TRIGGER, PASS = "block", "trigger", "pass"
 MEASURED, ASSUMED = "measured", "assumed"
 
 
 class Verdict(NamedTuple):
-    kind: str  # BLOCK or PASS
+    kind: str  # BLOCK (a packet dropped), TRIGGER (a block scheduled) or PASS
     src: str  # client ip:port, as the run reports its local address
     dst: str  # server ip:port
     basis: str  # MEASURED or ASSUMED: whether §4.7 or §4.8 measured it
@@ -188,7 +188,7 @@ def censorlab_verdicts(log: str) -> List[Verdict]:
         if not m:
             continue
         verdict, src, dst, basis, reason = m.groups()
-        kind = BLOCK if verdict in ("trigger", "drop") else PASS
+        kind = {"drop": BLOCK, "trigger": TRIGGER}.get(verdict, PASS)
         out.append(Verdict(kind, src, dst, basis, f"{verdict}: {reason or ''}".strip(": ")))
     return out
 
@@ -493,6 +493,7 @@ def run_batch(
                 if c.status != "running":
                     raise StageError(f"{spec.label}: the {role} container stopped ({c.status})")
             verdicts = backend.parse(_logs(middlebox))
+            _check_deadline(deadline)
             out[spec.label] = {"runs": results, "ports": mine, "sni": spec.sni, "stderr": stderr[-2000:]}
             if proceed is not None and not proceed(spec.label, out[spec.label], verdicts):
                 break
@@ -502,8 +503,26 @@ def run_batch(
     except Exception as e:
         raise StageError(f"docker: {e}") from e
     finally:
+        _remove(containers)
+
+
+# How long a batch's teardown may take: removal runs in the background
+# beyond it, and the containers carry the scenario's label to find them.
+CLEANUP_TIMEOUT_S = 10
+
+
+def _remove(containers) -> None:
+    import threading
+
+    def remove():
         for c in reversed(containers):
             try:
                 c.remove(force=True)
             except Exception as e:
                 logger.warning("removing %s: %s", getattr(c, "name", c), e)
+
+    t = threading.Thread(target=remove, daemon=True)
+    t.start()
+    t.join(CLEANUP_TIMEOUT_S)
+    if t.is_alive():
+        logger.warning("container removal still running after %ss; continuing", CLEANUP_TIMEOUT_S)

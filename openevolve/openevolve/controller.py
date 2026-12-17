@@ -340,6 +340,27 @@ class OpenEvolve:
 
         return seed_programs
 
+    def _accept_seed(self, program: Program, target_island: Optional[int] = None) -> bool:
+        """Adds a startup program to the database through the same gate as
+        an iteration's result: a void or timed-out one scored nothing and
+        stays out; one added is passed to the evaluation function's
+        accept_result with its own artifacts. Returns whether it was added."""
+        if kept_out_of_database(program.metrics):
+            logger.warning(
+                f"  Island {target_island}: {program.metadata.get('seed_type', 'seed')} "
+                f"{program.id} wasn't scored (void or timed out); not added"
+            )
+            return False
+        if target_island is None:
+            self.database.add(program)
+        else:
+            self.database.add(program, target_island=target_island)
+        artifacts = self.evaluator.get_pending_artifacts(program.id) if hasattr(
+            self.evaluator, "get_pending_artifacts") else None
+        if hasattr(self.evaluator, "accept_result"):
+            self.evaluator.accept_result(program.metrics, artifacts)
+        return True
+
     async def _generate_island_seeds(
         self, initial_program: Program, num_islands: int, start_iteration: int
     ) -> List[Program]:
@@ -598,17 +619,8 @@ Provide the rewritten code:
                 # timed-out seed scored nothing and stays out, leaving its
                 # island to be filled from the best program
                 for island_idx, seed in enumerate(user_seeds):
-                    if kept_out_of_database(seed.metrics):
-                        logger.warning(
-                            f"  Island {island_idx}: seed {seed.metadata.get('seed_path')} "
-                            f"wasn't scored (void or timed out); not added"
-                        )
+                    if not self._accept_seed(seed, island_idx):
                         continue
-                    self.database.add(seed, target_island=island_idx)
-                    if hasattr(self.evaluator, "accept_result"):
-                        self.evaluator.accept_result(
-                            seed.metrics, self.evaluator.get_pending_artifacts(seed.id)
-                        )
                     score = seed.metrics.get("combined_score", 0)
                     logger.info(
                         f"  Island {island_idx}: user_provided seed (score: {score:.4f})"
@@ -637,7 +649,7 @@ Provide the rewritten code:
                                 variation = variation_seeds[1]
                                 variation.metadata["island"] = island_idx
                                 variation.metadata["seed_type"] = "llm_variation_from_user_seed"
-                                self.database.add(variation, target_island=island_idx)
+                                self._accept_seed(variation, island_idx)
                                 score = variation.metrics.get("combined_score", 0)
                                 logger.info(
                                     f"  Island {island_idx}: llm_variation seed (score: {score:.4f})"
@@ -654,7 +666,7 @@ Provide the rewritten code:
                                     iteration_found=start_iteration,
                                     metadata={"island": island_idx, "seed_type": "copy_of_user_seed"},
                                 )
-                                self.database.add(copy_program, target_island=island_idx)
+                                self._accept_seed(copy_program, island_idx)
                                 score = copy_program.metrics.get("combined_score", 0)
                                 logger.info(
                                     f"  Island {island_idx}: copy seed (score: {score:.4f})"
@@ -672,7 +684,7 @@ Provide the rewritten code:
                                 iteration_found=start_iteration,
                                 metadata={"island": island_idx, "seed_type": "copy_of_user_seed"},
                             )
-                            self.database.add(copy_program, target_island=island_idx)
+                            self._accept_seed(copy_program, island_idx)
 
                 logger.info(
                     f"Distributed seed programs across {num_islands} islands "
@@ -688,7 +700,8 @@ Provide the rewritten code:
 
                 # Distribute seeds across islands
                 for island_idx, seed in enumerate(seed_programs):
-                    self.database.add(seed, target_island=island_idx)
+                    if not self._accept_seed(seed, island_idx):
+                        continue
                     score = seed.metrics.get("combined_score", 0)
                     seed_type = seed.metadata.get("seed_type", "unknown")
                     logger.info(
@@ -699,7 +712,7 @@ Provide the rewritten code:
             else:
                 # Old behavior: Add initial program once, islands will lazily diverge
                 # This is also used when there's only a single island
-                self.database.add(initial_program)
+                self._accept_seed(initial_program)
                 if num_islands > 1:
                     logger.info(
                         f"Added initial program to database (seed_islands_upfront=False). "
