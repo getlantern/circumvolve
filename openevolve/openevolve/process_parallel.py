@@ -16,7 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
-from openevolve.utils.metrics_utils import evaluation_failed, safe_numeric_average
+from openevolve.utils.metrics_utils import (
+    evaluation_failed,
+    kept_out_of_database,
+    safe_numeric_average,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -299,12 +303,18 @@ class ProcessParallelController:
         database: ProgramDatabase,
         evolution_tracer=None,
         file_suffix: str = ".py",
+        accept_result=None,
     ):
         self.config = config
         self.evaluation_file = evaluation_file
         self.database = database
         self.evolution_tracer = evolution_tracer
         self.file_suffix = file_suffix
+        # Called with (metrics, artifacts) for each result added to the
+        # database (Evaluator.accept_result), in this process, after it is
+        # added: a result that arrives after its future timed out is never
+        # added, so never accepted.
+        self.accept_result = accept_result
 
         self.executor: Optional[ProcessPoolExecutor] = None
         self.shutdown_event = mp.Event()
@@ -501,6 +511,16 @@ class ProcessParallelController:
 
                 if result.error:
                     logger.warning(f"Iteration {completed_iteration} error: {result.error}")
+                elif result.child_program_dict and kept_out_of_database(
+                    result.child_program_dict.get("metrics") or {}
+                ):
+                    # A void or timed-out result scored nothing: kept out of
+                    # the database, it can't take a cell or be a parent.
+                    logger.warning(
+                        f"Iteration {completed_iteration}: program "
+                        f"{result.child_program_dict.get('id')} wasn't scored "
+                        f"(void or timed out); not added to the database"
+                    )
                 elif result.child_program_dict:
                     # Reconstruct program from dict
                     child_program = Program(**result.child_program_dict)
@@ -512,6 +532,9 @@ class ProcessParallelController:
                     # Store artifacts
                     if result.artifacts:
                         self.database.store_artifacts(child_program.id, result.artifacts)
+
+                    if self.accept_result is not None:
+                        self.accept_result(child_program.metrics, result.artifacts)
 
                     # Log evolution trace
                     if self.evolution_tracer:

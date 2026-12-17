@@ -25,7 +25,7 @@ from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.format_utils import format_metrics_safe
-from openevolve.utils.metrics_utils import EVALUATION_FAILED, evaluation_failed
+from openevolve.utils.metrics_utils import EVALUATION_FAILED, evaluation_failed, kept_out_of_database
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,12 @@ class Evaluator:
                 )
 
             self.evaluate_function = module.evaluate
+            # Optional: accept_result(metrics, artifacts), called once a
+            # result is accepted into the database, for an evaluation
+            # function that caches results. It is never called for a result
+            # that timed out or is void, so a late write from an evaluation
+            # OpenEvolve stopped waiting for can't reach the cache.
+            self.accept_function = getattr(module, "accept_result", None)
             logger.info(f"Successfully loaded evaluation function from {self.evaluation_file}")
 
             # Validate cascade configuration
@@ -328,6 +334,18 @@ class Evaluator:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")
             return EvaluationResult(metrics={"combined_score": 0.0, "error": 0.0, EVALUATION_FAILED: True})
+
+    def accept_result(self, metrics: Dict[str, Any], artifacts: Optional[Dict[str, Any]]) -> None:
+        """Tells the evaluation function that a result was accepted, when it
+        defines accept_result: never for a result kept out of the database.
+        A failure is logged, never raised: the result stays accepted."""
+        accept = getattr(self, "accept_function", None)
+        if accept is None or kept_out_of_database(metrics):
+            return
+        try:
+            accept(dict(metrics), dict(artifacts or {}))
+        except Exception as e:
+            logger.warning(f"accept_result failed: {e}")
 
     def get_pending_artifacts(self, program_id: str) -> Optional[Dict[str, Union[str, bytes]]]:
         """

@@ -6,14 +6,29 @@ from typing import Any, Dict, List, Optional
 
 # EVALUATION_FAILED marks the metrics the evaluator builds when an
 # evaluation raised or returned nothing usable; "timeout" marks one that
-# timed out.
+# timed out. EVALUATION_VOID is the evaluation function's own mark for a
+# result it couldn't score through no fault of the program (its
+# infrastructure failed, or a control went the wrong way).
 EVALUATION_FAILED = "evaluation_failed"
+EVALUATION_VOID = "evaluation_void"
 
 
 def evaluation_failed(metrics: Dict[str, Any]) -> bool:
-    """Whether OpenEvolve marked these metrics as a failed or timed-out
-    evaluation, which never scored the program."""
-    return metrics.get("timeout") is True or metrics.get(EVALUATION_FAILED) is True
+    """Whether these metrics are a failed, timed-out or void evaluation,
+    which never scored the program."""
+    return (
+        metrics.get("timeout") is True
+        or metrics.get(EVALUATION_FAILED) is True
+        or metrics.get(EVALUATION_VOID) is True
+    )
+
+
+def kept_out_of_database(metrics: Dict[str, Any]) -> bool:
+    """Whether a result stays out of the program database, and out of the
+    evaluation function's cache: a void result, and one that timed out,
+    whose evaluation may still be running and says nothing of the program.
+    Kept in, either could take an empty cell and be chosen as a parent."""
+    return metrics.get("timeout") is True or metrics.get(EVALUATION_VOID) is True
 
 
 def safe_numeric_average(metrics: Dict[str, Any]) -> float:

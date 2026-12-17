@@ -20,6 +20,7 @@ from openevolve.process_parallel import ProcessParallelController
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.code_utils import extract_code_language
 from openevolve.utils.format_utils import format_improvement_safe, format_metrics_safe
+from openevolve.utils.metrics_utils import kept_out_of_database
 
 logger = logging.getLogger(__name__)
 
@@ -593,9 +594,21 @@ Provide the rewritten code:
                     user_seed_paths, start_iteration
                 )
 
-                # Add user seeds to their respective islands
+                # Add user seeds to their respective islands; a void or
+                # timed-out seed scored nothing and stays out, leaving its
+                # island to be filled from the best program
                 for island_idx, seed in enumerate(user_seeds):
+                    if kept_out_of_database(seed.metrics):
+                        logger.warning(
+                            f"  Island {island_idx}: seed {seed.metadata.get('seed_path')} "
+                            f"wasn't scored (void or timed out); not added"
+                        )
+                        continue
                     self.database.add(seed, target_island=island_idx)
+                    if hasattr(self.evaluator, "accept_result"):
+                        self.evaluator.accept_result(
+                            seed.metrics, self.evaluator.get_pending_artifacts(seed.id)
+                        )
                     score = seed.metrics.get("combined_score", 0)
                     logger.info(
                         f"  Island {island_idx}: user_provided seed (score: {score:.4f})"
@@ -708,6 +721,7 @@ Provide the rewritten code:
                 self.database,
                 self.evolution_tracer,
                 file_suffix=self.config.file_suffix,
+                accept_result=getattr(self.evaluator, "accept_result", None),
             )
 
             # Set up signal handlers for graceful shutdown
