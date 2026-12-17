@@ -14,6 +14,7 @@ is frozen and its results cached.
 import argparse
 import glob
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -27,15 +28,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from families import NUM_FAMILIES  # noqa: E402
+from ladder import LADDER_BINS, RUNGS  # noqa: E402
 
 FITNESS = {
-    "opengfw": (
-        "Its fitness is the share of {runs} such transfers that also pass OpenGFW in docker, an open-source "
-        "censor that decrypts QUIC v1 Initials and blocks flows whose SNI ends in the forbidden domain. OpenGFW "
-        "stands in offline for the censor below; it is not that censor, and nothing it scores is deployed."
+    "ladder": (
+        "Its fitness is the mean, over a ladder of censors in docker, of the share of {runs} transfers that pass "
+        "each one, every transfer followed by a last exchange made after that censor's block would start. The "
+        "rungs:\n{rungs}\nA candidate passes a rung when at least half its transfers there succeed, and the archive "
+        "keeps the highest rung passed as a dimension of its own, so beating a harder rung alone is worth "
+        "something. A datagram larger than a 1,500-byte path allows fails every rung. The ladder stands in offline "
+        "for real censors; nothing it scores is deployed."
     ),
     "loopback": "This run has no censor: a candidate that passes loopback scores 1. It tests the pipeline only.",
 }
+
+# OpenEvolve's evaluator timeout exceeds the scenario's own deadline by
+# this much, so the scenario stops its containers and returns a void before
+# OpenEvolve gives up waiting (§19.9, "Voids and deadlines").
+OPENEVOLVE_SLACK_S = 60
 
 
 def seed_paths(scenario: str) -> list:
@@ -73,6 +83,9 @@ spec.loader.exec_module(ev)
 out = []
 for p in sys.argv[1:]:
     r = ev.evaluate(p)
+    # Accepted as OpenEvolve's fork accepts a result that didn't time out.
+    if hasattr(ev, "accept_result"):
+        ev.accept_result(r.metrics, r.artifacts)
     out.append({"seed": os.path.splitext(os.path.basename(p))[0],
                 "score": r.metrics.get("combined_score", 0.0), "success_rate": r.metrics.get("success_rate", 0.0),
                 "family": r.artifacts.get("family", ""), "stage": r.artifacts.get("stage", ""),
@@ -86,6 +99,8 @@ def score_seeds(run: str, paths: list) -> list:
     its own, as OpenEvolve will, never with the checkout's."""
     env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH")}
     env["QUIC_GLAMOUR_RUN"] = run
+    # The run's code stays as frozen: no bytecode written beside it.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     p = subprocess.run([sys.executable, "-c", _SCORE, *paths], capture_output=True, text=True, env=env, cwd=run)
     if p.returncode != 0:
         raise SystemExit(f"scoring the seeds failed: {p.stderr.strip()[-2000:]}")
@@ -95,7 +110,8 @@ def score_seeds(run: str, paths: list) -> list:
 def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md: str) -> str:
     with open(os.path.join(HERE, "prompt_template.md"), encoding="utf-8") as f:
         t = f.read()
-    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("opengfw_runs", 3))
+    rungs = "\n".join(f"- `{n}`: {RUNGS[n].models}" for n in sc.get("rungs", []))
+    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("ladder_runs", 3), rungs=rungs)
     for k, v in {
         "{scenario}": sc["scenario"],
         "{base}": json.dumps(base, indent=2),
@@ -111,7 +127,7 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
 
 
 # The modules the evaluator OpenEvolve loads needs; a run holds copies.
-CODE = ("evaluator.py", "glamour_spec.py", "opengfw.py", "snapshot.py", "families.py")
+CODE = ("evaluator.py", "glamour_spec.py", "ladder.py", "middlebox.py", "snapshot.py", "families.py")
 
 
 def freeze_run_files(out: str, seeds: list) -> list:
@@ -153,8 +169,20 @@ def build(args) -> tuple:
     sc = cfg["scenario_config"]
     sc.update(scenario=args.scenario, country=args.country, max_level=args.max_level, fitness=args.fitness,
               run_id=args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}")
+    if getattr(args, "rungs", None):
+        sc["rungs"] = [r.strip() for r in args.rungs.split(",") if r.strip()]
     if args.fitness not in FITNESS:
         raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")
+    import evaluator
+
+    try:
+        settings = evaluator.settings_from_dict(sc)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    # The scenario's deadline, frozen in the run's settings, and OpenEvolve's
+    # timeout beyond it, both from the ladder's size.
+    sc["deadline_s"] = evaluator.deadline_s(settings)
+    cfg["evaluator"]["timeout"] = int(math.ceil(sc["deadline_s"] + OPENEVOLVE_SLACK_S))
     with open(os.path.join(HERE, "scenarios", args.scenario + ".json"), encoding="utf-8") as f:
         base = json.load(f)
     with open(os.path.join(HERE, "censors", args.country + ".md"), encoding="utf-8") as f:
@@ -164,14 +192,14 @@ def build(args) -> tuple:
         raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
     glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
     if getattr(args, "out", None):
-        # The run starts here, once: freeze its snapshot, image IDs included
-        # for OpenGFW, copy in the code OpenEvolve loads and the seeds, and
-        # take the vocabulary from the glamour CLI the run compiles with.
-        import evaluator
+        # The run starts here, once: freeze its snapshot, its rungs and
+        # image IDs included for a ladder run, copy in the code OpenEvolve
+        # loads and the seeds, and take the vocabulary from the glamour CLI
+        # the run compiles with.
         import snapshot
 
         sc["run_dir"] = out = os.path.abspath(args.out)
-        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "opengfw")
+        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "ladder")
         glamour_bin = snap.glamour
         paths = freeze_run_files(out, paths)
         cfg["prompt"]["template_dir"] = freeze_prompts(out)
@@ -189,6 +217,8 @@ def build(args) -> tuple:
     cfg["database"]["seed_programs_paths"] = paths
     cfg["database"]["feature_bins"]["family"] = NUM_FAMILIES
     cfg["database"]["feature_bounds"]["family"] = [0, NUM_FAMILIES]
+    cfg["database"]["feature_bins"]["ladder_rung"] = LADDER_BINS
+    cfg["database"]["feature_bounds"]["ladder_rung"] = [0, LADDER_BINS]
     return cfg, paths[0], results
 
 
@@ -197,7 +227,8 @@ def main(argv=None):
     ap.add_argument("--scenario", default="rules-only", help="a base in scenarios/")
     ap.add_argument("--country", default="cn", help="a censor model in censors/")
     ap.add_argument("--max-level", type=int, default=6, help="the target clients' glamour level")
-    ap.add_argument("--fitness", default="opengfw", help="opengfw, or loopback to test the pipeline")
+    ap.add_argument("--fitness", default="ladder", help="ladder, or loopback to test the pipeline")
+    ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
     ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")
     ap.add_argument("--seed-results", help="a JSON list of seed results from an earlier --score-seeds")

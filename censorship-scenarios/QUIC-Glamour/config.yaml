@@ -25,21 +25,28 @@ database:
   elite_selection_ratio: 0.2
   exploration_ratio: 0.8
   exploitation_ratio: 0.2
-  # The success rate, and the mechanism family (families.py) as a category
-  # binned by its own index between fixed bounds, never by the range seen.
-  feature_dimensions: ["success_rate", "family"]
+  # The success rate; the mechanism family (families.py) as a category
+  # binned by its own index between fixed bounds, never by the range seen;
+  # and the highest ladder rung passed, by its position (ladder.py), 0 for
+  # none, binned the same way. make_config.py sets the last two's bins and
+  # bounds from their tables.
+  feature_dimensions: ["success_rate", "family", "ladder_rung"]
   feature_bins:
     success_rate: 5
     family: 12
+    ladder_rung: 5
   feature_bounds:
     success_rate: [0, 1]
     family: [0, 12]
+    ladder_rung: [0, 5]
   migration_rate: 0.1
 
 evaluator:
   # Every stage runs inside one evaluate() call (§19.3); the timeout covers
-  # them all: compile, loopback and the OpenGFW runs.
-  timeout: 300
+  # them all: compile, loopback and every rung's batches with their
+  # retries. make_config.py sets it from the ladder's size, beyond the
+  # scenario's own deadline.
+  timeout: 3600
   max_retries: 0
   cascade_evaluation: false
   parallel_evaluations: 3
@@ -53,16 +60,33 @@ scenario_config:
   # The run's directory, for its snapshot and result cache; make_config.py
   # sets it. Empty means runs/<run_id>.
   run_dir: ""
-  vantage: docker-opengfw
-  fitness: opengfw
+  vantage: docker-ladder
+  fitness: ladder
   forbidden_domain: blocked.example
+  # The allowed control's SNI, on no rung's list.
+  allowed_domain: allowed.example
   glamour_bin: bin/glamour
   harness_bin: bin/glamour-loop
   transfer_bytes: 65536
   loopback_runs: 3
-  opengfw_runs: 3
+  # Runs per spec in each rung's batch: the two controls and the candidate.
+  ladder_runs: 3
   run_timeout_s: 20
-  positive_control: seeds/framing-salamander-compat/00-builtin-salamander-compat.json
+  # The censor ladder (§19.9), fixed for a run when it starts. next-sni and
+  # next-shape can't be enabled yet (ladder.py says why).
+  rungs: [gfw-2025, tspu-2026, opengfw]
+  # Server ports, one per run, below the client's source ports (32768+).
+  port_low: 20000
+  port_high: 32000
+  # The late exchange waits a rung's block onset plus this margin.
+  late_margin_s: 1.0
+  late_timeout_s: 5.0
+  path_mtu: 1500
+  # Times a void rung's batch runs again before the candidate is void.
+  void_retries: 2
+  # The scenario's own deadline per evaluation; make_config.py sets it from
+  # the ladder's size.
+  deadline_s: 0
   weights:
     note_penalty: 0.1
     overhead_weight: 0.05

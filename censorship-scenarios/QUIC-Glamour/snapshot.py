@@ -6,17 +6,21 @@ tool identities in its keys: a result holds for the run it was made in,
 and a new run scores every candidate again.
 
 <run_dir>/snapshot/
-  settings.json        the run's scenario_config, its only settings
+  settings.json        the run's scenario_config, its only settings, the
+                       ladder's enabled rungs among them
   bin/glamour          the glamour CLI the run compiles with
   bin/glamour-loop     the harness the run's loopback stage runs
   scenario.json        the scenario's base
-  positive_control.json  the known-good spec's bytes, markers stripped
-  opengfw/             OpenGFW's TOML config and its rules for the domain
-  manifest.json        the SHA-256 of every file, and the image IDs
+  rungs/<rung>.py      each enabled CensorLab rung's script, rendered with
+                       the run's domain and onset
+  opengfw/             OpenGFW's TOML config and its rules for the domain,
+                       when the opengfw rung is enabled
+  manifest.json        the SHA-256 of every file, each rung's backend and
+                       script hash, and the image IDs
   baseline.json        the empty spec's loopback wire bytes, measured once
 
-The snapshot is built in a temporary directory, image IDs included for an
-OpenGFW run, and renamed into place with its manifest complete, under a
+The snapshot is built in a temporary directory, image IDs included for a
+ladder run, and renamed into place with its manifest complete, under a
 lock on <run_dir>/snapshot.lock: an interrupted build publishes nothing,
 and parallel evaluations at run start create one snapshot. The baseline
 is measured on first use, once, under the same lock.
@@ -35,7 +39,8 @@ from datetime import datetime, timezone
 from typing import Callable, Dict
 
 import glamour_spec as gs
-import opengfw
+import ladder
+import middlebox
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -92,10 +97,9 @@ class Snapshot:
         self.glamour = os.path.join(self.dir, "bin", "glamour")
         self.harness = os.path.join(self.dir, "bin", "glamour-loop")
         self.opengfw_config = os.path.join(self.dir, "opengfw")
+        self.rungs_dir = os.path.join(self.dir, "rungs")
         with open(os.path.join(self.dir, "scenario.json"), encoding="utf-8") as f:
             self.base = json.load(f)
-        with open(os.path.join(self.dir, "positive_control.json"), "rb") as f:
-            self.positive = f.read()
 
     def manifest(self) -> dict:
         with open(os.path.join(self.dir, "manifest.json"), encoding="utf-8") as f:
@@ -108,8 +112,23 @@ class Snapshot:
         """The image IDs the run froze; a loopback run froze none."""
         ids = self.manifest()["images"]
         if not ids:
-            raise opengfw.StageError("this run froze no docker images")
+            raise middlebox.StageError("this run froze no docker images")
         return ids
+
+    def rungs(self) -> list:
+        """The rungs the run enabled when it started, in ladder order."""
+        return list(self.manifest().get("rungs", {}).get("enabled", []))
+
+    def backend(self, name: str):
+        """The rung's middlebox and the snapshot directory it mounts,
+        after checking the rung's frozen script against its pinned hash."""
+        rung = ladder.RUNGS[name]
+        if rung.backend == "opengfw":
+            return middlebox.opengfw_backend(), self.opengfw_config
+        pinned = self.manifest()["rungs"]["scripts"][name]
+        if _sha256(os.path.join(self.rungs_dir, rung.script)) != pinned:
+            raise middlebox.StageError(f"rung {name}'s script differs from the one its run pinned")
+        return middlebox.censorlab_backend(rung.script), self.rungs_dir
 
     def baseline(self, measure: Callable[[], dict]) -> float:
         """The empty spec's wire bytes for the run: measured by measure()
@@ -129,32 +148,40 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         shutil.copy2(s.path(src), os.path.join(dst, "bin", name))
         os.chmod(os.path.join(dst, "bin", name), 0o755)
     shutil.copyfile(os.path.join(HERE, "scenarios", s.scenario + ".json"), os.path.join(dst, "scenario.json"))
-    with open(s.path(s.positive_control), encoding="utf-8") as f:
-        positive = gs.strip_markers(f.read()).encode()
-    with open(os.path.join(dst, "positive_control.json"), "wb") as f:
-        f.write(positive)
-    opengfw.render_config(os.path.join(dst, "opengfw"), s.forbidden_domain)
+    enabled = [ladder.RUNGS[n] for n in s.rungs]
+    scripts = {}
+    for rung in enabled:
+        if rung.backend == "opengfw":
+            middlebox.render_config(os.path.join(dst, "opengfw"), s.forbidden_domain)
+            continue
+        path = os.path.join(dst, "rungs", rung.script)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(ladder.render_script(rung, s.forbidden_domain))
+        scripts[rung.name] = _sha256(path)
     _write_json(os.path.join(dst, "settings.json"), asdict(s))
     images = None
     if freeze_images:
         # The harness image must be built from this Dockerfile and hold
-        # this glamour-loop's linux build, the copies kept here, and
-        # OpenGFW's be built from its Dockerfile.
-        if not os.path.exists(opengfw.HARNESS_BINARY):
-            raise opengfw.StageError("no linux glamour-loop in evaluator_setup/harness; run build.sh")
-        shutil.copy2(opengfw.HARNESS_BINARY, os.path.join(dst, "bin", "glamour-loop-linux"))
-        shutil.copy2(opengfw.HARNESS_DOCKERFILE, os.path.join(dst, "Dockerfile.harness"))
+        # this glamour-loop's linux build, the copies kept here; OpenGFW's
+        # from its Dockerfile, and CensorLab's from the pinned commit.
+        if not os.path.exists(middlebox.HARNESS_BINARY):
+            raise middlebox.StageError("no linux glamour-loop in evaluator_setup/harness; run build.sh")
+        shutil.copy2(middlebox.HARNESS_BINARY, os.path.join(dst, "bin", "glamour-loop-linux"))
+        shutil.copy2(middlebox.HARNESS_DOCKERFILE, os.path.join(dst, "Dockerfile.harness"))
         # A missing harness image is built from these copies, not the
         # checkout, so it holds what the label hashes.
         build = os.path.join(dst, "harness-build")
         os.makedirs(build)
         shutil.copy2(os.path.join(dst, "Dockerfile.harness"), os.path.join(build, "Dockerfile.harness"))
         shutil.copy2(os.path.join(dst, "bin", "glamour-loop-linux"), os.path.join(build, "glamour-loop"))
-        images = opengfw.image_ids({
-            opengfw.HARNESS_IMAGE: opengfw.harness_source(os.path.join(dst, "Dockerfile.harness"),
-                                                          os.path.join(dst, "bin", "glamour-loop-linux")),
-            opengfw.OPENGFW_IMAGE: _sha256(opengfw.OPENGFW_DOCKERFILE),
-        }, harness_context=build)
+        sources = {middlebox.HARNESS_IMAGE: middlebox.harness_source(os.path.join(dst, "Dockerfile.harness"),
+                                                                    os.path.join(dst, "bin", "glamour-loop-linux"))}
+        if any(r.backend == "opengfw" for r in enabled):
+            sources[middlebox.OPENGFW_IMAGE] = _sha256(middlebox.OPENGFW_DOCKERFILE)
+        if any(r.backend == "censorlab" for r in enabled):
+            sources[middlebox.CENSORLAB_IMAGE] = middlebox.CENSORLAB_SOURCE
+        images = middlebox.image_ids(sources, harness_context=build)
     files = {}
     for root, _, names in os.walk(dst):
         for n in names:
@@ -165,6 +192,12 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         "created": datetime.now(timezone.utc).isoformat(),
         "files": files,
         "images": images,
+        "rungs": {
+            "enabled": [r.name for r in enabled],
+            "backends": {r.name: r.backend for r in enabled},
+            "scripts": scripts,
+            "censorlab": middlebox.CENSORLAB_SOURCE if scripts else None,
+        },
     })
 
 
@@ -179,8 +212,8 @@ def _publish(directory: str, s, freeze_images: bool) -> None:
 
 
 def create(s, freeze_images: bool) -> Snapshot:
-    """Freezes a new run's snapshot from the checkout and settings s; an
-    OpenGFW run freezes its image IDs too. Refuses a directory that already
+    """Freezes a new run's snapshot from the checkout and settings s; a
+    ladder run freezes its image IDs too. Refuses a directory that already
     holds a run."""
     directory = run_dir(s)
     with _locked(directory):
@@ -192,12 +225,12 @@ def create(s, freeze_images: bool) -> Snapshot:
 
 def ensure(s) -> Snapshot:
     """The run's snapshot, created from settings s if the run has none yet,
-    freezing image IDs for an OpenGFW run. Its settings are the run's from
+    freezing image IDs for a ladder run. Its settings are the run's from
     then on, whatever s says later."""
     directory = run_dir(s)
     with _locked(directory):
         if not os.path.exists(os.path.join(directory, "snapshot", "manifest.json")):
-            _publish(directory, s, s.fitness == "opengfw")
+            _publish(directory, s, s.fitness == "ladder")
     return Snapshot(directory)
 
 
