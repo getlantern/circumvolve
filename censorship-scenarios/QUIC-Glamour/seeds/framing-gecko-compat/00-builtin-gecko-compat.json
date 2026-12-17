@@ -1,0 +1,88 @@
+{
+  "shaping": 1,
+  "name": "builtin-gecko-compat",
+  "key": {
+    "kdf": "raw"
+  },
+  "framing": {
+    "stages": [
+      {
+        "fragment": {
+          "select": {
+            "byte": 0,
+            "mask": 128,
+            "equals": 128
+          },
+          "count": {
+            "uniform": [
+              2,
+              8
+            ]
+          },
+          "header": [
+            {
+              "name": "flag",
+              "bytes": 1,
+              "kind": "const",
+              "value": 128
+            },
+            {
+              "name": "msg_id",
+              "bytes": 1,
+              "kind": "counter",
+              "start": "zero",
+              "advance": "per_message"
+            },
+            {
+              "name": "idx",
+              "bits": 4,
+              "kind": "fragment_index"
+            },
+            {
+              "name": "total",
+              "bits": 4,
+              "kind": "fragment_count"
+            },
+            {
+              "name": "pad_len",
+              "bytes": 2,
+              "kind": "length",
+              "of": "padding"
+            }
+          ],
+          "pad": {
+            "wire_size": {
+              "uniform": [
+                512,
+                1200
+              ]
+            },
+            "fill": "random",
+            "after": "header"
+          },
+          "reassembly": {
+            "ttl_ms": 8000,
+            "max_per_peer": 8,
+            "max_total": 4096
+          }
+        }
+      },
+      {
+        "header": [
+          {
+            "name": "salt",
+            "bytes": 8,
+            "kind": "random"
+          }
+        ]
+      },
+      {
+        "cipher": "blake2b256-xor",
+        "salt": "salt"
+      }
+    ]
+  },
+# EVOLVE-BLOCK-START
+  "rules": []
+# EVOLVE-BLOCK-END
+}

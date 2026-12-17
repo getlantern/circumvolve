@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
-from openevolve.utils.metrics_utils import safe_numeric_average
+from openevolve.utils.metrics_utils import evaluation_failed, safe_numeric_average
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +272,22 @@ def _run_iteration_worker(
         logger.exception(f"Error in worker iteration {iteration}")
         return SerializableResult(error=str(e), iteration=iteration)
 
+
+
+def convergence_score(metrics: Dict[str, Any], metric: str) -> Any:
+    """The score early stopping tracks for these metrics, or None for a
+    failed or timed-out evaluation, which scored nothing: it neither sets
+    the best score nor counts against patience, whatever metrics it kept
+    from an earlier stage."""
+    if evaluation_failed(metrics):
+        return None
+    if metric in metrics:
+        return metrics[metric]
+    if metric != "combined_score":
+        # User specified a custom metric that doesn't exist
+        logger.warning(f"Early stopping metric '{metric}' not found, using safe numeric average")
+    # Default metric not found, use safe average (standard pattern)
+    return safe_numeric_average(metrics)
 
 class ProcessParallelController:
     """Controller for process-based parallel evolution"""
@@ -605,7 +621,13 @@ class ProcessParallelController:
                             checkpoint_callback(completed_iteration)
 
                     # Check target score
-                    if target_score is not None and child_program.metrics:
+                    # A failed or timed-out evaluation never reaches the
+                    # target, whatever its raw score.
+                    if (
+                        target_score is not None
+                        and child_program.metrics
+                        and not evaluation_failed(child_program.metrics)
+                    ):
                         if (
                             "combined_score" in child_program.metrics
                             and child_program.metrics["combined_score"] >= target_score
@@ -618,18 +640,9 @@ class ProcessParallelController:
                     # Check early stopping
                     if early_stopping_enabled and child_program.metrics:
                         # Get the metric to track for early stopping
-                        current_score = None
-                        if self.config.early_stopping_metric in child_program.metrics:
-                            current_score = child_program.metrics[self.config.early_stopping_metric]
-                        elif self.config.early_stopping_metric == "combined_score":
-                            # Default metric not found, use safe average (standard pattern)
-                            current_score = safe_numeric_average(child_program.metrics)
-                        else:
-                            # User specified a custom metric that doesn't exist
-                            logger.warning(
-                                f"Early stopping metric '{self.config.early_stopping_metric}' not found, using safe numeric average"
-                            )
-                            current_score = safe_numeric_average(child_program.metrics)
+                        current_score = convergence_score(
+                            child_program.metrics, self.config.early_stopping_metric
+                        )
 
                         if current_score is not None and isinstance(current_score, (int, float)):
                             # Check for improvement

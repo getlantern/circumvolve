@@ -1,0 +1,8 @@
+{
+  "shaping": 1,
+  "transport": {
+    "tls": {
+      "sni": "punycode_keyword"
+    }
+  }
+}

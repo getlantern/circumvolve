@@ -1,0 +1,16 @@
+{
+  "shaping": 1,
+  "name": "builtin-initial-split",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out"},
+      "do": [
+        {"split": {"field": "crypto", "pieces": {"uniform": [2, 4]}, "at": ["tls.sni.middle"]}},
+        {"reorder": {"field": "crypto", "order": "shuffle"}},
+        {"insert": {"frame": "ping", "count": {"uniform": [0, 2]}, "at": "random"}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

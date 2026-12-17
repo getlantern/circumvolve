@@ -25,6 +25,7 @@ from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.format_utils import format_metrics_safe
+from openevolve.utils.metrics_utils import EVALUATION_FAILED, evaluation_failed
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +172,12 @@ class Evaluator:
                 # Process the result based on type
                 eval_result = self._process_evaluation_result(result)
 
+                # A failed or timed-out evaluation, at any stage, scores
+                # zero: prompt ranking, convergence and the target check
+                # read the raw combined_score.
+                if evaluation_failed(eval_result.metrics):
+                    eval_result.metrics["combined_score"] = 0.0
+
                 # Check if this was a timeout and capture artifacts if enabled
                 if artifacts_enabled and program_id and eval_result.metrics.get("timeout") is True:
                     if program_id not in self._pending_artifacts:
@@ -187,7 +194,11 @@ class Evaluator:
 
                 # Add LLM feedback if configured
                 llm_eval_result = None
-                if self.config.use_llm_feedback and self.llm_ensemble:
+                if (
+                    self.config.use_llm_feedback
+                    and self.llm_ensemble
+                    and not evaluation_failed(eval_result.metrics)
+                ):
                     llm_result = await self._llm_evaluate(program_code, program_id=program_id)
                     llm_eval_result = self._process_evaluation_result(llm_result)
 
@@ -263,7 +274,7 @@ class Evaluator:
                         "error_type": "timeout",
                     }
 
-                return {"error": 0.0, "timeout": True}
+                return {"combined_score": 0.0, "error": 0.0, "timeout": True}
 
             except Exception as e:
                 last_exception = e
@@ -294,7 +305,7 @@ class Evaluator:
         logger.error(
             f"All evaluation attempts failed for program{program_id_str}. Last error: {str(last_exception)}"
         )
-        return {"error": 0.0}
+        return {"combined_score": 0.0, "error": 0.0, EVALUATION_FAILED: True}
 
     def _process_evaluation_result(self, result: Any) -> EvaluationResult:
         """
@@ -307,15 +318,16 @@ class Evaluator:
             EvaluationResult instance
         """
         if isinstance(result, dict):
-            # Backward compatibility - wrap dict in EvaluationResult
-            return EvaluationResult.from_dict(result)
+            # Backward compatibility - wrap a copy of the dict, which the
+            # evaluator may reuse, since later steps mark and zero it
+            return EvaluationResult.from_dict(dict(result))
         elif isinstance(result, EvaluationResult):
-            # New format - use directly
-            return result
+            # New format - a copy, for the same reason
+            return EvaluationResult(metrics=dict(result.metrics), artifacts=dict(result.artifacts))
         else:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")
-            return EvaluationResult(metrics={"error": 0.0})
+            return EvaluationResult(metrics={"combined_score": 0.0, "error": 0.0, EVALUATION_FAILED: True})
 
     def get_pending_artifacts(self, program_id: str) -> Optional[Dict[str, Union[str, bytes]]]:
         """
@@ -409,7 +421,7 @@ class Evaluator:
             except asyncio.TimeoutError:
                 logger.warning(f"Stage 1 evaluation timed out after {self.config.timeout}s")
                 return EvaluationResult(
-                    metrics={"stage1_passed": 0.0, "error": 0.0, "timeout": True},
+                    metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0, "timeout": True},
                     artifacts={
                         "failure_stage": "stage1",
                         "timeout": True,
@@ -420,13 +432,18 @@ class Evaluator:
                 # Capture stage 1 failure with enhanced context
                 error_context = self._create_cascade_error_context("stage1", e)
                 return EvaluationResult(
-                    metrics={"stage1_passed": 0.0, "error": 0.0},
+                    metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0, EVALUATION_FAILED: True},
                     artifacts={
                         "stderr": str(e),
                         "traceback": traceback.format_exc(),
                         **error_context,
                     },
                 )
+
+            # A failed stage 1 ends the cascade, whatever the threshold;
+            # evaluate_program zeroes its score.
+            if evaluation_failed(stage1_eval_result.metrics):
+                return stage1_eval_result
 
             # Check threshold
             if not self._passes_threshold(
@@ -473,18 +490,20 @@ class Evaluator:
                     }
                 )
                 stage1_eval_result.metrics["stage2_passed"] = 0.0
+                stage1_eval_result.metrics[EVALUATION_FAILED] = True
                 return stage1_eval_result
 
             # Merge results from stage 1 and 2
             merged_metrics = {}
-            # Convert all values to float to avoid type errors
+            # Convert numbers to float to avoid type errors; booleans, such as
+            # the timeout and failure markers, stay booleans
             for name, value in stage1_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_metrics[name] = float(value)
+                    merged_metrics[name] = value if isinstance(value, bool) else float(value)
 
             for name, value in stage2_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_metrics[name] = float(value)
+                    merged_metrics[name] = value if isinstance(value, bool) else float(value)
 
             # Merge artifacts
             merged_artifacts = {}
@@ -492,6 +511,11 @@ class Evaluator:
             merged_artifacts.update(stage2_eval_result.artifacts)
 
             merged_result = EvaluationResult(metrics=merged_metrics, artifacts=merged_artifacts)
+
+            # A failed stage 2 ends the cascade with its zero, not stage 3's
+            # score.
+            if evaluation_failed(merged_result.metrics):
+                return merged_result
 
             # Check threshold for stage 3
             if len(self.config.cascade_thresholds) < 2 or not self._passes_threshold(
@@ -538,12 +562,13 @@ class Evaluator:
                     }
                 )
                 merged_result.metrics["stage3_passed"] = 0.0
+                merged_result.metrics[EVALUATION_FAILED] = True
                 return merged_result
 
             # Merge stage 3 results
             for name, value in stage3_eval_result.metrics.items():
                 if isinstance(value, (int, float)) and name != "error":
-                    merged_result.metrics[name] = float(value)
+                    merged_result.metrics[name] = value if isinstance(value, bool) else float(value)
 
             merged_result.artifacts.update(stage3_eval_result.artifacts)
 
@@ -554,7 +579,7 @@ class Evaluator:
             # Return proper cascade failure result with enhanced context
             error_context = self._create_cascade_error_context("cascade_setup", e)
             return EvaluationResult(
-                metrics={"stage1_passed": 0.0, "error": 0.0},
+                metrics={"combined_score": 0.0, "stage1_passed": 0.0, "error": 0.0, EVALUATION_FAILED: True},
                 artifacts={
                     "stderr": str(e),
                     "traceback": traceback.format_exc(),

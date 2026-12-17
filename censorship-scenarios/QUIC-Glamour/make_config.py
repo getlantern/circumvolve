@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Writes the OpenEvolve config for one QUIC-Glamour search.
+
+The system message is generated (glamour DESIGN.md §19.2): it embeds
+`glamour vocab --level N`, the scenario's base, the scenario country's
+censor model (censors/<country>.md, from §4.7's table) and, when asked,
+the seeds' own results. The hand-written fuzzing hints of QUIC-SNI-Blocking
+are gone: the vocabulary comes from the build, so it grows without prompt
+edits. The config also lists the scenario's seeds, one per island, and a
+fresh run ID and the run directory, where the run's snapshot (snapshot.py)
+is frozen and its results cached.
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from families import NUM_FAMILIES  # noqa: E402
+
+FITNESS = {
+    "opengfw": (
+        "Its fitness is the share of {runs} such transfers that also pass OpenGFW in docker, an open-source "
+        "censor that decrypts QUIC v1 Initials and blocks flows whose SNI ends in the forbidden domain. OpenGFW "
+        "stands in offline for the censor below; it is not that censor, and nothing it scores is deployed."
+    ),
+    "loopback": "This run has no censor: a candidate that passes loopback scores 1. It tests the pipeline only.",
+}
+
+
+def seed_paths(scenario: str) -> list:
+    paths = sorted(glob.glob(os.path.join(HERE, "seeds", scenario, "*.json")))
+    if not paths:
+        raise SystemExit(f"no seeds for scenario {scenario!r}")
+    return paths
+
+
+def vocab(glamour_bin: str, level: int) -> str:
+    """The schema without whitespace: indented, it is over twice the size."""
+    out = subprocess.run([glamour_bin, "vocab", "--level", str(level)], capture_output=True, text=True, check=True)
+    return json.dumps(json.loads(out.stdout), separators=(",", ":"))
+
+
+def seeds_section(results: list) -> str:
+    """The seeds' results as a short table, or nothing."""
+    if not results:
+        return ""
+    lines = ["## The seeds' results", "", "| seed | score | success rate | family | stage | error |", "|---|---|---|---|---|---|"]
+    for r in results:
+        err = (r.get("error") or "").replace("|", "/").replace("\n", " ")[:120]
+        lines.append(f"| {r['seed']} | {r['score']:.3f} | {r['success_rate']:.2f} | {r['family']} | {r['stage']} | {err} |")
+    return "\n".join(lines) + "\n"
+
+
+_SCORE = """
+import importlib.util, json, os, sys
+code = os.path.join(os.environ["QUIC_GLAMOUR_RUN"], "code")
+sys.path.insert(0, code)
+spec = importlib.util.spec_from_file_location("evaluator", os.path.join(code, "evaluator.py"))
+ev = importlib.util.module_from_spec(spec)
+sys.modules["evaluator"] = ev
+spec.loader.exec_module(ev)
+out = []
+for p in sys.argv[1:]:
+    r = ev.evaluate(p)
+    out.append({"seed": os.path.splitext(os.path.basename(p))[0],
+                "score": r.metrics.get("combined_score", 0.0), "success_rate": r.metrics.get("success_rate", 0.0),
+                "family": r.artifacts.get("family", ""), "stage": r.artifacts.get("stage", ""),
+                "error": r.artifacts.get("error", "")})
+print(json.dumps(out))
+"""
+
+
+def score_seeds(run: str, paths: list) -> list:
+    """Scores the seeds with the run's own frozen evaluator, in a process of
+    its own, as OpenEvolve will, never with the checkout's."""
+    env = {k: v for k, v in os.environ.items() if k not in ("QUIC_GLAMOUR_CONFIG", "OPENEVOLVE_CONFIG_PATH")}
+    env["QUIC_GLAMOUR_RUN"] = run
+    p = subprocess.run([sys.executable, "-c", _SCORE, *paths], capture_output=True, text=True, env=env, cwd=run)
+    if p.returncode != 0:
+        raise SystemExit(f"scoring the seeds failed: {p.stderr.strip()[-2000:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md: str) -> str:
+    with open(os.path.join(HERE, "prompt_template.md"), encoding="utf-8") as f:
+        t = f.read()
+    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("opengfw_runs", 3))
+    for k, v in {
+        "{scenario}": sc["scenario"],
+        "{base}": json.dumps(base, indent=2),
+        "{max_level}": str(sc["max_level"]),
+        "{transfer_kb}": str(round(sc.get("transfer_bytes", 65536) / 1024)),
+        "{fitness}": fitness,
+        "{censor}": censor.strip(),
+        "{seeds}": seeds_md,
+        "{vocab}": vocab_json,
+    }.items():
+        t = t.replace(k, v)
+    return t
+
+
+# The modules the evaluator OpenEvolve loads needs; a run holds copies.
+CODE = ("evaluator.py", "glamour_spec.py", "opengfw.py", "snapshot.py", "families.py")
+
+
+def freeze_run_files(out: str, seeds: list) -> list:
+    """Copies the evaluator's code into <out>/code and the seeds into
+    <out>/seeds, and returns the copies' paths: OpenEvolve runs only these,
+    so a later edit to the checkout never reaches the run."""
+    os.makedirs(os.path.join(out, "code"))
+    for name in CODE:
+        shutil.copy2(os.path.join(HERE, name), os.path.join(out, "code", name))
+    os.makedirs(os.path.join(out, "seeds"))
+    copies = []
+    for p in seeds:
+        dst = os.path.join(out, "seeds", os.path.basename(p))
+        shutil.copy2(p, dst)
+        copies.append(dst)
+    return copies
+
+
+# The prompt templates OpenEvolve loads by default, from the OpenEvolve the
+# run is launched with (run_search.py).
+OPENEVOLVE_PROMPTS = os.path.join(HERE, "..", "..", "openevolve", "openevolve", "prompts", "defaults")
+
+
+def freeze_prompts(out: str) -> str:
+    """Copies OpenEvolve's prompt templates into <out>/prompts, whose copy
+    of every template overrides the default (prompt.template_dir), so its
+    workers never read the checkout's."""
+    dst = os.path.join(out, "prompts")
+    shutil.copytree(OPENEVOLVE_PROMPTS, dst)
+    return dst
+
+
+def build(args) -> tuple:
+    out = getattr(args, "out", None)
+    if out and os.path.exists(out) and os.listdir(out):
+        raise SystemExit(f"{os.path.abspath(out)} isn't empty: a run is created once, in a new directory")
+    with open(os.path.join(HERE, "config.yaml"), encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    sc = cfg["scenario_config"]
+    sc.update(scenario=args.scenario, country=args.country, max_level=args.max_level, fitness=args.fitness,
+              run_id=args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}")
+    if args.fitness not in FITNESS:
+        raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")
+    with open(os.path.join(HERE, "scenarios", args.scenario + ".json"), encoding="utf-8") as f:
+        base = json.load(f)
+    with open(os.path.join(HERE, "censors", args.country + ".md"), encoding="utf-8") as f:
+        censor = f.read()
+    paths = seed_paths(args.scenario)
+    if len(paths) > cfg["database"]["num_islands"]:
+        raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
+    glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
+    if getattr(args, "out", None):
+        # The run starts here, once: freeze its snapshot, image IDs included
+        # for OpenGFW, copy in the code OpenEvolve loads and the seeds, and
+        # take the vocabulary from the glamour CLI the run compiles with.
+        import evaluator
+        import snapshot
+
+        sc["run_dir"] = out = os.path.abspath(args.out)
+        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "opengfw")
+        glamour_bin = snap.glamour
+        paths = freeze_run_files(out, paths)
+        cfg["prompt"]["template_dir"] = freeze_prompts(out)
+
+    results = []
+    if args.seed_results:
+        with open(args.seed_results, encoding="utf-8") as f:
+            results = json.load(f)
+    elif args.score_seeds:
+        if not out:
+            raise SystemExit("--score-seeds needs a run: give --out")
+        results = score_seeds(out, paths)
+
+    cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))
+    cfg["database"]["seed_programs_paths"] = paths
+    cfg["database"]["feature_bins"]["family"] = NUM_FAMILIES
+    cfg["database"]["feature_bounds"]["family"] = [0, NUM_FAMILIES]
+    return cfg, paths[0], results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Write the OpenEvolve config for one QUIC-Glamour search")
+    ap.add_argument("--scenario", default="rules-only", help="a base in scenarios/")
+    ap.add_argument("--country", default="cn", help="a censor model in censors/")
+    ap.add_argument("--max-level", type=int, default=6, help="the target clients' glamour level")
+    ap.add_argument("--fitness", default="opengfw", help="opengfw, or loopback to test the pipeline")
+    ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
+    ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")
+    ap.add_argument("--seed-results", help="a JSON list of seed results from an earlier --score-seeds")
+    ap.add_argument("--out", required=True, help="the new run's directory, absent or empty: its config, snapshot, code and seeds")
+    args = ap.parse_args(argv)
+    cfg, initial, results = build(args)
+    path = os.path.join(args.out, "config.yaml")
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, width=1000)
+    if results:
+        with open(os.path.join(args.out, "seed_results.json"), "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2)
+    print(json.dumps({"config": path, "initial_program": initial, "run_id": cfg["scenario_config"]["run_id"]}))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "shaping": 1,
+  "name": "empty",
+# EVOLVE-BLOCK-START
+  "rules": []
+# EVOLVE-BLOCK-END
+}

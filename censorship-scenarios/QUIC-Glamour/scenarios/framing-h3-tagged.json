@@ -1,0 +1,51 @@
+{
+  "shaping": 1,
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "glamour/h3-tagged"
+  },
+  "outer": "quic",
+  "framing": {
+    "stages": [
+      {
+        "header": [
+          {
+            "name": "form",
+            "bits": 2,
+            "kind": "const",
+            "value": 1
+          },
+          {
+            "name": "spin",
+            "bits": 6,
+            "kind": "random"
+          },
+          {
+            "name": "nonce",
+            "bytes": 8,
+            "kind": "random"
+          },
+          {
+            "name": "ts",
+            "bytes": 4,
+            "kind": "timestamp",
+            "unit": "s",
+            "epoch": "unix"
+          },
+          {
+            "name": "tag",
+            "bytes": 8,
+            "kind": "tag"
+          }
+        ]
+      },
+      {
+        "cipher": "chacha20",
+        "nonce": [
+          "nonce",
+          "ts"
+        ]
+      }
+    ]
+  }
+}

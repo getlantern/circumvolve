@@ -14,6 +14,7 @@ This repository contains the source code, experiment data and results for the pa
 │   ├── HTTP-Blocking/          # HTTP header evasion techniques
 │   ├── TLS-SNI-Blocking/       # TLS ClientHello SNI manipulation
 │   ├── QUIC-SNI-Blocking/      # QUIC Initial packet manipulation
+│   ├── QUIC-Glamour/           # glamour specs as candidates (G4a)
 │   └── TCP-IP-Header-Manipulation/  # TCP/IP manipulation
 └── openevolve/                  # Evolutionary coding agent framework
 ```

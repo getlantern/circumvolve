@@ -1,0 +1,15 @@
+{
+  "shaping": 1,
+  "name": "builtin-initial-decoy",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out"},
+      "do": [
+        {"insert": {"frame": "ack", "largest": {"uniform": [65536, 16777215]}, "ranges": {"uniform": [0, 2]}, "at": "start"}},
+        {"insert": {"frame": "crypto", "offset": {"uniform": [8192, 12288]}, "size": {"uniform": [1, 8]}, "fill": "zero", "at": "before_crypto"}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

@@ -1,0 +1,12 @@
+{
+  "shaping": 1,
+  "name": "cv-punycode-hex",
+  "transport": {
+    "tls": {
+      "sni": "punycode_hex"
+    }
+  },
+# EVOLVE-BLOCK-START
+  "rules": []
+# EVOLVE-BLOCK-END
+}

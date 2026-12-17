@@ -1,0 +1,6 @@
+bin/
+cache/
+runs/
+evaluator_setup/harness/glamour-loop
+__pycache__/
+.pytest_cache/

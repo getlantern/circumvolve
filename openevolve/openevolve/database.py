@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
-from openevolve.config import DatabaseConfig
+from openevolve.config import DatabaseConfig, exact_number
 from openevolve.utils.code_utils import calculate_edit_distance
 from openevolve.utils.metrics_utils import safe_numeric_average, get_fitness_score
 
@@ -130,6 +130,7 @@ class Program:
             logger.debug(f"Filtered out unsupported fields when loading Program: {filtered_out}")
 
         return cls(**filtered_data)
+
 
 
 class ProgramDatabase:
@@ -903,7 +904,28 @@ class ProgramDatabase:
         for dim in self.config.feature_dimensions:
             # PRIORITY 1: Check if this is a custom metric from the evaluator
             # This allows users to override built-in features with their own implementations
-            if dim in program.metrics:
+            if dim in program.metrics and dim in (self.config.feature_bounds or {}):
+                lo, hi = self.config.feature_bounds[dim]
+                num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
+                value = program.metrics[dim]
+                # Every comparison and the bin itself are exact, so no step
+                # rounds or overflows and a category always lands in its own
+                # bin. NaN takes the first bin, an infinity its end one, as
+                # does any value at or past a bound.
+                v, l, h = exact_number(value), exact_number(lo), exact_number(hi)
+                if v is None:
+                    try:
+                        bin_idx = num_bins - 1 if value > 0 else 0
+                    except ArithmeticError:  # a signaling Decimal NaN
+                        bin_idx = 0
+                elif v <= l:
+                    bin_idx = 0
+                elif v >= h:
+                    bin_idx = num_bins - 1
+                else:
+                    bin_idx = int((v - l) * num_bins / (h - l))
+                coords.append(max(0, min(num_bins - 1, bin_idx)))
+            elif dim in program.metrics:
                 # Use custom metric from evaluator
                 score = program.metrics[dim]
                 # Update stats and scale

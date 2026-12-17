@@ -1,0 +1,62 @@
+{
+  "shaping": 1,
+  "name": "builtin-h3-tagged",
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "glamour/h3-tagged"
+  },
+  "outer": "quic",
+  "framing": {
+    "stages": [
+      {
+        "header": [
+          {
+            "name": "form",
+            "bits": 2,
+            "kind": "const",
+            "value": 1
+          },
+          {
+            "name": "spin",
+            "bits": 6,
+            "kind": "random"
+          },
+          {
+            "name": "nonce",
+            "bytes": 8,
+            "kind": "random"
+          },
+          {
+            "name": "ts",
+            "bytes": 4,
+            "kind": "timestamp",
+            "unit": "s",
+            "epoch": "unix"
+          },
+          {
+            "name": "tag",
+            "bytes": 8,
+            "kind": "tag"
+          }
+        ]
+      },
+      {
+        "cipher": "chacha20",
+        "nonce": [
+          "nonce",
+          "ts"
+        ]
+      }
+    ]
+  },
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.datagram", "dir": "out", "where": {"flow_start": true}},
+      "do": [
+        {"inject": {"count": 1, "size": {"uniform": [24, 48]}, "content": {"template": [{"name": "pform", "bits": 2, "kind": "const", "value": 3}, {"name": "prand", "bits": 6, "kind": "random"}, {"name": "pjunk", "bytes": 3, "kind": "random"}, {"name": "pts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix"}, {"name": "ptag", "bytes": 8, "kind": "tag"}]}}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

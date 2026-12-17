@@ -1,0 +1,23 @@
+{
+  "shaping": 1,
+  "name": "cv-dual-client-hello",
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "dual-client-hello"
+  },
+  "transport": {
+    "tls": {
+      "sni": "none"
+    }
+  },
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out", "where": {"carries": "client_hello"}},
+      "do": [
+        {"insert": {"frame": "crypto", "offset": {"uniform": [0, 16]}, "client_hello": {"sni": "blocked.example"}}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

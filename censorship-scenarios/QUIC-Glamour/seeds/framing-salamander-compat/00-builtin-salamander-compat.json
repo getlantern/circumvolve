@@ -1,0 +1,27 @@
+{
+  "shaping": 1,
+  "name": "builtin-salamander-compat",
+  "key": {
+    "kdf": "raw"
+  },
+  "framing": {
+    "stages": [
+      {
+        "header": [
+          {
+            "name": "salt",
+            "bytes": 8,
+            "kind": "random"
+          }
+        ]
+      },
+      {
+        "cipher": "blake2b256-xor",
+        "salt": "salt"
+      }
+    ]
+  },
+# EVOLVE-BLOCK-START
+  "rules": []
+# EVOLVE-BLOCK-END
+}

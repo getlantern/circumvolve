@@ -1,0 +1,14 @@
+{
+  "shaping": 1,
+  "name": "cv-decoy-high-offset",
+# EVOLVE-BLOCK-START
+  "rules": [
+    {
+      "on": {"unit": "quic.initial", "dir": "out", "where": {"carries": "client_hello"}},
+      "do": [
+        {"insert": {"frame": "crypto", "offset": {"uniform": [8192, 12288]}, "size": {"uniform": [16, 64]}, "fill": "random"}}
+      ]
+    }
+  ]
+# EVOLVE-BLOCK-END
+}

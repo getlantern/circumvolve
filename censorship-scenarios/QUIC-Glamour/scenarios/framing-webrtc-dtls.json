@@ -1,0 +1,89 @@
+{
+  "shaping": 1,
+  "key": {
+    "kdf": "hkdf-sha256",
+    "info": "glamour/webrtc-dtls"
+  },
+  "outer": "dtls",
+  "framing": {
+    "stages": [
+      {
+        "pad": {
+          "wire_size": {
+            "choice": [
+              [
+                0,
+                6
+              ],
+              [
+                1100,
+                3
+              ],
+              [
+                1200,
+                1
+              ]
+            ]
+          },
+          "fill": "random",
+          "length_field": "pad_len",
+          "after": "header"
+        },
+        "header": [
+          {
+            "name": "pad_len",
+            "bytes": 2,
+            "kind": "length",
+            "of": "padding"
+          }
+        ]
+      },
+      {
+        "header": [
+          {
+            "name": "ctype",
+            "bytes": 1,
+            "kind": "const",
+            "value": 23
+          },
+          {
+            "name": "version",
+            "bytes": 2,
+            "kind": "const",
+            "value": 65277
+          },
+          {
+            "name": "epoch",
+            "bytes": 2,
+            "kind": "const",
+            "value": 1
+          },
+          {
+            "name": "seq",
+            "bytes": 6,
+            "kind": "counter",
+            "start": "random",
+            "advance": "on_send"
+          },
+          {
+            "name": "len",
+            "bytes": 2,
+            "kind": "length",
+            "of": "payload"
+          }
+        ]
+      },
+      {
+        "cipher": "aes-256-ctr",
+        "iv": {
+          "header_bytes": [
+            3,
+            11
+          ],
+          "pad": "key",
+          "block_counter": 4
+        }
+      }
+    ]
+  }
+}

@@ -2,8 +2,11 @@
 Configuration handling for OpenEvolve
 """
 
+import numbers
 import os
 import re
+from decimal import Decimal
+from fractions import Fraction
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
@@ -273,6 +276,28 @@ class PromptConfig:
     )
 
 
+def exact_number(x) -> Optional[Fraction]:
+    """x as an exact Fraction, or None when it is NaN or infinite. Integers,
+    NumPy's included, convert through int; Fractions and Decimals convert as
+    they are; floats, NumPy's extended ones included, through their exact
+    integer ratio; anything else through float."""
+    if isinstance(x, numbers.Integral):
+        return Fraction(int(x))
+    if isinstance(x, Decimal):
+        return Fraction(x) if x.is_finite() else None
+    if isinstance(x, numbers.Rational):
+        return Fraction(x)
+    ratio = getattr(x, "as_integer_ratio", None)
+    try:
+        return Fraction(*ratio()) if ratio else _from_float(float(x))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _from_float(f: float) -> Optional[Fraction]:
+    return Fraction(f) if f - f == 0 else None
+
+
 @dataclass
 class DatabaseConfig:
     """Configuration for the program database"""
@@ -312,6 +337,11 @@ class DatabaseConfig:
         },
     )
     feature_bins: Union[int, Dict[str, int]] = 10  # Can be int (all dims) or dict (per-dim)
+    # Fixed [low, high] bounds per custom dimension. A bounded dimension is
+    # binned against them, never against the range observed so far, so a new
+    # value can't move existing programs between bins. With bounds [0, n]
+    # and n bins, an integer metric 0..n-1 is a category whose bin is itself.
+    feature_bounds: Dict[str, List[float]] = field(default_factory=dict)
     diversity_reference_size: int = 20  # Size of reference set for diversity calculation
 
     # Migration parameters for island-based evolution
@@ -342,6 +372,20 @@ class DatabaseConfig:
     novelty_llm: Optional["LLMInterface"] = None
     embedding_model: Optional[str] = None
     similarity_threshold: float = 0.99
+
+    def __post_init__(self):
+        for dim, bounds in (self.feature_bounds or {}).items():
+            ends = (
+                [exact_number(b) for b in bounds]
+                if isinstance(bounds, (list, tuple))
+                and len(bounds) == 2
+                and all(isinstance(b, numbers.Real) and not isinstance(b, bool) for b in bounds)
+                else None
+            )
+            if ends is None or None in ends or not ends[0] < ends[1]:
+                raise ValueError(
+                    f"feature_bounds[{dim!r}] must be two finite numbers, low then high: {bounds!r}"
+                )
 
 
 @dataclass
