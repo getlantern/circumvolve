@@ -2383,3 +2383,30 @@ def test_a_whole_clienthello_without_sni_is_no_fragment():
     for name in ("gfw-2025", "tspu-2026"):
         r = Rung(name)
         assert r.send(0, V1 + b"NOSNI") is None and r.verdicts() == []
+
+
+@pytest.mark.parametrize("kind, call", [
+    ("middlebox", "exec_run"), ("middlebox", "reload"), ("server", "logs"), ("server", "put_archive"),
+    ("server", "start"), ("client", "put_archive"), ("client", "start"),
+])
+def test_setup_docker_calls_are_bounded_by_the_deadline(kind, call):
+    # Every Docker call of a batch's setup ends by the deadline, so the
+    # batch voids before OpenEvolve stops waiting, and cleanup still runs.
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    run, create = client.containers.run.side_effect, client.containers.create.side_effect
+
+    def hang(c):
+        if c.kind == kind:
+            getattr(c, call).side_effect = lambda *a, **k: time.sleep(5)
+        return c
+
+    client.containers.run.side_effect = lambda *a, **k: hang(run(*a, **k))
+    client.containers.create.side_effect = lambda *a, **k: hang(create(*a, **k))
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    for c in made:
+        c.remove.assert_called_once_with(force=True)

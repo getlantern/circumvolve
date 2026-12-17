@@ -22,7 +22,10 @@
 #
 # Unmeasured: none of §4.8's strategies were measured against the TSPU, so
 # an Initial CensorLab's parser refuses passes and is marked assumed
-# (§19.9, "Initials the parser refuses").
+# (§19.9, "Initials the parser refuses"). So does one whose ClientHello
+# continues in another datagram, which the pinned parser accepts with no
+# ClientHello (whole() below): whether the TSPU reassembles wasn't tested
+# (§4.7).
 from rust import log_info
 from quic import parse_initial
 

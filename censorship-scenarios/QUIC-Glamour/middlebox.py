@@ -329,8 +329,8 @@ def _tar(files: dict) -> bytes:
     return buf.getvalue()
 
 
-def _ip(container) -> str:
-    container.reload()
+def _ip(container, deadline: Optional[float] = None) -> str:
+    _call(container.reload, deadline)
     return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
 
 
@@ -350,14 +350,14 @@ def wait_ready(server, label: str, deadline: Optional[float] = None) -> None:
     until = time.monotonic() + READY_TIMEOUT_S
     while True:
         _check_deadline(deadline)
-        out = server.logs(stdout=True, stderr=False) or b""
-        server.reload()
+        out = _call(lambda: server.logs(stdout=True, stderr=False), deadline) or b""
+        _call(server.reload, deadline)
         # A ready line counts only from a server still running now: the
         # logs keep the line of one that has since exited.
         if server.status == "running" and any(l.startswith(b"ready ") for l in out.splitlines()):
             return
         if server.status not in ("created", "running") or time.monotonic() >= until:
-            err = server.logs(stdout=False, stderr=True) or b""
+            err = _call(lambda: server.logs(stdout=False, stderr=True), deadline) or b""
             raise StageError(f"{label}: the server never got ready ({server.status}): "
                              f"{err.decode('utf-8', 'replace').strip()[-500:]}")
         time.sleep(0.1)
@@ -371,13 +371,13 @@ def wait_filtering(middlebox, backend: Backend, deadline: Optional[float] = None
     until = time.monotonic() + READY_TIMEOUT_S
     while True:
         _check_deadline(deadline)
-        middlebox.reload()
+        _call(middlebox.reload, deadline)
         if middlebox.status not in ("created", "running"):
-            err = middlebox.logs(stdout=True, stderr=True) or b""
+            err = _call(lambda: middlebox.logs(stdout=True, stderr=True), deadline) or b""
             raise StageError(f"the {backend.name} middlebox exited ({middlebox.status}): "
                              f"{err.decode('utf-8', 'replace').strip()[-500:]}")
         if middlebox.status == "running":
-            rc, _ = middlebox.exec_run([backend.shell, "-c", backend.ready_check])
+            rc, _ = _call(lambda: middlebox.exec_run([backend.shell, "-c", backend.ready_check]), deadline)
             if rc == 0:
                 return
         if time.monotonic() >= until:
@@ -476,7 +476,7 @@ def run_batch(
         )
         containers.append(middlebox)
         wait_filtering(middlebox, backend, deadline)
-        mb_ip = _ip(middlebox)
+        mb_ip = _ip(middlebox, deadline)
 
         for i, spec in enumerate(specs):
             _check_deadline(deadline)
@@ -492,10 +492,10 @@ def run_batch(
                 labels={"org.circumvolve.quic-glamour": "server"},
             )
             containers.append(server)
-            server.put_archive("/", archive)
-            server.start()
+            _call(lambda: server.put_archive("/", archive), deadline)
+            _call(server.start, deadline)
             wait_ready(server, spec.label, deadline)
-            srv_ip = _ip(server)
+            srv_ip = _ip(server, deadline)
 
             cl = client.containers.create(
                 images[HARNESS_IMAGE],
@@ -513,8 +513,8 @@ def run_batch(
                 labels={"org.circumvolve.quic-glamour": "client"},
             )
             containers.append(cl)
-            cl.put_archive("/", archive)
-            cl.start()
+            _call(lambda: cl.put_archive("/", archive), deadline)
+            _call(cl.start, deadline)
             wait_s = runs * per_run_s + 30
             if deadline is not None:
                 wait_s = max(0.1, min(wait_s, deadline - time.monotonic()))

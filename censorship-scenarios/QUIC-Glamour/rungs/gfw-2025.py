@@ -26,13 +26,14 @@
 #   it blocks all three, stricter than the GFW, never looser. The evaluator
 #   labels such a block an approximation from the candidate's vocabulary
 #   (ladder.py), not from anything this script sees.
-# - An Initial parse_initial refuses passes. One whose ClientHello doesn't
-#   fit in the datagram isn't reassembled (§4.7, "Initial split across
-#   datagrams"): measured. Reserved bits set evade the GFW only as §4.8
-#   measured them, set to 11, but header protection hides which bits are
-#   set and the parser's error doesn't say, and unprotecting them needs AES,
-#   which PyCL lacks: so a reserved-bits pass is marked assumed, as is any
-#   other refusal.
+# - An Initial whose ClientHello continues in another datagram: the pinned
+#   parse_initial accepts it and returns no ClientHello (whole() below),
+#   and the GFW doesn't reassemble (§4.7, "Initial split across
+#   datagrams"), so it passes, measured.
+# - An Initial parse_initial refuses passes, marked assumed. Reserved bits
+#   set evade the GFW only as §4.8 measured them, set to 11, but header
+#   protection hides which bits are set and the parser's error doesn't
+#   say, and unprotecting them needs AES, which PyCL lacks.
 from rust import log_info
 from quic import parse_initial
 
@@ -116,8 +117,6 @@ def process(packet):
         why = str(e)
         if "Reserved header bits" in why:
             verdict("pass", flow, "assumed", "reserved bits set; §4.8 measured only 11, and which are set is hidden")
-        elif "Data ends before the ClientHello is complete" in why:
-            verdict("pass", flow, "measured", "ClientHello not whole in the first datagram is not reassembled (§4.7): " + why)
         else:
             verdict("pass", flow, "assumed", "unmeasured parse failure: " + why)
         return
