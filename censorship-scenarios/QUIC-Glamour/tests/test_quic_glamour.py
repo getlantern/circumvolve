@@ -1324,7 +1324,7 @@ def test_opengfw_batch_shares_one_middlebox(tmp_path):
     assert cmds[0][cmds[0].index("--ports") + 1] == f"{pa[0]},{pa[1]}"
     assert "ip route add 10.0.0.3/32 via 10.0.0.2" in cmds[1][2]
     assert f"--server 10.0.0.3:{pa[0]} --ports {pa[0]},{pa[1]}" in cmds[1][2]
-    assert "--late-after 2.0s --late-timeout 4.0s" in cmds[1][2] and "--sni blocked.example" in cmds[1][2]
+    assert "--late-after 2000ms --late-timeout 4000ms" in cmds[1][2] and "--sni blocked.example" in cmds[1][2]
     assert "ip route add 10.0.0.5/32 via 10.0.0.2" in cmds[3][2]
     for c in made:
         c.remove.assert_called_once_with(force=True)
@@ -1719,6 +1719,47 @@ def test_ladder_in_docker(tmp_path):
     assert empty.artifacts["stage"] == "ladder" and empty.metrics["success_rate"] == 0.0, empty.artifacts
 
 
+# The scripts against CensorLab's real parser, in its pcap mode: a
+# ClientHello split across two datagrams, which the pinned parser reports
+# as a success with no ClientHello, and a whole one beside it.
+
+@pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
+def test_scripts_on_censorlabs_real_parser(tmp_path):
+    import docker
+
+    sys.path.insert(0, os.path.join(HERE, "tests"))
+    import quic_initials as qi
+
+    sni = "blocked.example"
+    ch = qi.client_hello(sni)
+    cut = ch.find(sni.encode()) + 5
+    d1, d2 = os.urandom(8), os.urandom(8)
+    client, server = "10.9.0.2", "10.9.0.3"
+    qi.write_pcap(str(tmp_path / "x.pcap"), [
+        (client, server, 50001, 20001, qi.initial(d1, 0, qi.crypto(0, ch[:cut]))),
+        (client, server, 50001, 20001, qi.initial(d1, 1, qi.crypto(cut, ch[cut:]))),
+        (client, server, 50002, 20002, qi.initial(d2, 0, qi.crypto(0, ch))),
+    ])
+    for name in ("gfw-2025", "tspu-2026"):
+        (tmp_path / f"{name}.py").write_text(ladder.render_script(ladder.RUNGS[name], sni))
+    image = docker.from_env().images.get(middlebox.CENSORLAB_IMAGE).id
+    got = {}
+    for name in ("gfw-2025", "tspu-2026"):
+        # Its client address is elsewhere, so the datagrams have no
+        # direction, as forwarded traffic doesn't in NFQ mode.
+        out = docker.from_env().containers.run(
+            image, ["bash", "-c", f"censorlab -p /cfg/{name}.py pcap /cfg/x.pcap 10.9.9.9"],
+            volumes={str(tmp_path): {"bind": "/cfg", "mode": "ro"}}, remove=True, stdout=True, stderr=True)
+        got[name] = ladder.by_flow(middlebox.censorlab_verdicts(out.decode("utf-8", "replace")))
+    split, plain = f"{client}:50001>{server}:20001", f"{client}:50002>{server}:20002"
+    gfw, tspu = got["gfw-2025"], got["tspu-2026"]
+    assert [(v.kind, v.basis) for v in gfw[split]] == [(middlebox.PASS, middlebox.MEASURED)], gfw
+    assert "not whole" in gfw[split][0].reason
+    assert [v.kind for v in gfw[plain]] == [middlebox.TRIGGER], gfw
+    assert tspu[split] and all(v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED for v in tspu[split]), tspu
+    assert [v.kind for v in tspu[plain]] == [middlebox.BLOCK], tspu
+
+
 @pytest.mark.parametrize("stopped", [(), ("middlebox",)])
 def test_controls_wait_for_the_middlebox_to_filter(stopped):
     # A middlebox that never installs its NFQUEUE rule, or exits, fails the
@@ -2034,12 +2075,16 @@ class Rung:
         if b"RESERVED" in p:
             raise OSError("[Errno 0] Reserved header bits are set")
         if b"PARTIAL" in p:
-            raise OSError("[Errno 0] TLS parse error: Data ends before the ClientHello is complete")
+            # As the pinned parser does: success, no ClientHello.
+            return SimpleNamespace(sni=None, alpn=[], version=1)
         if b"UNDECRYPTABLE" in p:
             raise OSError("[Errno 0] Initial packet failed to decrypt (not a client Initial or corrupted)")
         if b"WEIRD" in p:
             raise OSError("[Errno 0] Frame type 0x1f is not permitted in an Initial packet")
-        return SimpleNamespace(sni="www.blocked.example" if b"BLOCK" in p else "allowed.example", version=1)
+        if b"NOSNI" in p:
+            return SimpleNamespace(sni=None, alpn=["glamour-loop"], version=1)
+        return SimpleNamespace(sni="www.blocked.example" if b"BLOCK" in p else "allowed.example",
+                               alpn=["glamour-loop"], version=1)
 
     def send(self, t, payload, sport=40000, dport=20000, src="10.0.0.9", dst="10.0.0.8", direction=0):
         self.g["host"] = SimpleNamespace(state=self.hosts.setdefault(src, {}))
@@ -2223,3 +2268,118 @@ def test_every_run_makes_its_late_exchange(key):
     with pytest.raises(ValueError, match="late exchange"):
         evaluator.settings_from_dict({key: 0})
     assert all(evaluator.Settings().late_margin_s + ladder.RUNGS[n].onset_s > 0 for n in ladder.RUNGS)
+
+
+class SlowFake(Fake):
+    """A Fake whose loopback runs each take delay seconds, recording the
+    timeouts it was given."""
+
+    def __init__(self, delay, **kw):
+        super().__init__(**kw)
+        self.delay, self.timeouts = delay, []
+
+    def __call__(self, argv, **kw):
+        self.timeouts.append(kw.get("timeout"))
+        if argv[1] == "loopback":
+            import time
+
+            time.sleep(self.delay)
+        return super().__call__(argv, **kw)
+
+
+@pytest.mark.parametrize("fitness, stage", [("loopback", "done"), ("ladder", "handshake")])
+def test_a_result_past_the_deadline_is_void_whatever_its_stage(tmp_path, fitness, stage):
+    # A loopback-only score of 1, or a cacheable loopback failure, made after
+    # the deadline: void, never scored or cached.
+    snapshot.ensure(settings(tmp_path, fitness=fitness))
+    fake = SlowFake(0.15, cand_stage=stage, cand_wire=100_000)
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as b, \
+            mock.patch.object(evaluator, "deadline_s", return_value=0.3):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"], r.artifacts
+    assert not b.called and not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+
+
+def test_compile_and_loopback_are_bounded_by_the_deadline(tmp_path):
+    snapshot.ensure(settings(tmp_path, fitness="loopback"))
+    fake = SlowFake(0.0, cand_wire=100_000)
+    with mock.patch("subprocess.run", fake), mock.patch.object(evaluator, "deadline_s", return_value=2.0):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert fake.timeouts and all(t <= 2.0 for t in fake.timeouts), fake.timeouts
+
+    def hang(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    with mock.patch("subprocess.run", hang), mock.patch.object(evaluator, "deadline_s", return_value=-1.0):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline passed during glamour check" in r.artifacts["error"]
+
+
+def test_docker_calls_after_a_run_are_bounded():
+    import time
+
+    def client_with(hang_kind):
+        client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+        create = client.containers.create.side_effect
+
+        def slow(*a, **k):
+            c = create(*a, **k)
+            if c.kind == hang_kind:
+                c.logs.side_effect = lambda stdout, stderr: time.sleep(5) or b""
+            return c
+
+        client.containers.create.side_effect = slow
+        return client, made
+
+    # Past the deadline: void, at once, with every container removed.
+    client, made = client_with("client")
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+    # Before it, a hung call is the stage failing, after its own bound.
+    client, made = client_with("client")
+    with mock.patch.object(middlebox, "CALL_TIMEOUT_S", 0.3), pytest.raises(middlebox.StageError, match="docker call"):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0.00005, 0.0, -1.0])
+def test_late_durations_are_finite_milliseconds(value):
+    for key in ("late_margin_s", "late_timeout_s"):
+        with pytest.raises(ValueError, match="finite duration"):
+            evaluator.settings_from_dict({key: value})
+
+
+def test_go_durations():
+    assert middlebox.go_duration(2.0) == "2000ms"
+    assert middlebox.go_duration(1.0005) == "1000ms" or middlebox.go_duration(1.0005) == "1001ms"
+    assert middlebox.go_duration(0.001) == "1ms"
+    assert "e" not in middlebox.go_duration(0.00005)
+    for bad in (0, -1, float("nan")):
+        with pytest.raises(ValueError):
+            middlebox.go_duration(bad)
+
+
+def test_scripts_read_a_clienthello_split_across_datagrams_as_the_parser_reports_it():
+    # gfw-2025: measured, the GFW doesn't reassemble (§4.7).
+    r = Rung("gfw-2025")
+    assert r.send(0, V1 + b"PARTIAL") is None and r.send(5, b"x") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == middlebox.MEASURED and "not whole" in v.reason
+    # tspu-2026: assumed, reassembly untested; once the flow's ClientHello
+    # parsed whole, a later fragmentless Initial says nothing.
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"PARTIAL") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED and "not whole" in v.reason
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"ALLOW") is None and r.send(0.1, V1 + b"PARTIAL") is None and r.verdicts() == []
+
+
+def test_a_whole_clienthello_without_sni_is_no_fragment():
+    for name in ("gfw-2025", "tspu-2026"):
+        r = Rung(name)
+        assert r.send(0, V1 + b"NOSNI") is None and r.verdicts() == []

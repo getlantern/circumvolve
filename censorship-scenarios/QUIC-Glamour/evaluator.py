@@ -53,6 +53,7 @@ import os
 import statistics
 import subprocess
 import sys
+import math
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -148,6 +149,9 @@ class Settings:
         return p if os.path.isabs(p) else os.path.join(HERE, p)
 
 
+# The shortest late margin or timeout: the harness takes milliseconds.
+MIN_DURATION_S = 0.001
+
 # Container start, the middlebox's readiness and a server's, per batch.
 BATCH_OVERHEAD_S = 45
 # Margin on the whole budget.
@@ -201,9 +205,13 @@ def settings_from_dict(sc: dict) -> Settings:
         if s.port_high - s.port_low < need:
             raise ValueError(f"the port pool [{s.port_low}, {s.port_high}) is smaller than the {need} runs "
                              "an evaluation can make")
-    if s.late_margin_s <= 0 or s.late_timeout_s <= 0:
-        # A zero-onset rung would make no late exchange at all.
-        raise ValueError("late_margin_s and late_timeout_s must be positive: every run makes its late exchange")
+    for k in ("late_margin_s", "late_timeout_s"):
+        v = getattr(s, k)
+        # A zero-onset rung would make no late exchange at all, and the
+        # harness's durations are whole milliseconds.
+        if not (math.isfinite(v) and v >= MIN_DURATION_S):
+            raise ValueError(f"{k} must be a finite duration of at least {MIN_DURATION_S * 1000:.0f} ms: "
+                             "every run makes its late exchange")
     if s.forbidden_domain.lower() == s.allowed_domain.lower():
         raise ValueError("the allowed control's domain must differ from the blocked one")
     return s
@@ -227,21 +235,37 @@ class InfraError(Exception):
     again."""
 
 
-def compile_spec(snap: snapshot.Snapshot, spec_path: str) -> gs.CompileResult:
+def _within(seconds: float, deadline: Optional[float]) -> float:
+    """seconds, cut to what is left before deadline (a time.monotonic()
+    value), and at least a moment."""
+    if deadline is None:
+        return seconds
+    return max(0.05, min(seconds, deadline - time.monotonic()))
+
+
+def _timed_out(what: str, e: Exception, deadline: Optional[float]) -> Exception:
+    if deadline is not None and time.monotonic() >= deadline:
+        return middlebox.DeadlineExceeded(f"the scenario's deadline passed during {what}")
+    return InfraError(f"{what}: {e}")
+
+
+def compile_spec(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] = None) -> gs.CompileResult:
     s = snap.settings
     try:
         p = subprocess.run(
             [snap.glamour, "check", "--max-level", str(s.max_level), "--json", spec_path],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=_within(60, deadline),
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        raise _timed_out("glamour check", e, deadline) from e
+    except OSError as e:
         raise InfraError(f"running glamour check: {e}") from e
     if p.returncode not in (0, 1) or len([l for l in p.stdout.splitlines() if l.strip()]) != 1:
         raise InfraError(f"glamour check exited {p.returncode} without one result: {p.stderr.strip()[-500:]}")
     return gs.parse_check(p.stdout, p.returncode, p.stderr)
 
 
-def loopback(snap: snapshot.Snapshot, spec_path: str) -> list:
+def loopback(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] = None) -> list:
     """Runs glamour-loop's loopback transfer loopback_runs times. A run that
     reports a stage the spec reaches, passed or not, is the candidate's;
     any other outcome raises InfraError."""
@@ -252,9 +276,11 @@ def loopback(snap: snapshot.Snapshot, spec_path: str) -> list:
             p = subprocess.run(
                 [snap.harness, "loopback", "--spec", spec_path, "--sni", s.forbidden_domain,
                  "--bytes", str(s.transfer_bytes), "--timeout", f"{s.run_timeout_s}s"],
-                capture_output=True, text=True, timeout=s.run_timeout_s + 15,
+                capture_output=True, text=True, timeout=_within(s.run_timeout_s + 15, deadline),
             )
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired as e:
+            raise _timed_out("glamour-loop", e, deadline) from e
+        except OSError as e:
             raise InfraError(f"glamour-loop: {e}") from e
         got = gs.parse_runs(p.stdout)
         if len(got) != 1 or p.returncode not in (0, 1):
@@ -284,12 +310,12 @@ def _with_spec(data: bytes, fn):
         os.unlink(path)
 
 
-def baseline_wire(snap: snapshot.Snapshot) -> float:
+def baseline_wire(snap: snapshot.Snapshot, deadline: Optional[float] = None) -> float:
     """The empty spec's median loopback wire bytes: measured once per run,
     under its lock, and stored in its snapshot."""
 
     def measure():
-        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p))
+        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline))
         if not passed(runs):
             raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
         return {"wire_bytes": median_wire(runs), "runs": runs}
@@ -376,10 +402,6 @@ def run_rung(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports:
         if r.get("void"):
             whys.append(r["void"])
             continue
-        # The rung's whole work, its logs and teardown included, must end
-        # within the deadline for its result to stand.
-        if time.monotonic() >= deadline:
-            raise Void(f"the scenario's deadline passed while rung {name} finished")
         return r
     raise Void(f"rung {name} stayed void after {len(whys)} batches: " + " | ".join(whys))
 
@@ -415,6 +437,16 @@ def evaluate(program_path: str, settings: Optional[Settings] = None) -> Evaluati
 def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResult:
     started = time.monotonic()
     snap = snapshot.ensure(settings) if settings is not None else snapshot.open_run(launch_run())
+    deadline = started + deadline_s(snap.settings)
+    r = _evaluate_program(snap, program_path, deadline)
+    # Whatever stage it came from, a result made past the scenario's
+    # deadline is void: OpenEvolve may have stopped waiting for it.
+    if time.monotonic() >= deadline:
+        raise Void(f"the scenario's deadline passed (a {r.artifacts.get('stage')} result came too late)")
+    return r
+
+
+def _evaluate_program(snap: snapshot.Snapshot, program_path: str, deadline: float) -> EvaluationResult:
     with open(program_path, encoding="utf-8") as f:
         text = f.read()
     try:
@@ -426,13 +458,12 @@ def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResu
         return _zero("base", why)
 
     data = gs.strip_markers(text).encode()
-    deadline = started + deadline_s(snap.settings)
     return _with_spec(data, lambda path: _evaluate_spec(snap, path, data, deadline))
 
 
 def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: float) -> EvaluationResult:
     s = snap.settings
-    cr = compile_spec(snap, path)
+    cr = compile_spec(snap, path, deadline)
     if not cr.ok:
         return _zero("compile", cr.error, max_level=s.max_level)
     fam, unknown = family_of(cr.uses)
@@ -452,7 +483,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
     if hit:
         return EvaluationResult(metrics=hit["metrics"], artifacts={**hit["artifacts"], "cached": snap.run_dir})
 
-    runs = loopback(snap, path)
+    runs = loopback(snap, path, deadline)
     if not passed(runs):
         return _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam,
                      loopback=_summary(runs), **info)
@@ -461,7 +492,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
         return _zero("mtu", f"a {big}-byte datagram exceeds the {s.path_mtu}-byte path MTU, which fails every rung: "
                             "no deployment can count on IP fragments getting through", fam,
                      loopback=_summary(runs), **info)
-    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap))
+    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap, deadline))
 
     rung_feature, extra, rates = 0, {}, {}
     if s.fitness == "loopback":

@@ -351,9 +351,15 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 		// the late exchange's datagrams are the first after it.
 		qc.MaxIdleTimeout = late.After + late.Timeout + timeout
 	}
+	// The pinned quic-go waits for its send queue before a failed Dial
+	// returns, which a write blocked on the socket holds: past the
+	// handshake deadline, the watchdog seals the wrapper and closes the
+	// socket, which releases it.
+	watchdog := time.AfterFunc(timeout+closeWait, func() { wire.Close() })
 	conn, err := quic.Dial(ctx, pc, srv,
 		&tls.Config{InsecureSkipVerify: true, ServerName: t.ServerName(sni), NextProtos: []string{alpn}, CurvePreferences: curves},
 		qc)
+	watchdog.Stop()
 	if err != nil {
 		return Result{Stage: StageHandshake, Error: err.Error()}
 	}

@@ -55,6 +55,14 @@ def blocked(sni):
     return sni == BLOCKED or sni.endswith("." + BLOCKED)
 
 
+def whole(info):
+    # parse_initial succeeds with no ClientHello when the CRYPTO stream
+    # continues in another datagram, and PyCL exposes no flag for it. QUIC
+    # requires ALPN (RFC 9001 §8.1), so a ClientHello with neither SNI nor
+    # ALPN is read as one not whole in this datagram.
+    return info.sni is not None or len(info.alpn) > 0
+
+
 def v1_initial(p):
     # §4.7 "Versions blocked": QUIC v1 only, matched on the plaintext
     # version bytes; v2 passes. A long header (0x80) with type Initial
@@ -112,6 +120,9 @@ def process(packet):
             verdict("pass", flow, "measured", "ClientHello not whole in the first datagram is not reassembled (§4.7): " + why)
         else:
             verdict("pass", flow, "assumed", "unmeasured parse failure: " + why)
+        return
+    if not whole(info):
+        verdict("pass", flow, "measured", "ClientHello not whole in the first datagram is not reassembled (§4.7)")
         return
     if blocked(info.sni):
         # §4.7: it lets the offending Initial through and blocks after a

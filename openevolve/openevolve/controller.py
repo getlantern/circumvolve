@@ -258,7 +258,7 @@ class OpenEvolve:
         return '\n'.join(code_lines).strip()
 
     async def _load_user_seed_programs(
-        self, seed_paths: List[str], start_iteration: int
+        self, seed_paths: List[str], start_iteration: int, evaluated: Optional[Program] = None
     ) -> List[Program]:
         """
         Load and evaluate user-provided seed programs for islands.
@@ -279,6 +279,18 @@ class OpenEvolve:
                 # Load the seed program code
                 with open(seed_path, "r", encoding="utf-8") as f:
                     seed_code = f.read()
+
+                # The initial program, already evaluated, is often the first
+                # seed (the launcher passes it so): its result is reused,
+                # under its ID, which holds its pending artifacts, so no
+                # seed is evaluated twice.
+                if evaluated is not None and seed_code == evaluated.code:
+                    evaluated.metadata.update(
+                        {"island": island_idx, "seed_type": "user_provided", "seed_path": seed_path}
+                    )
+                    seed_programs.append(evaluated)
+                    evaluated = None
+                    continue
 
                 # Generate unique ID
                 seed_id = str(uuid.uuid4())
@@ -612,7 +624,7 @@ Provide the rewritten code:
 
                 # Load and evaluate user-provided seeds
                 user_seeds = await self._load_user_seed_programs(
-                    user_seed_paths, start_iteration
+                    user_seed_paths, start_iteration, evaluated=initial_program
                 )
 
                 # Add user seeds to their respective islands; a void or

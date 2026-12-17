@@ -308,6 +308,16 @@ class Batch:
     verdicts: List[Verdict]
 
 
+def go_duration(seconds: float) -> str:
+    """A duration Go's flag package parses: whole milliseconds, at least
+    one, never in exponent notation."""
+    import math
+
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"not a positive finite duration: {seconds!r}")
+    return f"{max(1, round(seconds * 1000))}ms"
+
+
 def _tar(files: dict) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -375,6 +385,40 @@ def wait_filtering(middlebox, backend: Backend, deadline: Optional[float] = None
         time.sleep(0.1)
 
 
+# The longest one Docker call after a client's run may take, within the
+# deadline too: Docker's own timeout is a minute, which would eat
+# OpenEvolve's grace past the scenario's deadline.
+CALL_TIMEOUT_S = 10
+
+
+def _call(fn, deadline: Optional[float]):
+    """fn(), waiting at most CALL_TIMEOUT_S and never past deadline: a call
+    still running then is abandoned (cleanup still runs) and raises
+    DeadlineExceeded past the deadline, StageError before it."""
+    import threading
+
+    limit = CALL_TIMEOUT_S
+    if deadline is not None:
+        limit = max(0.0, min(limit, deadline - time.monotonic()))
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # handed back to the caller
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(limit)
+    if t.is_alive():
+        _check_deadline(deadline)
+        raise StageError(f"a docker call took over {limit:.1f}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def _logs(c) -> str:
     return (c.logs(stdout=True, stderr=True) or b"").decode("utf-8", "replace")
 
@@ -414,7 +458,8 @@ def run_batch(
     containers = []
     out: Dict[str, dict] = {}
     verdicts: List[Verdict] = []
-    late = ["--late-after", f"{late_after_s}s", "--late-timeout", f"{late_timeout_s}s"] if late_after_s > 0 else []
+    late = ["--late-after", go_duration(late_after_s), "--late-timeout", go_duration(late_timeout_s)] \
+        if late_after_s > 0 else []
     per_run_s = run_timeout_s + (late_after_s + late_timeout_s if late else 0) + 5
     try:
         _check_deadline(deadline)
@@ -478,8 +523,8 @@ def run_batch(
             except Exception:
                 _check_deadline(deadline)
                 raise
-            stdout = cl.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
-            stderr = cl.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+            stdout = _call(lambda: cl.logs(stdout=True, stderr=False), deadline).decode("utf-8", errors="replace")
+            stderr = _call(lambda: cl.logs(stdout=False, stderr=True), deadline).decode("utf-8", errors="replace")
             results = parse_runs(stdout)
             code = status.get("StatusCode")
             # glamour-loop client exits 0, or 1 when a run failed; anything
@@ -489,10 +534,10 @@ def run_batch(
                 raise StageError(f"{spec.label}: the client exited {code} after {len(results)} of {runs} runs: "
                                  f"{stderr.strip()[-2000:]}")
             for c, role in ((server, "server"), (middlebox, "middlebox")):
-                c.reload()
+                _call(c.reload, deadline)
                 if c.status != "running":
                     raise StageError(f"{spec.label}: the {role} container stopped ({c.status})")
-            verdicts = backend.parse(_logs(middlebox))
+            verdicts = backend.parse(_call(lambda: _logs(middlebox), deadline))
             _check_deadline(deadline)
             out[spec.label] = {"runs": results, "ports": mine, "sni": spec.sni, "stderr": stderr[-2000:]}
             if proceed is not None and not proceed(spec.label, out[spec.label], verdicts):

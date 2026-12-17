@@ -576,3 +576,32 @@ func TestTeardownDoesntWaitOnABlockedSocket(t *testing.T) {
 		t.Fatal("teardown hung behind a write blocked on the socket")
 	}
 }
+
+// A run whose very first write blocks on the socket still ends at its
+// handshake deadline and reports its result and counts: the dial's
+// watchdog seals the wrapper and closes the socket.
+func TestADialBlockedOnItsFirstWriteEnds(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	sock := &stallingSocket{stall: make(chan struct{}), closed: make(chan struct{}), blocked: make(chan struct{})}
+	close(sock.stall)
+	wrap := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { sock.Conn = c; return sock }
+	defer func() { wrapSocket = wrap }()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Dial(p, pc.LocalAddr().(*net.UDPAddr), "blocked.example", MinBytes, time.Second, Late{})
+	}()
+	select {
+	case r := <-done:
+		if r.Stage != StageHandshake || r.Attempted < 1 || r.Datagrams != 0 || r.Error == "" {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the dial hung behind its first write")
+	}
+}

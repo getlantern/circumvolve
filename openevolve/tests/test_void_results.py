@@ -79,8 +79,9 @@ class TestVoidMarks(unittest.TestCase):
 
 
 class TestControllerKeepsVoidsOut(unittest.TestCase):
-    def _run(self, metrics_list):
+    def _run(self, metrics_list, checkpoint_interval=100, checkpoints=None):
         config = Config()
+        config.checkpoint_interval = checkpoint_interval
         config.database.in_memory = True
         config.database.num_islands = 1
         config.evaluator.parallel_evaluations = 1
@@ -94,7 +95,8 @@ class TestControllerKeepsVoidsOut(unittest.TestCase):
         ctl.executor = object()
         results = iter(_result(i, m) for i, m in enumerate(metrics_list, start=1))
         ctl._submit_iteration = lambda iteration, island_id=None: _done(next(results))
-        asyncio.run(ctl.run_evolution(1, len(metrics_list)))
+        asyncio.run(ctl.run_evolution(1, len(metrics_list),
+                                      checkpoint_callback=(checkpoints.append if checkpoints is not None else None)))
         return db, accepted
 
     def test_void_and_timed_out_results_never_reach_the_database_or_the_cache(self):
@@ -114,6 +116,16 @@ class TestControllerKeepsVoidsOut(unittest.TestCase):
         for pid in ("c1", "c2"):
             self.assertFalse(any(pid in island for island in db.islands))
             self.assertNotIn(pid, db.get_artifacts(pid) or {})
+
+    def test_a_void_iteration_still_checkpoints_earlier_work(self):
+        checkpoints = []
+        self._run([
+            {"combined_score": 0.5},
+            {"combined_score": 0.0, EVALUATION_VOID: True},
+            {"combined_score": 0.6},
+            {"combined_score": 0.0, "timeout": True},
+        ], checkpoint_interval=2, checkpoints=checkpoints)
+        self.assertEqual(checkpoints, [2, 4])
 
     def test_a_void_never_becomes_the_best(self):
         db, _ = self._run([{"combined_score": 0.99, EVALUATION_VOID: True}])
@@ -177,9 +189,10 @@ class SeedEvaluator:
     VOID comes back void, others scored, each with artifacts naming it."""
 
     def __init__(self):
-        self.accepted, self.pending = [], {}
+        self.accepted, self.pending, self.calls = [], {}, []
 
     async def evaluate_program(self, code, program_id):
+        self.calls.append(code)
         self.pending[program_id] = {"content_hash": program_id}
         if "VOID" in code:
             return {"combined_score": 0.0, EVALUATION_VOID: True}
@@ -240,6 +253,18 @@ class TestStartupSeedsKeepVoidsOut(unittest.TestCase):
         for p in db.programs.values():
             self.assertFalse(kept_out_of_database(p.metrics), p.metadata)
             self.assertNotIn("VOID", p.code)
+
+    def test_each_seed_is_evaluated_once(self):
+        # The launcher passes the first seed as the initial program too.
+        async def broken(*a, **k):
+            raise RuntimeError("no LLM")
+
+        seeds = ["{\"rules\": []}", "{\"rules\": [2]}"]
+        db, ev = self._run(seeds, broken)
+        self.assertEqual(sorted(ev.calls), sorted(seeds))
+        first = [p for p in db.programs.values() if p.metadata.get("seed_path", "").endswith("seed0.json")]
+        self.assertEqual(len(first), 1)
+        self.assertIn(first[0].id, {a.get("content_hash") for a in ev.accepted})
 
     def test_no_fallback_copies_a_void_seed(self):
         # When variation fails outright, or yields nothing, the controller
