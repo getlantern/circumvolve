@@ -254,6 +254,13 @@ class TestStartupSeedsKeepVoidsOut(unittest.TestCase):
             self.assertFalse(kept_out_of_database(p.metrics), p.metadata)
             self.assertNotIn("VOID", p.code)
 
+    def test_startup_fails_plainly_when_every_seed_is_void(self):
+        async def void_variation(*a, **k):
+            return "```json\nVOID\n```"
+
+        with self.assertRaisesRegex(RuntimeError, "every startup evaluation was void"):
+            self._run(["{} VOID", "{\"rules\": []} VOID"], void_variation)
+
     def test_each_seed_is_evaluated_once(self):
         # The launcher passes the first seed as the initial program too.
         async def broken(*a, **k):

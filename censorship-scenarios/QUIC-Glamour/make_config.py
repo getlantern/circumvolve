@@ -36,7 +36,7 @@ FITNESS = {
         "each one, every transfer followed by a last exchange made after that censor's block would start. The "
         "rungs:\n{rungs}\nA candidate passes a rung when at least half its transfers there succeed, and the archive "
         "keeps the highest rung passed as a dimension of its own, so beating a harder rung alone is worth "
-        "something. A datagram larger than a 1,500-byte path allows fails every rung. The ladder stands in offline "
+        "something. A datagram larger than a {mtu}-byte path allows fails every rung. The ladder stands in offline "
         "for real censors; nothing it scores is deployed."
     ),
     "loopback": "This run has no censor: a candidate that passes loopback scores 1. It tests the pipeline only.",
@@ -83,9 +83,14 @@ spec.loader.exec_module(ev)
 out = []
 for p in sys.argv[1:]:
     r = ev.evaluate(p)
-    # Accepted as OpenEvolve's fork accepts a result that didn't time out.
-    if hasattr(ev, "accept_result"):
-        ev.accept_result(r.metrics, r.artifacts)
+    # Accepted as OpenEvolve's fork accepts one (Evaluator.accept_result):
+    # never a void or timed-out result, and a failure is logged, not fatal.
+    kept_out = r.metrics.get("timeout") is True or r.metrics.get("evaluation_void") is True
+    if hasattr(ev, "accept_result") and not kept_out:
+        try:
+            ev.accept_result(dict(r.metrics), dict(r.artifacts))
+        except Exception as e:
+            print(f"accept_result failed for {p}: {e!r}", file=sys.stderr)
     out.append({"seed": os.path.splitext(os.path.basename(p))[0],
                 "score": r.metrics.get("combined_score", 0.0), "success_rate": r.metrics.get("success_rate", 0.0),
                 "family": r.artifacts.get("family", ""), "stage": r.artifacts.get("stage", ""),
@@ -110,8 +115,11 @@ def score_seeds(run: str, paths: list) -> list:
 def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md: str) -> str:
     with open(os.path.join(HERE, "prompt_template.md"), encoding="utf-8") as f:
         t = f.read()
-    rungs = "\n".join(f"- `{n}`: {RUNGS[n].models}" for n in sc.get("rungs", []))
-    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("ladder_runs", 3), rungs=rungs)
+    rungs = ""
+    if sc["fitness"] == "ladder":
+        rungs = "\n".join(f"- `{n}`: {RUNGS[n].models}" for n in sc.get("rungs", []))
+    fitness = FITNESS[sc["fitness"]].format(runs=sc.get("ladder_runs", 3), rungs=rungs,
+                                            mtu=f"{sc.get('path_mtu', 1500):,}")
     for k, v in {
         "{scenario}": sc["scenario"],
         "{base}": json.dumps(base, indent=2),
@@ -170,6 +178,8 @@ def build(args) -> tuple:
     sc.update(scenario=args.scenario, country=args.country, max_level=args.max_level, fitness=args.fitness,
               run_id=args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}")
     if getattr(args, "rungs", None):
+        if args.fitness != "ladder":
+            raise SystemExit("--rungs applies only to a ladder run")
         sc["rungs"] = [r.strip() for r in args.rungs.split(",") if r.strip()]
     if args.fitness not in FITNESS:
         raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")

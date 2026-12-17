@@ -249,19 +249,29 @@ func TestPortsFlag(t *testing.T) {
 	dir := t.TempDir()
 	spec := filepath.Join(dir, "spec.json")
 	os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600)
-	ports := freePorts(t, 2)
-	list := strconv.Itoa(ports[0]) + "," + strconv.Itoa(ports[1])
-	srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--ports", list)
-	srv.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
-	out, _ := srv.StdoutPipe()
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Process.Kill()
-	line, _ := bufio.NewReader(out).ReadString('\n')
-	want := "ready 127.0.0.1:" + strconv.Itoa(ports[0]) + ",127.0.0.1:" + strconv.Itoa(ports[1])
-	if strings.TrimSpace(line) != want {
-		t.Fatalf("ready line %q, want %q", line, want)
+	// The ports are free when chosen, but another process may take one
+	// before the server binds it: then the server exits, and the test
+	// tries fresh ports.
+	var ports []int
+	var list string
+	for attempt := 0; ; attempt++ {
+		ports = freePorts(t, 2)
+		list = strconv.Itoa(ports[0]) + "," + strconv.Itoa(ports[1])
+		srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--ports", list)
+		srv.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+		out, _ := srv.StdoutPipe()
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Process.Kill()
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		want := "ready 127.0.0.1:" + strconv.Itoa(ports[0]) + ",127.0.0.1:" + strconv.Itoa(ports[1])
+		if strings.TrimSpace(line) == want {
+			break
+		}
+		if line != "" || attempt == 4 {
+			t.Fatalf("ready line %q, want %q", line, want)
+		}
 	}
 	cl := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--ports", list,
 		"--runs", "5", "--late-after", "100ms", "--late-timeout", "2s")
@@ -603,5 +613,27 @@ func TestADialBlockedOnItsFirstWriteEnds(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("the dial hung behind its first write")
+	}
+}
+
+// With --ports, the client makes one run per port whatever --runs says;
+// without, --runs must be at least 1.
+func TestClientRunsFlag(t *testing.T) {
+	spec := filepath.Join(t.TempDir(), "spec.json")
+	os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600)
+	cl := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--runs", "-1")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	out, err := cl.CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 2 || !strings.Contains(string(out), "--runs") {
+		t.Fatalf("%v: %s", err, out)
+	}
+	ports := freePorts(t, 2)
+	cl = exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--runs", "-1",
+		"--ports", strconv.Itoa(ports[0])+","+strconv.Itoa(ports[1]), "--timeout", "300ms")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	got, _ := cl.Output()
+	if n := len(strings.Split(strings.TrimSpace(string(got)), "\n")); n != 2 {
+		t.Fatalf("%d results for 2 ports: %s", n, got)
 	}
 }

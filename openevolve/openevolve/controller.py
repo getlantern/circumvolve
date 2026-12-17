@@ -738,6 +738,14 @@ Provide the rewritten code:
                 f"with {len(self.database.programs)} existing programs)"
             )
 
+        # Every startup evaluation void or timed out leaves nothing to evolve
+        # from: fail here, plainly, rather than start the pool empty.
+        if not self.database.programs:
+            raise RuntimeError(
+                "every startup evaluation was void or timed out, so the database is empty; "
+                "check the evaluator's environment and start again"
+            )
+
         # Initialize improved parallel processing
         try:
             self.parallel_controller = ProcessParallelController(

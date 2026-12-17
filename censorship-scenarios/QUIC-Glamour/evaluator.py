@@ -151,6 +151,9 @@ class Settings:
 
 # The shortest late margin or timeout: the harness takes milliseconds.
 MIN_DURATION_S = 0.001
+# glamour-loop's server drops a connection idle for 5 minutes (serverIdle
+# in harness/main.go); a run, its late wait included, ends well before.
+MAX_CONNECTION_S = 240
 
 # Container start, the middlebox's readiness and a server's, per batch.
 BATCH_OVERHEAD_S = 45
@@ -198,6 +201,15 @@ def settings_from_dict(sc: dict) -> Settings:
         raise ValueError("transfer_bytes must be 50–100 KB (§17.7)")
     if s.fitness not in FITNESSES:
         raise ValueError(f"fitness must be one of {FITNESSES}, not {s.fitness!r}")
+    for k in ("ladder_runs", "loopback_runs"):
+        if getattr(s, k) < 1:
+            raise ValueError(f"{k} must be at least 1")
+    if s.void_retries < 0:
+        raise ValueError("void_retries must be 0 or more")
+    # 0 means the budget derived from the ladder's size.
+    if not (math.isfinite(s.deadline_s) and s.deadline_s >= 0):
+        raise ValueError("deadline_s must be a finite number of seconds, or 0 for the derived budget")
+    s.forbidden_domain, s.allowed_domain = normal_domain(s.forbidden_domain), normal_domain(s.allowed_domain)
     if s.fitness == "ladder":
         ladder.check_rungs(s.rungs)
         middlebox.PortPool(s.port_low, s.port_high)
@@ -212,9 +224,20 @@ def settings_from_dict(sc: dict) -> Settings:
         if not (math.isfinite(v) and v >= MIN_DURATION_S):
             raise ValueError(f"{k} must be a finite duration of at least {MIN_DURATION_S * 1000:.0f} ms: "
                              "every run makes its late exchange")
-    if s.forbidden_domain.lower() == s.allowed_domain.lower():
-        raise ValueError("the allowed control's domain must differ from the blocked one")
+    longest = max(r.onset_s for r in ladder.RUNGS.values()) + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
+    if longest >= MAX_CONNECTION_S:
+        raise ValueError(f"a run's transfer, late wait and late exchange ({longest:.0f}s) must end within "
+                         f"{MAX_CONNECTION_S}s, before glamour-loop's server drops an idle connection")
+    if s.allowed_domain == s.forbidden_domain or s.allowed_domain.endswith("." + s.forbidden_domain):
+        raise ValueError("the allowed control's domain must not be the blocked one or under it, "
+                         "or every rung would block it")
     return s
+
+
+def normal_domain(name: str) -> str:
+    """A domain as the rung scripts compare SNIs: lowercase, no trailing
+    dot."""
+    return name.strip().lower().rstrip(".")
 
 
 def load_settings(path: Optional[str] = None) -> Settings:
@@ -237,10 +260,14 @@ class InfraError(Exception):
 
 def _within(seconds: float, deadline: Optional[float]) -> float:
     """seconds, cut to what is left before deadline (a time.monotonic()
-    value), and at least a moment."""
+    value). Raises DeadlineExceeded when nothing is left, so no tool starts
+    with no budget."""
     if deadline is None:
         return seconds
-    return max(0.05, min(seconds, deadline - time.monotonic()))
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise middlebox.DeadlineExceeded("the scenario's deadline passed before a tool could start")
+    return min(seconds, left)
 
 
 def _timed_out(what: str, e: Exception, deadline: Optional[float]) -> Exception:

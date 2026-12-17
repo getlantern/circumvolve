@@ -125,8 +125,12 @@ class Snapshot:
         rung = ladder.RUNGS[name]
         if rung.backend == "opengfw":
             return middlebox.opengfw_backend(), self.opengfw_config
-        pinned = self.manifest()["rungs"]["scripts"][name]
-        if _sha256(os.path.join(self.rungs_dir, rung.script)) != pinned:
+        pinned = self.manifest()["rungs"]["scripts"].get(name)
+        try:
+            got = _sha256(os.path.join(self.rungs_dir, rung.script))
+        except OSError as e:
+            raise middlebox.StageError(f"rung {name}'s frozen script can't be read: {e}") from e
+        if pinned is None or got != pinned:
             raise middlebox.StageError(f"rung {name}'s script differs from the one its run pinned")
         return middlebox.censorlab_backend(rung.script), self.rungs_dir
 
@@ -148,7 +152,8 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         shutil.copy2(s.path(src), os.path.join(dst, "bin", name))
         os.chmod(os.path.join(dst, "bin", name), 0o755)
     shutil.copyfile(os.path.join(HERE, "scenarios", s.scenario + ".json"), os.path.join(dst, "scenario.json"))
-    enabled = [ladder.RUNGS[n] for n in s.rungs]
+    # Only a ladder run has rungs; a loopback run freezes none.
+    enabled = [ladder.RUNGS[n] for n in s.rungs] if s.fitness == "ladder" else []
     scripts = {}
     for rung in enabled:
         if rung.backend == "opengfw":

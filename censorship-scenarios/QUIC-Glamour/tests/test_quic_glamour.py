@@ -1514,8 +1514,13 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
                                  'echo "$FAKE_CENSORLAB_LABEL"; exit 0; fi\n'
                                  'printf "docker" >> ' f'{qlog}\n'
                                  f'for a in "$@"; do printf " [%s]" "$a" >> {qlog}; done\n'
-                                 f'echo >> {qlog}\n')
-    for f in ("go", "docker"):
+                                 f'echo >> {qlog}\n'
+                                 'for last; do :; done\n'
+                                 'if [ "$1" = build ] && [ "$last" = - ]; then cat > '
+                                 + shlex.quote(str(tmp_path / "stdin")) + '; fi\n'
+                                 'if [ "$1" = load ]; then echo "Loaded image: censorlab-live:built"; fi\n')
+    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\nexit 1\n')
+    for f in ("go", "docker", "git"):
         (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
     env = {k: v for k, v in os.environ.items()
            if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE")}
@@ -2307,12 +2312,22 @@ def test_compile_and_loopback_are_bounded_by_the_deadline(tmp_path):
         evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert fake.timeouts and all(t <= 2.0 for t in fake.timeouts), fake.timeouts
 
+    # Past the deadline, no tool starts at all.
+    tool = mock.Mock(side_effect=AssertionError("a tool started past the deadline"))
+    with mock.patch("subprocess.run", tool), mock.patch.object(evaluator, "deadline_s", return_value=-1.0):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "before a tool could start" in r.artifacts["error"] and not tool.called
+
+    # A tool that runs out its budget is void too.
     def hang(argv, **kw):
+        import time
+
+        time.sleep(kw["timeout"])
         raise subprocess.TimeoutExpired(argv, kw["timeout"])
 
-    with mock.patch("subprocess.run", hang), mock.patch.object(evaluator, "deadline_s", return_value=-1.0):
-        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
-    assert r.metrics[evaluator.VOID] and "deadline passed during glamour check" in r.artifacts["error"]
+    with mock.patch("subprocess.run", hang), mock.patch.object(evaluator, "deadline_s", return_value=0.2):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES + RULES), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"]
 
 
 def test_docker_calls_after_a_run_are_bounded():
@@ -2410,3 +2425,185 @@ def test_setup_docker_calls_are_bounded_by_the_deadline(kind, call):
     assert time.monotonic() - start < 3
     for c in made:
         c.remove.assert_called_once_with(force=True)
+
+
+# Review round 4 (PR #12's threads).
+
+@pytest.mark.parametrize("kind", ["middlebox", "server", "client"])
+def test_a_stalled_create_is_bounded_and_its_container_removed_by_name(kind):
+    import threading
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    release = threading.Event()
+    late = []
+    run, create = client.containers.run.side_effect, client.containers.create.side_effect
+
+    def stalled(real):
+        def make(*a, **k):
+            c = real(*a, **k)
+            if c.kind == kind:
+                # The create stalls; when it returns, the container exists.
+                release.wait(5)
+                late.append(k["name"])
+            return c
+        return make
+
+    client.containers.run.side_effect = stalled(run)
+    client.containers.create.side_effect = stalled(create)
+    removed = []
+    client.containers.get.side_effect = lambda name: SimpleNamespace(remove=lambda force: removed.append(name))
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded), mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.2):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    # Every name and the batch label were on the create; the stalled one
+    # is removed by name now, and again once its create returns.
+    calls = client.containers.run.call_args_list + client.containers.create.call_args_list
+    assert all(c.kwargs["labels"][middlebox.BATCH_LABEL] for c in calls)
+    (name,) = [c.kwargs["name"] for c in calls if f"qg-{kind}-" in c.kwargs["name"]]
+    deadline = time.monotonic() + 3
+    while removed.count(name) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert removed.count(name) == 1
+    release.set()
+    while removed.count(name) < 2 and time.monotonic() < deadline + 2:
+        time.sleep(0.02)
+    assert late == [name] and removed.count(name) == 2
+
+
+def test_docker_client_init_is_bounded():
+    import time
+
+    with mock.patch("docker.from_env", side_effect=lambda: time.sleep(5)):
+        start = time.monotonic()
+        with pytest.raises(middlebox.DeadlineExceeded):
+            middlebox.run_batch(middlebox.opengfw_backend(), [middlebox.Spec("a", b"{}", "blocked.example")],
+                                IMAGES, "/snap", middlebox.PortPool(20000, 32000), 1, 65536, 5,
+                                deadline=time.monotonic() + 0.3)
+        assert time.monotonic() - start < 3
+
+
+def test_no_docker_call_starts_past_the_deadline():
+    import time
+
+    fn = mock.Mock()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        middlebox._call(fn, time.monotonic() - 1)
+    assert not fn.called
+
+
+def test_a_batch_needs_a_run():
+    client, made = docker_client([TWO], ["10.0.0.2"])
+    with pytest.raises(ValueError, match="at least one run"):
+        batch(client, [("a", b"{}")], 0)
+    assert made == []
+
+
+@pytest.mark.parametrize("override, why", [
+    ({"deadline_s": float("nan")}, "deadline_s"),
+    ({"deadline_s": float("inf")}, "deadline_s"),
+    ({"deadline_s": -5.0}, "deadline_s"),
+    ({"void_retries": -1}, "void_retries"),
+    ({"ladder_runs": 0}, "ladder_runs"),
+    ({"loopback_runs": 0}, "loopback_runs"),
+    ({"allowed_domain": "www.blocked.example"}, "under it"),
+    ({"allowed_domain": "Blocked.Example."}, "under it"),
+    ({"late_margin_s": 360.0}, "idle connection"),
+])
+def test_settings_refuse(override, why):
+    with pytest.raises(ValueError, match=why):
+        evaluator.settings_from_dict(override)
+
+
+def test_settings_keep_zero_deadline_as_the_derived_budget():
+    s = evaluator.settings_from_dict({"deadline_s": 0})
+    assert evaluator.deadline_s(s) == evaluator.budget_s(s)
+
+
+def test_the_connection_limit_fits_the_harness_servers_idle_timeout():
+    with open(os.path.join(HERE, "harness", "main.go")) as f:
+        assert "const serverIdle = 5 * time.Minute" in f.read()
+    assert evaluator.MAX_CONNECTION_S < 5 * 60
+
+
+def test_domains_are_compared_as_the_scripts_compare_snis(tmp_path):
+    s = evaluator.settings_from_dict({"forbidden_domain": "Blocked.Example.", "allowed_domain": "Allowed.Example."})
+    assert s.forbidden_domain == "blocked.example" and s.allowed_domain == "allowed.example"
+    text = ladder.render_script(ladder.RUNGS["gfw-2025"], "Blocked.Example.")
+    assert 'BLOCKED = "blocked.example"' in text
+    middlebox.render_config(str(tmp_path / "og"), "Blocked.Example.")
+    assert '"blocked.example"' in (tmp_path / "og" / "rules.yaml").read_text()
+    r = Rung("gfw-2025")
+    assert r.g["blocked"]("www.blocked.example.") and r.g["blocked"]("BLOCKED.EXAMPLE")
+
+
+def test_the_prompt_names_the_configured_mtu():
+    with mock.patch.object(make_config, "vocab", return_value="{}"):
+        cfg, _, _ = make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6,
+                                                      fitness="ladder", run_id="r", score_seeds=False,
+                                                      seed_results=None))
+    assert "1,500-byte path" in cfg["prompt"]["system_message"]
+    sc = {"fitness": "ladder", "scenario": "rules-only", "max_level": 6, "rungs": ["opengfw"], "path_mtu": 1280}
+    msg = make_config.system_message(sc, {"shaping": 1}, "", "{}", "")
+    assert "1,280-byte path" in msg and "1,500" not in msg
+
+
+def test_loopback_runs_take_no_rungs(tmp_path):
+    with pytest.raises(SystemExit, match="only to a ladder run"):
+        make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6, fitness="loopback",
+                                          run_id="r", score_seeds=False, seed_results=None, rungs="gfw-2027",
+                                          out=str(tmp_path / "out")))
+    assert not (tmp_path / "out").exists()
+    # A loopback run freezes no rungs, whatever its settings list.
+    snap = snapshot.ensure(settings(tmp_path, fitness="loopback", rungs=["gfw-2027"]))
+    assert snap.rungs() == [] and not os.path.exists(snap.rungs_dir)
+    sc = {"fitness": "loopback", "scenario": "rules-only", "max_level": 6, "rungs": ["gfw-2027"]}
+    assert "tests the pipeline only" in make_config.system_message(sc, {"shaping": 1}, "", "{}", "")
+
+
+def test_a_failing_accept_during_seed_scoring_keeps_the_row(tmp_path):
+    run = tmp_path / "run"
+    (run / "code").mkdir(parents=True)
+    (run / "code" / "evaluator.py").write_text(
+        "from types import SimpleNamespace\n"
+        "accepted = []\n"
+        "def evaluate(p):\n"
+        "    void = 'void' in p\n"
+        "    m = {'combined_score': 0.25, 'success_rate': 0.5}\n"
+        "    if void: m['evaluation_void'] = True\n"
+        "    return SimpleNamespace(metrics=m, artifacts={'family': 'f', 'stage': 'ladder'})\n"
+        "def accept_result(m, a):\n"
+        "    assert not m.get('evaluation_void'), 'a void reached accept_result'\n"
+        "    raise OSError('disk full')\n")
+    seeds = []
+    for n in ("s", "void"):
+        (tmp_path / f"{n}.json").write_text("{}")
+        seeds.append(str(tmp_path / f"{n}.json"))
+    got = make_config.score_seeds(str(run), seeds)
+    assert [r["seed"] for r in got] == ["s", "void"] and got[0]["score"] == 0.25
+
+
+def test_a_missing_frozen_rung_script_is_void(tmp_path):
+    snap = snapshot.ensure(settings(tmp_path))
+    os.unlink(os.path.join(snap.rungs_dir, "gfw-2025.py"))
+    with pytest.raises(middlebox.StageError, match="can't be read"):
+        snap.backend("gfw-2025")
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "can't be read" in r.artifacts["error"]
+
+
+
+def test_build_sh_builds_censorlab_from_the_pinned_revision_not_a_local_tree(tmp_path):
+    p, builds, _, _, _ = _run_build_sh(tmp_path, "arm64", env_extra={})
+    assert p.returncode == 0, p.stderr
+    log = (tmp_path / "log").read_text()
+    assert "git" not in log.split(), "no local checkout"
+    (run,) = [b for b in builds if b[:1] == ["run"]]
+    assert "nixos/nix" in run and f"github:SPIN-UMass/censorlab/{middlebox.CENSORLAB_COMMIT}#docker-live" in run[-1]
+    assert any(b[:1] == ["load"] for b in builds)
+    (cl,) = [b for b in builds if middlebox.CENSORLAB_IMAGE in b]
+    assert f"{middlebox.SOURCE_LABEL}={middlebox.CENSORLAB_SOURCE}" in cl
+    # The relabel builds on the image docker load named.
+    assert (tmp_path / "stdin").read_text().strip() == "FROM censorlab-live:built"

@@ -201,14 +201,18 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		targets := make([]*net.UDPAddr, *runs)
-		for i := range targets {
-			targets[i] = addr
-		}
+		var targets []*net.UDPAddr
 		if len(ports) > 0 {
-			targets = targets[:0]
 			for _, p := range ports {
 				targets = append(targets, &net.UDPAddr{IP: addr.IP, Port: p, Zone: addr.Zone})
+			}
+		} else {
+			if *runs < 1 {
+				fmt.Fprintln(os.Stderr, "glamour-loop: --runs must be at least 1")
+				os.Exit(2)
+			}
+			for i := 0; i < *runs; i++ {
+				targets = append(targets, addr)
 			}
 		}
 		bad := false
@@ -438,7 +442,9 @@ func exchange(conn *quic.Conn, timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
-	st.SetDeadline(time.Now().Add(timeout))
+	// One deadline for the whole exchange, opening the stream included.
+	deadline, _ := ctx.Deadline()
+	st.SetDeadline(deadline)
 	msg := make([]byte, LateBytes)
 	rand.Read(msg)
 	if _, err := st.Write(msg); err != nil {

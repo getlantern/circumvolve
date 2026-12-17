@@ -98,7 +98,7 @@ def render_script(rung: Rung, forbidden_domain: str) -> str:
     onset filled in, as a run's snapshot freezes it."""
     with open(os.path.join(RUNGS_DIR, rung.script), encoding="utf-8") as f:
         text = f.read()
-    return text.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.lower()).replace("{{ONSET_S}}", repr(float(rung.onset_s)))
+    return text.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.strip().lower().rstrip(".")).replace("{{ONSET_S}}", repr(float(rung.onset_s)))
 
 
 def flow(run: dict) -> str:

@@ -74,7 +74,7 @@ def render_config(dst: str, forbidden_domain: str) -> None:
     with open(os.path.join(src, "rules.yaml"), encoding="utf-8") as f:
         rules = f.read()
     with open(os.path.join(dst, "rules.yaml"), "w", encoding="utf-8") as f:
-        f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain))
+        f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.strip().lower().rstrip(".")))
 
 
 # SOURCE_LABEL ties an image to what it was built from: harness_source of
@@ -391,12 +391,14 @@ def wait_filtering(middlebox, backend: Backend, deadline: Optional[float] = None
 CALL_TIMEOUT_S = 10
 
 
-def _call(fn, deadline: Optional[float]):
+def _call(fn, deadline: Optional[float], abandoned: Optional[list] = None):
     """fn(), waiting at most CALL_TIMEOUT_S and never past deadline: a call
-    still running then is abandoned (cleanup still runs) and raises
-    DeadlineExceeded past the deadline, StageError before it."""
+    still running then is abandoned (cleanup still runs, and its thread is
+    added to abandoned) and raises DeadlineExceeded past the deadline,
+    StageError before it. Nothing starts once the deadline has passed."""
     import threading
 
+    _check_deadline(deadline)
     limit = CALL_TIMEOUT_S
     if deadline is not None:
         limit = max(0.0, min(limit, deadline - time.monotonic()))
@@ -412,6 +414,8 @@ def _call(fn, deadline: Optional[float]):
     t.start()
     t.join(limit)
     if t.is_alive():
+        if abandoned is not None:
+            abandoned.append(t)
         _check_deadline(deadline)
         raise StageError(f"a docker call took over {limit:.1f}s")
     if "error" in box:
@@ -449,13 +453,30 @@ def run_batch(
     time.monotonic() value) passes."""
     import docker
 
+    if runs < 1:
+        raise ValueError("a batch makes at least one run per spec")
     try:
-        client = client or docker.from_env()
+        client = client or _call(docker.from_env, deadline)
+    except (StageError, DeadlineExceeded):
+        raise
     except Exception as e:
         raise StageError(f"docker: {e}") from e
 
     uid = uuid.uuid4().hex[:12]
-    containers = []
+    # Every container's name is recorded before it is created, and every
+    # creation is bounded: one whose create is abandoned, or whose response
+    # is lost, is still removed by name, after its create returns too.
+    containers, names, stragglers = [], [], []
+
+    def create(make, name):
+        names.append(name)
+        c = _call(make, deadline, stragglers)
+        containers.append(c)
+        return c
+
+    def labels(role):
+        return {"org.circumvolve.quic-glamour": role, BATCH_LABEL: uid}
+
     out: Dict[str, dict] = {}
     verdicts: List[Verdict] = []
     late = ["--late-after", go_duration(late_after_s), "--late-timeout", go_duration(late_timeout_s)] \
@@ -463,7 +484,7 @@ def run_batch(
     per_run_s = run_timeout_s + (late_after_s + late_timeout_s if late else 0) + 5
     try:
         _check_deadline(deadline)
-        middlebox = client.containers.run(
+        middlebox = create(lambda: client.containers.run(
             images[backend.image],
             name=f"qg-middlebox-{uid}",
             command=backend.command(),
@@ -472,9 +493,8 @@ def run_batch(
             sysctls={"net.ipv4.ip_forward": "1"},
             volumes={os.path.abspath(config_dir): {"bind": backend.mount, "mode": "ro"}},
             network_mode="bridge",
-            labels={"org.circumvolve.quic-glamour": "middlebox"},
-        )
-        containers.append(middlebox)
+            labels=labels("middlebox"),
+        ), f"qg-middlebox-{uid}")
         wait_filtering(middlebox, backend, deadline)
         mb_ip = _ip(middlebox, deadline)
 
@@ -483,21 +503,20 @@ def run_batch(
             archive = _tar({"spec.json": spec.data})
             mine = ports.take(runs)
             plist = ",".join(str(p) for p in mine)
-            server = client.containers.create(
+            server = create(lambda: client.containers.create(
                 images[HARNESS_IMAGE],
                 name=f"qg-server-{uid}-{i}",
                 command=["glamour-loop", "server", "--spec", "/spec.json",
                          "--listen", "0.0.0.0:0", "--ports", plist, "--sni", spec.sni],
                 network_mode="bridge",
-                labels={"org.circumvolve.quic-glamour": "server"},
-            )
-            containers.append(server)
+                labels=labels("server"),
+            ), f"qg-server-{uid}-{i}")
             _call(lambda: server.put_archive("/", archive), deadline)
             _call(server.start, deadline)
             wait_ready(server, spec.label, deadline)
             srv_ip = _ip(server, deadline)
 
-            cl = client.containers.create(
+            cl = create(lambda: client.containers.create(
                 images[HARNESS_IMAGE],
                 name=f"qg-client-{uid}-{i}",
                 command=[
@@ -510,9 +529,8 @@ def run_batch(
                 cap_add=["NET_ADMIN"],
                 sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
                 network_mode="bridge",
-                labels={"org.circumvolve.quic-glamour": "client"},
-            )
-            containers.append(cl)
+                labels=labels("client"),
+            ), f"qg-client-{uid}-{i}")
             _call(lambda: cl.put_archive("/", archive), deadline)
             _call(cl.start, deadline)
             wait_s = runs * per_run_s + 30
@@ -548,16 +566,30 @@ def run_batch(
     except Exception as e:
         raise StageError(f"docker: {e}") from e
     finally:
-        _remove(containers)
+        _remove(client, containers, names, stragglers)
 
 
 # How long a batch's teardown may take: removal runs in the background
 # beyond it, and the containers carry the scenario's label to find them.
 CLEANUP_TIMEOUT_S = 10
+# How long the background cleanup waits for an abandoned create to return
+# before removing its container by name once more.
+LATE_CREATE_S = 120
+BATCH_LABEL = "org.circumvolve.quic-glamour.batch"
 
 
-def _remove(containers) -> None:
+def _remove(client, containers, names, stragglers) -> None:
+    """Removes the batch's containers: each one created, then by name each
+    one whose create didn't return, and, once the abandoned creates return
+    (or LATE_CREATE_S passes), those names again. The caller waits at most
+    CLEANUP_TIMEOUT_S; the rest goes on in the background."""
     import threading
+
+    def by_name(name):
+        try:
+            client.containers.get(name).remove(force=True)
+        except Exception as e:
+            logger.debug("removing %s by name: %s", name, e)
 
     def remove():
         for c in reversed(containers):
@@ -565,6 +597,14 @@ def _remove(containers) -> None:
                 c.remove(force=True)
             except Exception as e:
                 logger.warning("removing %s: %s", getattr(c, "name", c), e)
+        unknown = names[len(containers):]
+        for name in unknown:
+            by_name(name)
+        if stragglers:
+            for t in stragglers:
+                t.join(LATE_CREATE_S)
+            for name in unknown:
+                by_name(name)
 
     t = threading.Thread(target=remove, daemon=True)
     t.start()
