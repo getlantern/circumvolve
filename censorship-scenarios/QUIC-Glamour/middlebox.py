@@ -24,6 +24,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import tarfile
 import time
@@ -71,10 +72,20 @@ def render_config(dst: str, forbidden_domain: str) -> None:
     src = os.path.join(OPENGFW_SETUP, "config")
     os.makedirs(dst, exist_ok=True)
     shutil.copy2(os.path.join(src, "config.toml"), os.path.join(dst, "config.toml"))
-    with open(os.path.join(src, "rules.yaml"), encoding="utf-8") as f:
-        rules = f.read()
     with open(os.path.join(dst, "rules.yaml"), "w", encoding="utf-8") as f:
-        f.write(rules.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.strip().lower().rstrip(".")))
+        f.write(opengfw_rules(forbidden_domain))
+
+
+def opengfw_rules(forbidden_domain: str) -> str:
+    """OpenGFW's rule, matching the domain as the rung scripts' blocked()
+    does: the SNI equal to it or ending in "." and it, a trailing dot
+    allowed, so notblocked.example isn't blocked.example. QUIC-SNI-Blocking's
+    shared rules.yaml matches any suffix, which would block such an allowed
+    control."""
+    d = forbidden_domain.strip().lower().rstrip(".")
+    sni = "lower(string(quic?.req?.sni))"
+    expr = " || ".join([f'{sni} == "{d}"', f'{sni} == "{d}."', f'hasSuffix({sni}, ".{d}")', f'hasSuffix({sni}, ".{d}.")'])
+    return f"- name: block forbidden quic\n  action: block\n  expr: {expr}\n"
 
 
 # SOURCE_LABEL ties an image to what it was built from: harness_source of
@@ -435,7 +446,7 @@ def run_batch(
     ports: PortPool,
     runs: int,
     transfer_bytes: int,
-    run_timeout_s: int,
+    run_timeout_s: float,
     late_after_s: float = 0.0,
     late_timeout_s: float = 5.0,
     proceed: Optional[Callable[[str, dict, List[Verdict]], bool]] = None,
@@ -524,7 +535,8 @@ def run_batch(
                     "-c",
                     f"ip route add {srv_ip}/32 via {mb_ip} && "
                     f"exec glamour-loop client --spec /spec.json --server {srv_ip}:{mine[0]} --ports {plist} "
-                    f"--sni {spec.sni} --bytes {transfer_bytes} --timeout {run_timeout_s}s {' '.join(late)}".rstrip(),
+                    f"--sni {shlex.quote(spec.sni)} --bytes {transfer_bytes} --timeout {go_duration(run_timeout_s)} "
+                    f"{' '.join(late)}".rstrip(),
                 ],
                 cap_add=["NET_ADMIN"],
                 sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
@@ -579,11 +591,23 @@ BATCH_LABEL = "org.circumvolve.quic-glamour.batch"
 
 
 def _remove(client, containers, names, stragglers) -> None:
-    """Removes the batch's containers: each one created, then by name each
-    one whose create didn't return, and, once the abandoned creates return
-    (or LATE_CREATE_S passes), those names again. The caller waits at most
-    CLEANUP_TIMEOUT_S; the rest goes on in the background."""
+    """Removes the batch's containers, each in a removal of its own, so one
+    stalled request can't hold up the others: each one created, then by
+    name each one whose create didn't return, and, once the abandoned
+    creates return (or LATE_CREATE_S passes), those names again. The caller
+    waits at most CLEANUP_TIMEOUT_S; the rest goes on in the background."""
     import threading
+
+    def spawn(fn, *args):
+        t = threading.Thread(target=fn, args=args, daemon=True)
+        t.start()
+        return t
+
+    def by_object(c):
+        try:
+            c.remove(force=True)
+        except Exception as e:
+            logger.warning("removing %s: %s", getattr(c, "name", c), e)
 
     def by_name(name):
         try:
@@ -591,23 +615,19 @@ def _remove(client, containers, names, stragglers) -> None:
         except Exception as e:
             logger.debug("removing %s by name: %s", name, e)
 
-    def remove():
-        for c in reversed(containers):
-            try:
-                c.remove(force=True)
-            except Exception as e:
-                logger.warning("removing %s: %s", getattr(c, "name", c), e)
-        unknown = names[len(containers):]
-        for name in unknown:
-            by_name(name)
-        if stragglers:
-            for t in stragglers:
-                t.join(LATE_CREATE_S)
-            for name in unknown:
-                by_name(name)
+    unknown = names[len(containers):]
+    removals = [spawn(by_object, c) for c in reversed(containers)] + [spawn(by_name, n) for n in unknown]
 
-    t = threading.Thread(target=remove, daemon=True)
-    t.start()
-    t.join(CLEANUP_TIMEOUT_S)
-    if t.is_alive():
+    def after_late_creates():
+        for t in stragglers:
+            t.join(LATE_CREATE_S)
+        for n in unknown:
+            spawn(by_name, n)
+
+    if stragglers:
+        spawn(after_late_creates)
+    until = time.monotonic() + CLEANUP_TIMEOUT_S
+    for t in removals:
+        t.join(max(0.0, until - time.monotonic()))
+    if any(t.is_alive() for t in removals):
         logger.warning("container removal still running after %ss; continuing", CLEANUP_TIMEOUT_S)

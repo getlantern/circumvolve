@@ -54,6 +54,7 @@ import statistics
 import subprocess
 import sys
 import math
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -127,7 +128,7 @@ class Settings:
     loopback_runs: int = 3
     # k: the runs per spec in each rung's batch.
     ladder_runs: int = 3
-    run_timeout_s: int = 20
+    run_timeout_s: float = 20.0
     # The ladder's rungs, fixed for the run when it starts (§19.9).
     rungs: list = field(default_factory=lambda: ["gfw-2025", "tspu-2026", "opengfw"])
     # Server ports, one per run, below the client's source ports.
@@ -217,21 +218,32 @@ def settings_from_dict(sc: dict) -> Settings:
         if s.port_high - s.port_low < need:
             raise ValueError(f"the port pool [{s.port_low}, {s.port_high}) is smaller than the {need} runs "
                              "an evaluation can make")
-    for k in ("late_margin_s", "late_timeout_s"):
+    for k in ("late_margin_s", "late_timeout_s", "run_timeout_s"):
         v = getattr(s, k)
         # A zero-onset rung would make no late exchange at all, and the
         # harness's durations are whole milliseconds.
         if not (math.isfinite(v) and v >= MIN_DURATION_S):
             raise ValueError(f"{k} must be a finite duration of at least {MIN_DURATION_S * 1000:.0f} ms: "
                              "every run makes its late exchange")
-    longest = max(r.onset_s for r in ladder.RUNGS.values()) + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
-    if longest >= MAX_CONNECTION_S:
+    for k in ("forbidden_domain", "allowed_domain"):
+        if not HOSTNAME.match(getattr(s, k)) or len(getattr(s, k)) > 253:
+            raise ValueError(f"{k} must be a DNS hostname, not {getattr(s, k)!r}")
+    # Only a ladder run makes late exchanges, after its enabled rungs'
+    # onsets.
+    onset = max((ladder.RUNGS[n].onset_s for n in s.rungs), default=0.0) if s.fitness == "ladder" else 0.0
+    longest = onset + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
+    if s.fitness == "ladder" and longest >= MAX_CONNECTION_S:
         raise ValueError(f"a run's transfer, late wait and late exchange ({longest:.0f}s) must end within "
                          f"{MAX_CONNECTION_S}s, before glamour-loop's server drops an idle connection")
     if s.allowed_domain == s.forbidden_domain or s.allowed_domain.endswith("." + s.forbidden_domain):
         raise ValueError("the allowed control's domain must not be the blocked one or under it, "
                          "or every rung would block it")
     return s
+
+
+# A hostname: dot-separated labels of letters, digits and inner hyphens,
+# each 1 to 63 long, lowercase once normalized.
+HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
 
 def normal_domain(name: str) -> str:
@@ -302,7 +314,7 @@ def loopback(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] 
         try:
             p = subprocess.run(
                 [snap.harness, "loopback", "--spec", spec_path, "--sni", s.forbidden_domain,
-                 "--bytes", str(s.transfer_bytes), "--timeout", f"{s.run_timeout_s}s"],
+                 "--bytes", str(s.transfer_bytes), "--timeout", middlebox.go_duration(s.run_timeout_s)],
                 capture_output=True, text=True, timeout=_within(s.run_timeout_s + 15, deadline),
             )
         except subprocess.TimeoutExpired as e:

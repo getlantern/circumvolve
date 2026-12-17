@@ -1723,6 +1723,13 @@ def test_ladder_in_docker(tmp_path):
     empty = evaluator.evaluate(os.path.join(seeds, "00-empty.json"), s)
     assert empty.artifacts["stage"] == "ladder" and empty.metrics["success_rate"] == 0.0, empty.artifacts
 
+    # An allowed domain that merely ends in the blocked one's letters isn't
+    # blocked by OpenGFW, whose controls then hold.
+    near = evaluator.Settings(run_dir=str(tmp_path / "near"), run_id="near", rungs=["opengfw"],
+                              allowed_domain="notblocked.example")
+    r = evaluator.evaluate(os.path.join(seeds, "00-empty.json"), near)
+    assert r.artifacts["stage"] == "ladder" and evaluator.VOID not in r.metrics, r.artifacts
+
 
 # The scripts against CensorLab's real parser, in its pcap mode: a
 # ClientHello split across two datagrams, which the pinned parser reports
@@ -2565,16 +2572,18 @@ def test_loopback_runs_take_no_rungs(tmp_path):
 def test_a_failing_accept_during_seed_scoring_keeps_the_row(tmp_path):
     run = tmp_path / "run"
     (run / "code").mkdir(parents=True)
+    marker = tmp_path / "accepted"
     (run / "code" / "evaluator.py").write_text(
+        "import os\n"
         "from types import SimpleNamespace\n"
-        "accepted = []\n"
         "def evaluate(p):\n"
-        "    void = 'void' in p\n"
         "    m = {'combined_score': 0.25, 'success_rate': 0.5}\n"
-        "    if void: m['evaluation_void'] = True\n"
-        "    return SimpleNamespace(metrics=m, artifacts={'family': 'f', 'stage': 'ladder'})\n"
+        "    if 'void' in os.path.basename(p): m['evaluation_void'] = True\n"
+        "    return SimpleNamespace(metrics=m, artifacts={'family': 'f', 'stage': 'ladder',\n"
+        "                                                 'seed': os.path.splitext(os.path.basename(p))[0]})\n"
         "def accept_result(m, a):\n"
-        "    assert not m.get('evaluation_void'), 'a void reached accept_result'\n"
+        f"    with open({str(marker)!r}, 'a') as f:\n"
+        "        f.write(a['seed'] + '\\n')\n"
         "    raise OSError('disk full')\n")
     seeds = []
     for n in ("s", "void"):
@@ -2582,6 +2591,8 @@ def test_a_failing_accept_during_seed_scoring_keeps_the_row(tmp_path):
         seeds.append(str(tmp_path / f"{n}.json"))
     got = make_config.score_seeds(str(run), seeds)
     assert [r["seed"] for r in got] == ["s", "void"] and got[0]["score"] == 0.25
+    # The hook ran for the scored seed, and only for it: never for the void.
+    assert marker.read_text().split() == ["s"]
 
 
 def test_a_missing_frozen_rung_script_is_void(tmp_path):
@@ -2607,3 +2618,85 @@ def test_build_sh_builds_censorlab_from_the_pinned_revision_not_a_local_tree(tmp
     assert f"{middlebox.SOURCE_LABEL}={middlebox.CENSORLAB_SOURCE}" in cl
     # The relabel builds on the image docker load named.
     assert (tmp_path / "stdin").read_text().strip() == "FROM censorlab-live:built"
+
+
+def _opengfw_matches(rules: str, sni: str) -> bool:
+    """Evaluates the rule's expression the way OpenGFW's expr language
+    would, for the operators it uses: ==, hasSuffix and ||."""
+    import re
+
+    (expr,) = re.findall(r"expr: (.*)", rules)
+    py = expr.replace("lower(string(quic?.req?.sni))", "sni").replace("||", " or ")
+    py = re.sub(r"hasSuffix\(sni, (\"[^\"]*\")\)", r"sni.endswith(\1)", py)
+    return eval(py, {}, {"sni": sni.lower()})
+
+
+@pytest.mark.parametrize("sni, blocked", [
+    ("blocked.example", True), ("www.blocked.example", True), ("Blocked.Example.", True),
+    ("notblocked.example", False), ("blocked.example.net", False), ("allowed.example", False),
+])
+def test_opengfws_rule_matches_the_domain_as_the_scripts_do(sni, blocked):
+    rules = middlebox.opengfw_rules("Blocked.Example.")
+    assert _opengfw_matches(rules, sni) is blocked
+    assert Rung("gfw-2025").g["blocked"](sni) is blocked
+
+
+def test_one_stalled_removal_doesnt_hold_up_the_others():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    create = client.containers.create.side_effect
+
+    def hang_client_removal(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "client":
+            c.remove.side_effect = lambda force: time.sleep(5)
+        return c
+
+    client.containers.create.side_effect = hang_client_removal
+    start = time.monotonic()
+    with mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.5):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 3
+    for c in made:
+        if c.kind != "client":
+            c.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize("value", [0, 0.0, float("nan"), -1])
+def test_run_timeout_is_a_positive_duration(value):
+    with pytest.raises(ValueError, match="run_timeout_s"):
+        evaluator.settings_from_dict({"run_timeout_s": value})
+
+
+def test_run_timeout_goes_to_the_harness_as_milliseconds(tmp_path):
+    fake = Fake(cand_wire=100_000)
+    with mock.patch("subprocess.run", fake):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path, fitness="loopback", run_timeout_s=2.5))
+    loop = [a for a in fake.calls if a[1] == "loopback"]
+    assert loop and all(a[a.index("--timeout") + 1] == "2500ms" for a in loop)
+
+
+@pytest.mark.parametrize("name", ["bad host", "a;rm -rf x", "-lead.example", "trail-.example", "a..b", "", "x" * 64])
+def test_domains_must_be_hostnames(name):
+    with pytest.raises(ValueError, match="DNS hostname"):
+        evaluator.settings_from_dict({"allowed_domain": name})
+
+
+def test_the_sni_is_one_shell_argument():
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    specs = [middlebox.Spec("a", b"{}", "a b;touch x")]
+    middlebox.run_batch(middlebox.opengfw_backend(), specs, IMAGES, "/snap", middlebox.PortPool(20000, 32000), 2,
+                        65536, 5, client=client)
+    cmd = [c.kwargs["command"] for c in client.containers.create.call_args_list][1][2]
+    assert "--sni 'a b;touch x' " in cmd
+
+
+def test_the_late_cap_uses_the_enabled_rungs_onsets():
+    # gfw-2025's onset counts only when it is enabled, and a loopback run
+    # makes no late exchange at all.
+    near = {"late_margin_s": 214.5, "late_timeout_s": 5.0, "run_timeout_s": 20.0}
+    evaluator.settings_from_dict({**near, "rungs": ["tspu-2026", "opengfw"]})
+    with pytest.raises(ValueError, match="idle connection"):
+        evaluator.settings_from_dict({**near, "rungs": ["gfw-2025"]})
+    evaluator.settings_from_dict({**near, "late_margin_s": 500.0, "fitness": "loopback"})
