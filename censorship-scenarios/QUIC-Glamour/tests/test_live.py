@@ -979,3 +979,28 @@ def test_make_config_needs_an_approval_and_records_the_seed(tmp_path):
         assert (run / "code" / m).exists()
     out = yaml.safe_load(real_open(run / "config.yaml"))
     assert "in country" in out["prompt"]["system_message"] and "`gfw-2025`" in out["prompt"]["system_message"]
+
+
+def test_no_run_is_dispatched_past_its_reservation(tmp_path):
+    co.approve(str(tmp_path), 100, 1.0, "tester")
+    b = co.Budget(str(tmp_path))
+    r = b.reserve(6, 0.0, 0.0, 0, 0)
+    b.spend(r, 3)
+    with pytest.raises(co.LimitReached, match="past the 3 reserved"):
+        b.spend(r, 4)
+    assert b.state["runs_used"] == 3 and b.reserved == 3
+    b.free(r)
+    assert b.reserved == 0
+
+
+def test_the_hard_stop_counts_the_time_live_instances_take_to_release(tmp_path):
+    t = make(tmp_path, approval=(1000, 1.0))
+    t.c.evaluate(CANDIDATE, "h")
+    for h in t.c.held.values():
+        h.busy = 1
+    # Lifetimes at 0.98 of the limit: two instances' 60 s releases more
+    # than make up the rest.
+    t.clock.t += (0.98 - t.c.budget.vps_hours(t.clock())) * 3600 / 2
+    assert t.c.budget.vps_hours(t.clock()) < 1.0
+    t.c.tick()
+    assert t.ecs.instances == {} and "VPS-hours" in t.c.stopped
