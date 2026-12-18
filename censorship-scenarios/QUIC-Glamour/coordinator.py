@@ -107,6 +107,7 @@ SPAWN_S = 30.0
 # and again after it.
 STOP_WAIT_S = 5.0
 STOP_POLL_S = 0.5
+STOP_CHECK_MIN_S = 2.0
 # A test-server glamour-loop's lifetime beyond its batch's runs.
 SERVER_SLACK_S = 120
 # Starting the server and copying files, per spec of a batch.
@@ -208,17 +209,25 @@ class PortTable:
                 raise NoPorts(f"fewer than {n} server ports cooled down for {key} in time")
             self.sleep(min(5.0, max(0.1, until - self.clock())))
 
-    def hold(self, ports: List[int], server: str, owner: str, until: float) -> None:
-        """Extends this lease's holds on the server to until: timeout's
-        lifetime counts from the spawn, not the lease."""
+    def hold(self, ports: List[int], server: str, owner: str, until: float) -> bool:
+        """Extends this lease's holds on the server to until (timeout's
+        lifetime counts from the spawn, not the lease). Whether every port
+        is still this lease's: False when a hold expired and another lease
+        took one."""
         with _flock(self.path):
             table = _read(self.path, {})
             active = table.setdefault(f"active|{server}", {})
+            now, ours = self.clock(), True
             for p in ports:
                 entry = active.get(str(p))
                 if isinstance(entry, dict) and entry.get("owner") == owner:
                     entry["until"] = max(entry["until"], until)
+                elif isinstance(entry, dict) and self._held_until(entry) > now:
+                    ours = False
+                else:
+                    active[str(p)] = {"until": until, "owner": owner}  # lapsed, and nobody's: ours again
             live.write_json(self.path, table)
+            return ours
 
     def release(self, key: str, ports: List[int], server: str = "", owner: str = "",
                 keep_active: bool = False) -> None:
@@ -295,8 +304,11 @@ def current_approval(run_dir: str) -> Optional[dict]:
     try:
         recs = [json.loads(l) for l in lines]
         for r in recs:
-            if not (isinstance(r, dict) and isinstance(r.get("runs"), int) and isinstance(r.get("vps_hours"), (int, float))):
+            if not isinstance(r, dict):
                 raise ValueError(f"not an approval: {r!r}")
+            # The bounds approve() writes with: a record outside them was
+            # never approved through it.
+            check_approval(r.get("runs"), r.get("vps_hours"), r.get("approver"))
     except ValueError as e:
         raise StateCorrupt(f"{path} doesn't parse ({e}); fix or restore it: the run's limit comes from it") from e
     return recs[-1] if recs else None
@@ -683,7 +695,10 @@ class Config:
         return self.ls.run_timeout_s + late_after + self.ls.late_timeout_s + PROBE_S + 5
 
     def batch_s(self, late_after: float) -> float:
-        return 3 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
+        """A batch's three specs: the failing control, whose late exchange
+        waits out its probes (Coordinator._batch), then two at late_after."""
+        neg = max(late_after, PROBE_S + self.ls.late_margin_s)
+        return (SPEC_OVERHEAD_S + self.k * self.per_run_s(neg)) + 2 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
 
     def worst_runs(self, vantages: int = 2) -> int:
         """The most runs one spec can dispatch: three specs, k runs each,
@@ -744,7 +759,9 @@ class Coordinator:
         # Why provisioning is blocked, while charges exceed the limit, and
         # the highest approval seen: one below it is a cut, which stops.
         self.blocked: Optional[str] = None
-        self._approval_max = float("-inf")
+        # The approval last seen, persisted, so a cut made while the
+        # coordinator was down is seen as a cut on restart.
+        self._approval_seen = self.budget.state.get("approval_seen")
         # Every live run's directory, by run ID, for sweep_all.
         self.registry = registry or os.path.join(os.path.dirname(ports.path), "runs.json")
 
@@ -860,7 +877,8 @@ class Coordinator:
             if budget is self.budget and self.budget.vps_hours() > self.budget.limit()["vps_hours"]:
                 # It doesn't fit: no provisioning until its deletion, which
                 # follows at once, resolves (_release_by finds nothing left).
-                self.blocked = f"an adopted instance ({inst.id}) took the run's charges past its limit"
+                with self._lock:
+                    self.blocked = f"an adopted instance ({inst.id}) took the run's charges past its limit"
                 logger.error("%s", self.blocked)
             self._resolve(key, budget)
 
@@ -980,6 +998,10 @@ class Coordinator:
                                       since=e.get("window_start", e["start"]))
                     except (LimitReached, ValueError):
                         return False
+                elif budget.left_s() < 0:
+                    # Charged under an approval since cut: its window no
+                    # longer fits, and it isn't charged twice.
+                    return False
                 budget.set(resend, sent=True)
             try:
                 iid = v.recover(key, e["tags"], datetime.fromtimestamp(requested, timezone.utc))
@@ -1076,19 +1098,25 @@ class Coordinator:
         now, mono = self.clock(), self.mono()
         with self._lock:
             lim = self.budget.limit()["vps_hours"]
-            lowered = lim < self._approval_max
-            self._approval_max = max(self._approval_max, lim)
+            lowered = self._approval_seen is not None and lim < self._approval_seen
+            if lim != self._approval_seen:
+                self._approval_seen = lim
+                self.budget.state["approval_seen"] = lim
+                self.budget._save()
             over = self.budget.vps_hours() > lim
             # Over the limit through a charge raised while its deletion is
             # pending (an unbounded or adopted instance), provisioning is
-            # blocked until it resolves (_release_by finds nothing left);
-            # only a lowered approval stops the run.
+            # blocked until it resolves (_release_by finds nothing left),
+            # and held instances are shed; only a lowered approval stops
+            # the run.
             self.blocked = f"charges exceed the {lim:g} approved VPS-hours until pending deletions resolve" \
                 if over else None
             if self.teardown_at is not None and now >= self.teardown_at:
                 detached = self._stop("the run's teardown deadline passed")
             elif over and lowered:
                 detached = self._stop(f"the approval was lowered to {lim:g} VPS-hours, below what is charged")
+            elif over:
+                detached = [self._detach(n) for n in list(self.held)]
             else:
                 detached = []
                 for name, h in list(self.held.items()):
@@ -1102,8 +1130,9 @@ class Coordinator:
         self._resolve_unheld()
         self._periodic_sweep()
         # Unblocked as soon as the pending deletions have resolved.
-        if self.blocked and self.budget.vps_hours() <= self.budget.limit()["vps_hours"]:
-            self.blocked = None
+        with self._lock:
+            if self.blocked and self.budget.vps_hours() <= self.budget.limit()["vps_hours"]:
+                self.blocked = None
 
     def _resolve_unheld(self, force: bool = False) -> None:
         with self._lock:
@@ -1526,10 +1555,17 @@ class Coordinator:
         stopped = True  # no server, nothing to stop
         try:
             self.server.put(spec_path, data)
+            # Still this lease's ports, held through the spawn and the
+            # server's lifetime: a stall may have let them go to another.
+            if not self.ports.hold(ports, server=self.server.address, owner=owner,
+                                   until=self.clock() + SPAWN_S + lifetime):
+                raise vp.RemoteError(f"{label}: the server ports' lease was lost before the spawn")
+            # From here a listener may exist even if spawn() raises (its
+            # reply lost): the hold is kept unless it is confirmed stopped.
+            stopped = False
             handle = self.server.spawn(["timeout", f"{lifetime}s", binary, "server", "--spec", spec_path,
                                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", c.forbidden_domain,
                                         "--arrivals", arr_path], out_path)
-            stopped = False
             try:
                 self.ports.hold(ports, server=self.server.address, owner=owner, until=self.clock() + lifetime)
                 self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
@@ -1563,11 +1599,14 @@ class Coordinator:
         def gone_within(wait_s: float) -> bool:
             until = self.mono() + wait_s
             while True:
-                if self.server.run(["cat", f"/proc/{handle}/cmdline"], 30).code != 0:
+                # Each check within what is left of the phase; one that
+                # times out raises, and the server stays tracked.
+                left = max(STOP_CHECK_MIN_S, until - self.mono())
+                if self.server.run(["cat", f"/proc/{handle}/cmdline"], left).code != 0:
                     return True
                 if self.mono() >= until:
                     return False
-                self.sleep(STOP_POLL_S)
+                self.sleep(min(STOP_POLL_S, max(0.0, until - self.mono())))
 
         try:
             self.server.kill(handle)

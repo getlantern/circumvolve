@@ -162,7 +162,11 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
             code = search.returncode
     finally:
         # Every step is bounded, and the coordinator's shutdown and the
-        # sweep run even if the search won't exit.
+        # sweep run even if the search won't exit. A further signal during
+        # cleanup is noted and ignored: the first one's status stands.
+        deferred = []
+        for sig in old:
+            signal.signal(sig, lambda signum, frame: deferred.append(signum))
         try:
             if search is not None:
                 try:

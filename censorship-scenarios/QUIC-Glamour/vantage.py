@@ -190,6 +190,8 @@ class SSHHost(RemoteHost):
                         ch.close()
                         raise RemoteError(f"ssh {self.address}: {command[:80]}: input not sent within {timeout:.0f}s")
                     n = ch.send(bytes(data[:32768]))
+                    if n == 0:
+                        raise RemoteError(f"ssh {self.address}: {command[:80]}: the channel closed during the upload")
                     data = data[n:]
                 ch.shutdown_write()
             out, err = bytearray(), bytearray()
@@ -605,15 +607,18 @@ class AlibabaVantage(VantagePoint):
     def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:
             got = self.api.describe(self.region, ids=[iid])
-            if got and got[0].status == "Running" and got[0].public_ip:
+            if got and got[0].status == "Running":
                 # The run's whole VPS-hour bound rests on the provider
-                # releasing the instance when asked: it must report that.
+                # releasing the instance when asked: it must report that,
+                # checked as soon as it runs, IP or not, so a bad report
+                # isn't lost to a later lookup that fails.
                 at = parse_utc(got[0].auto_release)
                 want = release_by.timestamp()
                 if at is None or at > want + AUTO_RELEASE_SLACK_S:
                     raise Unbounded(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
-                                      f"{auto_release_str(release_by)}: its cost isn't bounded")
-                return got[0].public_ip
+                                    f"{auto_release_str(release_by)}: its cost isn't bounded")
+                if got[0].public_ip:
+                    return got[0].public_ip
             if self.clock() >= until:
                 raise RemoteError(f"instance {iid} not running with a public IP within {self.timeout:.0f}s")
             self.sleep(min(self.poll_s, max(0.0, until - self.clock())))

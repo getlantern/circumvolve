@@ -3207,12 +3207,20 @@ def test_resend_recovery_is_claimed_once(tmp_path):  # 4974004717
 
     t.c.primary.server_now = together
     down["on"] = False
-    ths = [threading.Thread(target=t.c._resolve, args=(key,)) for _ in range(2)]
+    errors = []
+
+    def run():
+        try:
+            t.c._resolve(key)
+        except BaseException as e:
+            errors.append(e)
+
+    ths = [threading.Thread(target=run) for _ in range(2)]
     for th in ths:
         th.start()
     for th in ths:
         th.join(10)
-    assert len(calls) == 1
+    assert not errors and not any(th.is_alive() for th in ths) and len(calls) == 1
 
 
 def test_a_known_resend_instance_is_deleted_past_its_release(tmp_path):  # 4974004725
@@ -3353,6 +3361,7 @@ def test_an_instance_reporting_no_release_time_once_running_is_unbounded(tmp_pat
 def test_a_timeout_before_any_report_keeps_the_requested_window(tmp_path):
     t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
     t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline: no report yet
+    t.ecs.report_auto = ""  # and no AutoReleaseTime while Pending
     t.ecs.undeletable = {"i-1"}  # and DeleteInstances slow to take
     t.c.evaluate(CANDIDATE, "h")
     e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
@@ -3497,7 +3506,11 @@ def test_port_holds_count_from_the_spawn(tmp_path):
     t.server.put, t.server.spawn = slow_put, spawn
     t.c.ports.hold = lambda ports, server, owner, until: held.append(until) or real_hold(ports, server, owner, until)
     t.c.evaluate(CANDIDATE, "h")
-    assert held and all(u >= at + life for u, (at, life) in zip(held, spawned))
+    # Two holds per server, one before its spawn and one after, for every
+    # server spawned: the one after runs timeout's lifetime from the spawn.
+    assert spawned and len(held) == 2 * len(spawned)
+    assert all(after >= at + life for after, (at, life) in zip(held[1::2], spawned))
+    assert all(before >= at + life for before, (at, life) in zip(held[0::2], spawned))
 
 
 def test_ssh_input_is_sent_within_the_deadline():
@@ -3547,3 +3560,207 @@ def test_put_gives_large_files_a_larger_allowance():
     h.put("/tmp/glamour-loop", b"x" * (12 * 1024 * 1024))
     assert seen[0] == pytest.approx(vp.put_timeout(1)) and seen[1] == pytest.approx(vp.put_timeout(12 * 1024 * 1024))
     assert seen[1] > seen[0] + 60
+
+
+# CodeRabbit's last threads on #13.
+
+def test_an_approval_out_of_bounds_on_disk_refuses_to_load(tmp_path):  # 4974974235
+    co.approve(str(tmp_path), 10, 1.0, "op")
+    with open(co.approvals_path(str(tmp_path)), "a") as f:
+        f.write(json.dumps({"runs": 10, "vps_hours": 1001, "approver": "op"}) + "\n")
+    with pytest.raises(co.StateCorrupt, match="1000"):
+        co.current_approval(str(tmp_path))
+    with pytest.raises(co.StateCorrupt):
+        co.Budget(str(tmp_path))
+
+
+def test_a_valid_zero_hour_approval_loads(tmp_path):
+    co.approve(str(tmp_path), 10, 0.0, "op")
+    assert co.current_approval(str(tmp_path))["vps_hours"] == 0.0
+
+
+def test_a_cut_made_during_downtime_stops_the_run(tmp_path):  # 4975911300
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    t.c.tick()  # sees 3.0
+    # The coordinator dies; the operator cuts the approval meanwhile.
+    co.approve(t.run_dir, 1000, 0.5, "operator", "cut")
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    t.ecs.undeletable = set(t.ecs.instances)  # its instances outstanding
+    c2.start()
+    c2.tick()
+    assert c2.stopped and "lowered" in c2.stopped
+
+
+def test_blocked_sheds_held_instances_without_stopping(tmp_path):
+    t = make(tmp_path, approval=(1000, 4.0), settings=ls(void_retries=0))
+    t.c.evaluate(CANDIDATE, "h")
+    assert t.c.held
+    # An unbounded adoption takes the charges past the limit.
+    t.ecs.undeletable = {"i-9"}
+    t.ecs.instances["i-9"] = {"region": "cn-hangzhou", "tags": {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"},
+                              "polls": 0, "auto": "", "created": "", "token": "x"}
+    t.c.sweep(vp.sweep_tags("r1"))
+    t.c.tick()
+    assert t.c.blocked and t.c.stopped is None and t.c.held == {}
+
+
+def test_a_lost_spawn_reply_keeps_the_ports_held(tmp_path):  # 4974974276
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real = t.server.spawn
+
+    def lost_reply(argv, out):
+        real(argv, out)  # the listener starts
+        raise vp.RemoteError("ssh: connection reset")  # and the reply is lost
+
+    t.server.spawn = lost_reply
+    t.c.evaluate(CANDIDATE, "h")
+    active = json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
+    assert active and all(e["until"] > t.clock() for e in active.values())
+
+
+def test_a_failed_upload_frees_the_ports(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real = t.server.put
+    t.server.put = lambda path, data, mode=0o644: (_ for _ in ()).throw(vp.RemoteError("disk full")) \
+        if path.endswith(".json") else real(path, data, mode)
+    t.c.evaluate(CANDIDATE, "h")
+    assert not json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
+
+
+def test_an_already_charged_resend_rechecks_the_approval(tmp_path):  # 4975911313
+    t = make(tmp_path, approval=(1000, 10.0), settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    t.c.budget.set(rkey, sent=False)  # charged, then a crash before the marker
+    co.approve(t.run_dir, 1000, 0.5, "operator", "cut")  # and the approval cut meanwhile
+    attempts = list(t.attempts)
+    down["on"] = False
+    assert not t.c._resolve(key)
+    assert t.attempts == attempts and not t.c.budget.state["instances"][rkey]["sent"]
+
+
+def test_admission_counts_the_failing_controls_longer_wait(tmp_path):  # 4974974241
+    t = make(tmp_path)
+    c = t.c.cfg
+    late = t.c.onsets.largest("cn-primary") + c.ls.late_margin_s
+    old = 3 * (co.SPEC_OVERHEAD_S + c.k * c.per_run_s(late))
+    assert c.batch_s(late) > old
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + (old + c.batch_s(late)) / 2)
+    assert "void" in out and t.world.clients == []
+
+
+def test_cleanup_defers_a_second_signal(tmp_path):  # 4974974295
+    import signal
+
+    calls = []
+
+    def call(argv):
+        calls.append(argv[-2])
+        if argv[-2] == "sweep":
+            os.kill(os.getpid(), signal.SIGTERM)  # a second signal during cleanup
+        return 0
+
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}):
+        code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
+                                           call=call, sleep=lambda s: None)
+    assert calls == ["sweep", "report"] and code == 0
+
+
+def test_a_stalled_lease_is_not_spawned_on(tmp_path):  # 4975911321
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real_put = t.server.put
+    stolen = []
+
+    def stall(path, data, mode=0o644):
+        real_put(path, data, mode)
+        if path.endswith(".json") and not stolen:
+            t.clock.t += 10_000  # the coordinator stalls past its hold, and another run takes the ports
+            table = json.load(open(t.c.ports.path))
+            active = table[f"active|{t.server.address}"]
+            for p in list(active):
+                stolen.append(p)
+                active[p] = {"until": t.clock() + 3600, "owner": "thief"}
+            live.write_json(t.c.ports.path, table)
+
+    t.server.put = stall
+    spawned = []
+    real_spawn = t.server.spawn
+    t.server.spawn = lambda argv, out: spawned.append(argv) or real_spawn(argv, out)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert stolen and "void" in out and "lease was lost" in out["void"]
+    assert all(set(a[a.index("--ports") + 1].split(",")).isdisjoint(stolen) for a in spawned)
+
+
+def test_hold_reports_a_lost_lease(tmp_path):  # 4975911321
+    clock = Clock()
+    p = co.PortTable(str(tmp_path / "ports.json"), 20000, 20001, 10, clock=clock, sleep=clock.sleep)
+    a = p.lease("k1", 1, hold_s=30, until=clock.t, server="s", owner="A")
+    assert p.hold(a, "s", "A", clock.t + 60)
+    clock.t += 100
+    p.lease("k2", 1, hold_s=300, until=clock.t, server="s", owner="B")
+    assert not p.hold(a, "s", "A", clock.t + 60)
+
+
+def test_stop_checks_are_bounded_by_the_phase(tmp_path):  # 4975911333
+    t = make(tmp_path)
+    timeouts = []
+    real = t.server.run
+    t.server.run = lambda argv, timeout: (timeouts.append(timeout) if argv[0] == "cat" else None) or real(argv, timeout)
+    t.c.evaluate(CANDIDATE, "h")
+    assert timeouts and max(timeouts) <= co.STOP_WAIT_S + 1e-9
+
+
+def test_a_zero_byte_send_fails_the_upload():  # 4975911357
+    import time as _time
+
+    class Closed(FakeChannel):
+        def send(self, b):
+            return 0
+
+    h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned",
+                   client_factory=fake_ssh_client([], channel=lambda: Closed()))
+    start = _time.monotonic()
+    with pytest.raises(vp.RemoteError, match="closed during the upload"):
+        h._exec("cat > /tmp/x", 30, stdin=b"x" * 1000)
+    assert _time.monotonic() - start < 1
+
+
+def test_a_bad_release_report_without_an_ip_is_kept(tmp_path):  # 4975911362
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=0)
+    ecs.no_ip, ecs.report_auto = True, ""  # running, no IP, no AutoReleaseTime
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, ecs,
+                          lambda ip, k, tf: FakeHost(ip, None, "v"), provision_timeout_s=30, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    real = ecs.describe
+    seen = []
+
+    def describe(region, ids=None, tags=None):
+        seen.append(1)
+        if len(seen) > 1:
+            raise RuntimeError("API down")  # every lookup after the first fails
+        return real(region, ids, tags)
+
+    ecs.describe = describe
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
+    assert e.value.unbounded
+
+
+def test_an_instance_running_only_after_the_timeout_is_checked(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    # Pending for every lookup of the 30-second wait (one a second), then
+    # Running with no AutoReleaseTime for the lookup after the timeout.
+    ecs = FakeEcs(clock, polls=31)
+    ecs.report_auto = ""
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, ecs,
+                          lambda ip, k, tf: FakeHost(ip, None, "v"), provision_timeout_s=30, poll_s=1, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    ecs.no_ip = True
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
+    assert e.value.unbounded
