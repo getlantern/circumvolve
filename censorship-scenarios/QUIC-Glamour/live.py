@@ -298,7 +298,9 @@ class Records:
         res = _read_json(self.results_path, {})
         return {
             "in_country": len(res),
-            "elites": sorted(h for h, v in res.items() if v.get("elite")),
+            # Only confirmed elites can be promoted (§19.3); unconfirmed
+            # results are listed apart and never promoted.
+            "promotable": sorted(h for h, v in res.items() if v.get("elite") and v.get("confirmed")),
             # Passed at one vantage point with no second to confirm them:
             # not elites, and not promotable until confirmed.
             "unconfirmed": sorted(h for h, v in res.items() if v.get("unconfirmed")),

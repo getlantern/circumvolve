@@ -189,6 +189,10 @@ def budget_s(s: Settings) -> float:
 LIVE_ONSET_PLAN_S = 10.0
 
 
+# The share of its rate an unconfirmed live result scores (§19.3).
+UNCONFIRMED_SHARE = 0.5
+
+
 def live_s(s: Settings) -> float:
     """The longest the in-country stage can take: a batch at each vantage
     point, every retry with its wait, provisioning, and the port cooldown
@@ -599,7 +603,12 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
             stage = "live"
             extra.update(got["artifacts"])
 
-    combined = gs.score(rate, len(notes), ratio, s.weights)
+    # §19.3: a spec counts as an elite only once a second vantage point
+    # confirms it. An unconfirmed result (one vantage point, no second to
+    # confirm at) scores half its rate, so a confirmed spec at the same rate
+    # always outranks it, as OpenEvolve's best program and in its cell.
+    fit_rate = rate * UNCONFIRMED_SHARE if rates.get("unconfirmed") else rate
+    combined = gs.score(fit_rate, len(notes), ratio, s.weights)
     metrics = _metrics(rate, fam, rung_feature, **rates)
     metrics.update({
         "combined_score": combined,

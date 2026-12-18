@@ -65,41 +65,81 @@ def main():
     print(json.dumps({"run": out, "command": cmd}))
     if a.fitness != "live":
         return subprocess.call(cmd, env=env)
-    return with_coordinator(out, lambda: subprocess.call(cmd, env=env))
+    return with_coordinator(out, lambda: subprocess.Popen(cmd, env=env))
 
 
-def with_coordinator(out: str, search, popen=subprocess.Popen, call=subprocess.call, wait_s: float = 30.0) -> int:
-    """Runs search with the live run's coordinator beside it (§19.10), and
-    afterwards, however the search ends, stops it, which releases every
-    instance, sweeps the run's tag for any left behind, and prints the
-    run's report: gate counts, disagreements and live work."""
+# How often a dead coordinator is restarted before the search is stopped.
+MAX_RESTARTS = 3
+
+
+def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subprocess.call, wait_s: float = 30.0,
+                     poll_s: float = 2.0, max_restarts: int = MAX_RESTARTS, sleep=None) -> int:
+    """Runs the search (start_search() returns its process) with the live
+    run's coordinator beside it (§19.10). A coordinator that dies is
+    started again, which sweeps what it left; after max_restarts the search
+    is stopped rather than left taking voids. However it ends, a signal
+    (SIGTERM, SIGHUP, SIGINT) included, the search is stopped, the
+    coordinator told to stop, which releases every instance, the run's tag
+    swept for any left, and the run's report printed."""
+    import signal
     import time
 
     import coordinator
 
+    sleep = sleep or time.sleep
     # The run's own frozen coordinator, never the checkout's.
     me = [sys.executable, os.path.join(out, "code", "coordinator.py")]
-    proc = popen(me + ["serve", out])
-    try:
-        client = coordinator.Client(coordinator.socket_path(out))
+    client = coordinator.Client(coordinator.socket_path(out))
+
+    def start():
+        proc = popen(me + ["serve", out])
         until = time.monotonic() + wait_s
         while True:
             try:
                 client.call({"op": "ping"}, 5)
-                break
+                return proc
             except OSError:
                 if proc.poll() is not None or time.monotonic() >= until:
                     raise SystemExit("the live coordinator didn't start")
-                time.sleep(0.5)
-        return search()
+                sleep(0.5)
+
+    def on_signal(signum, frame):
+        raise SystemExit(128 + signum)
+
+    old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    proc, search = None, None
+    try:
+        proc = start()
+        search = start_search()
+        restarts = 0
+        while search.poll() is None:
+            if proc.poll() is not None:
+                restarts += 1
+                if restarts > max_restarts:
+                    print(f"the live coordinator died {restarts} times; stopping the search", file=sys.stderr)
+                    search.terminate()
+                    search.wait()
+                    return 1
+                print(f"the live coordinator died (exit {proc.poll()}); restarting it", file=sys.stderr)
+                proc = start()
+            sleep(poll_s)
+        return search.returncode
     finally:
         try:
-            coordinator.Client(coordinator.socket_path(out)).call({"op": "shutdown"}, 30)
-            proc.wait(timeout=600)
-        except Exception:
-            proc.kill()
-        call(me + ["sweep", out])
-        call(me + ["report", out])
+            if search is not None and search.poll() is None:
+                search.terminate()
+                search.wait()
+            if proc is not None:
+                try:
+                    client.call({"op": "shutdown"}, 30)
+                    proc.wait(timeout=600)
+                except Exception:
+                    proc.kill()
+            call(me + ["sweep", out])
+            call(me + ["report", out])
+        finally:
+            for sig, h in old.items():
+                signal.signal(sig, h)
 
 
 def launch(out: str, iterations=None) -> tuple:

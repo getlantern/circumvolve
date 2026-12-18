@@ -1,6 +1,7 @@
 # A live run's hosts (glamour DESIGN.md §19.10). Copy to live-hosts.yaml,
 # which git ignores, and fill in. Addresses, SSH users and key file paths
-# only: a key named like a secret (password, secret, access_key, token) is
+# and pinned SSH host keys only (host_key: the server's public key, as
+# ssh-keyscan prints it, fetched over a path you trust): a key named like a secret (password, secret, access_key, token) is
 # refused. Alibaba Cloud credentials come from the SDK's own default chain
 # (ALIBABA_CLOUD_ACCESS_KEY_ID and _SECRET in the environment, or a
 # profile), never from this file.
@@ -11,10 +12,11 @@ server:
   address: 203.0.113.10
   ssh_user: root
   ssh_key_file: ~/.ssh/qg-server
+  host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleServerKeyReplaceMe
 
-# China: an Alibaba Cloud ECS instance per lease, released after it, tagged
-# circumvolve=quic-glamour and with an auto-release time at the run's
-# teardown deadline.
+# China: an Alibaba Cloud ECS instance per lease, deleted after it, tagged
+# circumvolve=quic-glamour, with a provider-side auto-release bounded by the
+# run's remaining VPS-hours. Its host key comes from its console output.
 cn:
   primary:
     kind: alibaba
@@ -49,8 +51,10 @@ ru:
     address: 198.51.100.20
     ssh_user: qg
     ssh_key_file: ~/.ssh/qg-ru
+    host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleRuPrimaryReplaceMe
   confirm:
     kind: standing
     address: 198.51.100.21
     ssh_user: qg
     ssh_key_file: ~/.ssh/qg-ru
+    host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleRuConfirmReplaceMe

@@ -137,18 +137,30 @@ class FakeHost(vp.RemoteHost):
         self.closed += 1
 
 
-class FakeEcs(vp.EcsApi):
-    def __init__(self, clock, polls=1):
-        self.clock, self.polls = clock, polls
-        self.instances, self.calls, self.n = {}, [], 0
+CONSOLE = ("cloud-init ...\n-----BEGIN SSH HOST KEY KEYS-----\n"
+           "ecdsa-sha2-nistp256 AAAAE2VjZHNhFake root@vm\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIConsoleKey root@vm\n"
+           "-----END SSH HOST KEY KEYS-----\n")
 
-    def run_instance(self, region, params, tags, auto_release, name):
+
+class FakeEcs(vp.EcsApi):
+    def __init__(self, clock, polls=1, console=CONSOLE, on_run=None):
+        self.clock, self.polls, self.console = clock, polls, console
+        self.instances, self.calls, self.n = {}, [], 0
+        self.on_run = on_run  # called before the call returns: may raise, as a timeout does
+        self.undeletable = set()
+
+    def run_instance(self, region, params, tags, auto_release, name, client_token):
         self.n += 1
         iid = f"i-{self.n}"
         self.instances[iid] = {"region": region, "tags": dict(tags), "polls": self.polls, "auto": auto_release,
-                               "params": params, "created": ""}
+                               "params": params, "created": "", "token": client_token}
         self.calls.append(("run", iid))
+        if self.on_run:
+            self.on_run(iid)
         return iid
+
+    def console_output(self, region, instance_id):
+        return self.console
 
     def describe(self, region, ids=None, tags=None):
         out = []
@@ -166,11 +178,12 @@ class FakeEcs(vp.EcsApi):
     def delete(self, region, ids):
         self.calls.append(("delete", tuple(ids)))
         for iid in ids:
-            self.instances.pop(iid, None)
+            if iid not in self.undeletable:
+                self.instances.pop(iid, None)
 
 
 def ls(**kw):
-    d = dict(runs=3, void_retries=1, void_wait_s=30, late_margin_s=2.0, idle_release_s=600, teardown_after_h=1,
+    d = dict(runs=3, void_retries=1, void_wait_s=30, late_margin_s=2.0, idle_release_s=600, teardown_after_h=12,
              release_estimate_s=60, provision_timeout_s=60)
     d.update(kw)
     return live.live_settings(d)
@@ -193,15 +206,19 @@ def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval
         ecs = ecs or FakeEcs(clock)
         hosts = {}
 
-        def host(ip, hosts=hosts):
+        def host(ip, key, tofu, hosts=hosts):
             hosts[ip] = FakeHost(ip, world, "vantage")
+            hosts[ip].host_key = key
             return hosts[ip]
 
         cfgv = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+        utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
         primary = vp.AlibabaVantage("cn-primary", {**cfgv, "region": "cn-hangzhou"}, ecs, host, clock=clock,
-                                    sleep=clock.sleep, poll_s=1)
+                                    sleep=clock.sleep, poll_s=1, provision_timeout_s=s.provision_timeout_s,
+                                    utcnow=utc)
         confirm = vp.AlibabaVantage("cn-confirm", {**cfgv, "region": "cn-shanghai"}, ecs, host, clock=clock,
-                                    sleep=clock.sleep, poll_s=1)
+                                    sleep=clock.sleep, poll_s=1, provision_timeout_s=s.provision_timeout_s,
+                                    utcnow=utc)
     else:
         primary = vp.StandingVantage(f"{country}-primary", country, FakeHost("198.51.100.20", world, "vantage"))
         confirm = vp.StandingVantage(f"{country}-confirm", country, FakeHost("198.51.100.21", world, "vantage"))
@@ -209,7 +226,7 @@ def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval
         confirm = None
     ports = co.PortTable(str(tmp_path / "state" / "ports.json"), s.port_low, s.port_high, s.cooldown(country),
                          clock=clock, sleep=clock.sleep)
-    c = co.Coordinator(cfg, server, primary, confirm, ports, clock=clock, sleep=clock.sleep)
+    c = co.Coordinator(cfg, server, primary, confirm, ports, clock=clock, sleep=clock.sleep, mono=clock)
     c.start()
     return SimpleNamespace(c=c, world=world, clock=clock, ecs=ecs, server=server, run_dir=run_dir)
 
@@ -476,9 +493,11 @@ def test_the_budget_counts_controls_retries_and_confirmation(tmp_path):
 
 
 def test_the_budget_is_checked_in_vps_hours_too(tmp_path):
-    t = make(tmp_path, approval=(1000, 0.05))
+    # Enough for the 31-minute floor, not for the worst case of two
+    # vantage points' batches, each try with a 30-minute provisioning.
+    t = make(tmp_path, approval=(1000, 2.0), settings=ls(provision_timeout_s=1800))
     out = t.c.evaluate(CANDIDATE, "h")
-    assert out.get("limit_reached") and "VPS-hours" in out["void"] and t.ecs.calls == []
+    assert out.get("limit_reached") and "more VPS-hours" in out["void"] and t.ecs.calls == []
 
 
 def test_standing_hosts_cost_no_vps_hours(tmp_path):
@@ -523,19 +542,16 @@ def test_instances_are_tagged_and_released_when_idle(tmp_path):
 
 
 def test_the_hard_stop_releases_everything(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.0))
+    t = make(tmp_path, approval=(1000, 3.0))
     t.c.evaluate(CANDIDATE, "h")
     assert len(t.ecs.instances) == 2
-    # Not yet: two instances' lifetimes plus their release time stay short
-    # of the limit.
     t.clock.t += 500
     t.c.tick()
     assert len(t.ecs.instances) == 2 and t.c.stopped is None
-    # Busy, so idle release doesn't take them first; then the lifetimes,
-    # with the live instances' release time, reach the limit.
+    # A new approval lowers the limit below what the instances have cost.
+    co.approve(t.run_dir, 1000, 0.1, "operator", "cut")
     for h in t.c.held.values():
-        h.busy = 1
-    t.clock.t += 1300
+        h.busy = 1  # a batch in progress doesn't hold it up
     t.c.tick()
     assert t.ecs.instances == {} and "VPS-hours" in t.c.stopped
     out = t.c.evaluate(CANDIDATE, "h2")
@@ -543,19 +559,23 @@ def test_the_hard_stop_releases_everything(tmp_path):
 
 
 def test_the_teardown_deadline_releases_everything(tmp_path):
-    t = make(tmp_path)
+    t = make(tmp_path, settings=ls(teardown_after_h=1))
     t.c.evaluate(CANDIDATE, "h")
     deadline = t.c.teardown_at
     assert deadline == pytest.approx(1_000_000 + 3600, abs=1)
     for i in list(t.ecs.instances.values()):
         assert i["tags"][vp.TAG_DEADLINE] == datetime.fromtimestamp(deadline, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The provider releases each instance by the deadline at the latest.
+    for i in t.ecs.instances.values():
+        at = datetime.strptime(i["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        assert at <= deadline
     t.c.held["cn-primary"].busy = 1  # a batch in progress doesn't hold it up
     t.clock.t = deadline
     t.c.tick()
     assert t.ecs.instances == {} and "teardown" in t.c.stopped
     assert t.c.evaluate(CANDIDATE, "h2").get("limit_reached")
     # A restarted coordinator keeps the run's deadline.
-    t2 = make(tmp_path, clock=t.clock, approval=None, ecs=t.ecs)
+    t2 = make(tmp_path, clock=t.clock, approval=None, ecs=t.ecs, settings=ls(teardown_after_h=1))
     assert t2.c.teardown_at == deadline
 
 
@@ -571,17 +591,21 @@ def test_start_sweeps_what_a_crashed_coordinator_left(tmp_path):
     ecs = FakeEcs(clock)
     t = make(tmp_path, clock=clock, ecs=ecs)
     t.c.evaluate(CANDIDATE, "h")
-    other = ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "other"}, "", "x")
+    other = ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "other"}, "", "x", "t")
+    before = t.c.budget.vps_hours()
     # The coordinator dies holding two instances; a new one starts.
     clock.t += 300
     t2 = make(tmp_path, clock=clock, ecs=ecs, approval=None)
     assert set(ecs.instances) == {other}
     assert t2.c.budget.open_instances() == []
+    # Both are charged at least up to the restart.
+    assert t2.c.budget.vps_hours() >= before + 2 * 300 / 3600 - 1e-9
     # An instance the ledger never saw is charged from its creation.
-    iid = ecs.run_instance("cn-shanghai", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x")
+    iid = ecs.run_instance("cn-shanghai", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "t2")
     ecs.instances[iid]["created"] = datetime.fromtimestamp(clock.t - 7200, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     assert iid in t2.c.start()
-    assert t2.c.budget.state["instances"][iid]["end"] - t2.c.budget.state["instances"][iid]["start"] >= 7100
+    key = t2.c.budget.key_for(iid)
+    assert t2.c.budget.charged_s(key) >= 7100
     # --all-runs sweeps every run's instances.
     assert other in t2.c.sweep(vp.sweep_tags(None))
 
@@ -597,13 +621,15 @@ def test_shutdown_releases_everything(tmp_path):
 
 def test_alibaba_releases_an_instance_that_never_came_up(tmp_path):
     clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    later = datetime.fromtimestamp(clock() + 7200, timezone.utc)
     ecs = FakeEcs(clock, polls=10 ** 6)
     cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
-    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip: None, provision_timeout_s=30, clock=clock,
-                          sleep=clock.sleep)
-    with pytest.raises(vp.RemoteError, match="not running"):
-        v.acquire({"a": "b"}, datetime.now(timezone.utc))
-    assert ecs.instances == {} and ecs.calls[-1] == ("delete", ("i-1",))
+    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: None, provision_timeout_s=30, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(vp.ProvisionError, match="not running") as e:
+        v.acquire({"a": "b"}, later, token="tok")
+    assert e.value.instance_ids == ["i-1"] and e.value.deleted and ecs.instances == {}
 
     # Up, but never taking SSH commands.
     class Dead(FakeHost):
@@ -611,28 +637,13 @@ def test_alibaba_releases_an_instance_that_never_came_up(tmp_path):
             raise vp.RemoteError("refused")
 
     ecs = FakeEcs(clock)
-    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip: Dead(ip, None, "v"), provision_timeout_s=30,
-                          clock=clock, sleep=clock.sleep)
-    with pytest.raises(vp.RemoteError, match="SSH"):
-        v.acquire({}, datetime.now(timezone.utc))
+    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: Dead(ip, None, "v"), provision_timeout_s=30,
+                          clock=clock, sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(vp.ProvisionError, match="SSH"):
+        v.acquire({}, later)
     assert ecs.instances == {}
     with pytest.raises(ValueError, match="missing"):
         vp.AlibabaVantage("x", {}, ecs, None)
-
-
-def test_alibaba_auto_release_is_at_least_half_an_hour_ahead(tmp_path):
-    clock = Clock()
-    ecs = FakeEcs(clock, polls=0)
-    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
-    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip: FakeHost(ip, None, "v"), clock=clock, sleep=clock.sleep)
-    lease = v.acquire({"k": "v"}, datetime(2000, 1, 1, tzinfo=timezone.utc))
-    auto = datetime.strptime(ecs.instances[lease.instance_id]["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    assert auto >= datetime.now(timezone.utc) + vp.MIN_AUTO_RELEASE - __import__("datetime").timedelta(seconds=5)
-    later = datetime(2100, 1, 1, tzinfo=timezone.utc)
-    lease2 = v.acquire({}, later)
-    assert ecs.instances[lease2.instance_id]["auto"] == "2100-01-01T00:00:00Z"
-    v.release(lease)
-    assert lease.instance_id not in ecs.instances and lease.host.closed == 1
 
 
 class _Model:
@@ -664,19 +675,26 @@ def test_alibaba_sdk_requests():
         def delete_instances(self, req):
             calls.append(("delete", req.__dict__))
 
+        def get_instance_console_output(self, req):
+            calls.append(("console", req.__dict__))
+            import base64
+            return _Model(body=_Model(console_output=base64.b64encode(CONSOLE.encode()).decode()))
+
     class Config:
         def __init__(self, **kw):
             self.kw = kw
 
     models = SimpleNamespace(RunInstancesRequest=_Model, RunInstancesRequestTag=_Model,
                              DescribeInstancesRequest=_Model, DescribeInstancesRequestTag=_Model,
-                             DeleteInstancesRequest=_Model)
+                             DeleteInstancesRequest=_Model, GetInstanceConsoleOutputRequest=_Model)
     sdk = SimpleNamespace(models=models, Client=Client, Config=Config, Credential=lambda: "default-chain")
     api = vp.AlibabaEcsApi(sdk=sdk)
-    assert api.run_instance("cn-hangzhou", {"image_id": "img"}, {"b": "2", "a": "1"}, "2027-01-01T00:00:00Z", "n") == "i-9"
+    assert api.run_instance("cn-hangzhou", {"image_id": "img"}, {"b": "2", "a": "1"}, "2027-01-01T00:00:00Z", "n",
+                            "tok") == "i-9"
     run = next(c[1] for c in calls if c[0] == "run")
     assert run["region_id"] == "cn-hangzhou" and run["amount"] == 1 and run["instance_charge_type"] == "PostPaid"
     assert run["auto_release_time"] == "2027-01-01T00:00:00Z" and run["image_id"] == "img"
+    assert run["client_token"] == "tok"
     assert [(t.key, t.value) for t in run["tag"]] == [("a", "1"), ("b", "2")]
     assert calls[0] == ("client", {"credential": "default-chain", "endpoint": "ecs.cn-hangzhou.aliyuncs.com"})
     got = api.describe("cn-hangzhou", tags={"circumvolve": "quic-glamour"})
@@ -686,13 +704,24 @@ def test_alibaba_sdk_requests():
     assert [x["page_number"] for x in d] == [1, 2] and d[0]["tag"][0].key == "circumvolve"
     api.describe("cn-hangzhou", ids=["i-1"])
     assert json.loads([c[1] for c in calls if c[0] == "describe"][-1]["instance_ids"]) == ["i-1"]
+    assert vp.console_host_key(api.console_output("cn-hangzhou", "i-1")) == \
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIConsoleKey"
     api.delete("cn-hangzhou", ["i-1", "i-2"])
     assert calls[-1] == ("delete", {"region_id": "cn-hangzhou", "instance_id": ["i-1", "i-2"], "force": True})
 
 
-def test_ssh_host_commands_without_a_network():
-    execd = []
+class _Key:
+    def __init__(self, line):
+        self.t, self.b = line.split()[:2]
 
+    def get_name(self):
+        return self.t
+
+    def get_base64(self):
+        return self.b
+
+
+def fake_ssh_client(execd, offered="ssh-ed25519 AAAAPinned"):
     class Chan:
         def recv_exit_status(self):
             return 0
@@ -714,6 +743,9 @@ def test_ssh_host_commands_without_a_network():
         def connect(self, addr, **kw):
             execd.append(("connect", addr, kw["username"], kw["key_filename"], kw["allow_agent"]))
 
+        def get_transport(self):
+            return SimpleNamespace(get_remote_server_key=lambda: _Key(offered[0] if isinstance(offered, list) else offered))
+
         def exec_command(self, cmd, timeout):
             execd.append(("exec", cmd))
             i = Stream()
@@ -723,7 +755,13 @@ def test_ssh_host_commands_without_a_network():
         def close(self):
             execd.append(("close",))
 
-    h = vp.SSHHost("203.0.113.5", "root", "/keys/k", client_factory=Client)
+    return Client
+
+
+def test_ssh_host_commands_without_a_network():
+    execd = []
+    h = vp.SSHHost("203.0.113.5", "root", "/keys/k", host_key="ssh-ed25519 AAAAPinned comment",
+                   client_factory=fake_ssh_client(execd))
     assert h.run(["glamour-loop", "client", "--spec", "/tmp/a b.json"], 10).stdout == "ok"
     assert execd[0] == ("connect", "203.0.113.5", "root", "/keys/k", False)
     assert execd[1] == ("exec", "glamour-loop client --spec '/tmp/a b.json'")
@@ -739,53 +777,59 @@ def test_ssh_host_commands_without_a_network():
     assert execd[-1] == ("close",)
 
 
-def hosts_cfg(**over):
-    c = {"server": {"address": "192.0.2.1", "ssh_user": "root", "ssh_key_file": "/k"},
-         "cn": {r: {"kind": "alibaba", **{k: "x" for k in vp.AlibabaVantage.REQUIRED}} for r in ("primary", "confirm")},
-         "ru": {"primary": {"kind": "standing", "address": "198.51.100.20", "ssh_user": "u", "ssh_key_file": "/k"},
-                "confirm": {"kind": "standing", "address": "198.51.100.21", "ssh_user": "u", "ssh_key_file": "/k"}}}
-    c.update(over)
-    return c
-
-
 def test_hosts_files_carry_no_secrets_and_two_vantage_points():
     made = []
-    ssh = lambda a, u, k: made.append(a) or FakeHost(a, None, "x")  # noqa: E731
-    h = vp.load_hosts(hosts_cfg(), "cn", "/kh", ecs=FakeEcs(Clock()), ssh=ssh)
+
+    def ssh(a, u, k, host_key=None, tofu=False):
+        made.append((a, host_key))
+        return FakeHost(a, None, "x")
+
+    h = vp.load_hosts(hosts_cfg(), "cn", ecs=FakeEcs(Clock()), ssh=ssh)
     assert h.primary.provisioned and h.confirm.provisioned and h.server.address == "192.0.2.1"
-    h = vp.load_hosts(hosts_cfg(), "ru", "/kh", ssh=ssh)
+    assert made[0] == ("192.0.2.1", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKey")
+    h = vp.load_hosts(hosts_cfg(), "ru", ssh=ssh)
     assert not h.primary.provisioned and h.primary.host.address == "198.51.100.20"
+    assert all(k for _, k in made)
+    # A pinned host key is required for the server and a standing machine.
+    nokey = hosts_cfg()
+    del nokey["server"]["host_key"]
+    with pytest.raises(ValueError, match="server.host_key"):
+        vp.load_hosts(nokey, "ru", ssh=ssh)
+    nokey = hosts_cfg()
+    del nokey["ru"]["primary"]["host_key"]
+    with pytest.raises(ValueError, match="ru.primary.host_key"):
+        vp.load_hosts(nokey, "ru", ssh=ssh)
     bad = hosts_cfg()
     bad["cn"]["primary"]["access_key_secret"] = "x"
     with pytest.raises(vp.Refused, match="secret"):
-        vp.load_hosts(bad, "cn", "/kh", ecs=FakeEcs(Clock()), ssh=ssh)
+        vp.load_hosts(bad, "cn", ecs=FakeEcs(Clock()), ssh=ssh)
     with pytest.raises(vp.Refused, match="secret"):
         vp.load_hosts(hosts_cfg(server={"address": "a", "ssh_user": "u", "ssh_key_file": "k", "password": "p"}),
-                      "cn", "/kh", ssh=ssh)
+                      "cn", ssh=ssh)
     # Russia starts on one standing machine; China must name both.
     one = hosts_cfg()
     del one["ru"]["confirm"]
-    h = vp.load_hosts(one, "ru", "/kh", ssh=ssh)
+    h = vp.load_hosts(one, "ru", ssh=ssh)
     assert h.confirm is None and h.primary.name == "ru-primary"
     one = hosts_cfg()
     del one["cn"]["confirm"]
     with pytest.raises(ValueError, match="second vantage point"):
-        vp.load_hosts(one, "cn", "/kh", ecs=FakeEcs(Clock()), ssh=ssh)
+        vp.load_hosts(one, "cn", ecs=FakeEcs(Clock()), ssh=ssh)
     same = hosts_cfg()
     same["ru"]["confirm"]["address"] = "198.51.100.20"
     with pytest.raises(ValueError, match="second machine"):
-        vp.load_hosts(same, "ru", "/kh", ssh=ssh)
+        vp.load_hosts(same, "ru", ssh=ssh)
     ali = hosts_cfg()
     ali["ru"]["primary"] = ali["cn"]["primary"]
     with pytest.raises(vp.Refused, match="China"):
-        vp.load_hosts(ali, "ru", "/kh", ssh=ssh)
+        vp.load_hosts(ali, "ru", ssh=ssh)
 
 
 def test_the_example_hosts_file_loads():
     with open(os.path.join(HERE, "live-hosts.example.yaml")) as f:
         cfg = yaml.safe_load(f)
     for country in ("cn", "ru"):
-        vp.load_hosts(cfg, country, "/kh", ecs=FakeEcs(Clock()), ssh=lambda a, u, k: FakeHost(a, None, "x"))
+        vp.load_hosts(cfg, country, ecs=FakeEcs(Clock()), ssh=lambda a, u, k, host_key=None, tofu=False: FakeHost(a, None, "x"))
 
 
 # The daemon.
@@ -1003,14 +1047,14 @@ def test_no_run_is_dispatched_past_its_reservation(tmp_path):
 
 
 def test_the_hard_stop_counts_the_time_live_instances_take_to_release(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.0))
+    t = make(tmp_path, approval=(1000, 3.0))
     t.c.evaluate(CANDIDATE, "h")
     for h in t.c.held.values():
         h.busy = 1
-    # Lifetimes at 0.98 of the limit: two instances' 60 s releases more
-    # than make up the rest.
-    t.clock.t += (0.98 - t.c.budget.vps_hours(t.clock())) * 3600 / 2
-    assert t.c.budget.vps_hours(t.clock()) < 1.0
+    used = t.c.budget.vps_hours()
+    # A limit above the lifetimes, but not above them plus two 60 s releases.
+    co.approve(t.run_dir, 1000, used + 100 / 3600, "operator")
+    assert t.c.budget.vps_hours() < t.c.budget.limit()["vps_hours"]
     t.c.tick()
     assert t.ecs.instances == {} and "VPS-hours" in t.c.stopped
 
@@ -1051,7 +1095,7 @@ def test_the_report_names_unconfirmed_results(tmp_path):
     r.note_result("b", {"success_rate": 1.0, "confirmed": True, "elite": True})
     r.note_result("c", {"success_rate": 0.0})
     rep = r.report()
-    assert rep["unconfirmed"] == ["a"] and rep["elites"] == ["b"] and rep["in_country"] == 3
+    assert rep["unconfirmed"] == ["a"] and rep["promotable"] == ["b"] and rep["in_country"] == 3
 
 
 def test_the_evaluator_marks_an_unconfirmed_result(live_run, tmp_path):
@@ -1082,3 +1126,454 @@ def test_a_void_confirmation_voids_the_spec(tmp_path):
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and out["void"].startswith("confirmation at cn-confirm")
     assert "success_rate" not in out and out["primary"]["success_rate"] == 1.0
+
+
+def test_alibaba_auto_release_floor_and_token(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=0)
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: FakeHost(ip, None, "v"), clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(ValueError, match="auto-release"):
+        v.acquire({}, datetime.fromtimestamp(clock() + 30 * 60, timezone.utc))
+    assert ecs.calls == []
+    at = datetime.fromtimestamp(clock() + 3600, timezone.utc)
+    lease = v.acquire({"k": "v"}, at, token="tok-1")
+    i = ecs.instances[lease.instance_id]
+    assert i["auto"] == at.strftime("%Y-%m-%dT%H:%M:%SZ") and i["token"] == "tok-1"
+    assert i["tags"][vp.TAG_TOKEN] == "tok-1"
+    v.release(lease)
+    assert lease.instance_id not in ecs.instances and lease.host.closed == 1
+
+
+def test_ssh_pins_host_keys():
+    # No pin, no connection.
+    execd = []
+    h = vp.SSHHost("203.0.113.5", "root", "/k", client_factory=fake_ssh_client(execd))
+    with pytest.raises(vp.RemoteError, match="no pinned host key"):
+        h.run(["true"], 5)
+    assert execd == []
+    # A pin the server doesn't match is refused.
+    h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAOther",
+                   client_factory=fake_ssh_client(execd))
+    with pytest.raises(vp.RemoteError, match="mismatch"):
+        h.run(["true"], 5)
+    assert not any(e[0] == "exec" for e in execd)
+    # First use, for a fresh instance only: the key seen is pinned, and a
+    # different key later is refused.
+    offered = ["ssh-ed25519 AAAAFirst"]
+    h = vp.SSHHost("203.0.113.6", "root", "/k", tofu=True, client_factory=fake_ssh_client([], offered))
+    assert h.run(["true"], 5).code == 0 and h.host_key == "ssh-ed25519 AAAAFirst" and not h.tofu
+    h.close()
+    offered[0] = "ssh-ed25519 AAAASwapped"
+    with pytest.raises(vp.RemoteError, match="mismatch"):
+        h.run(["true"], 5)
+    with pytest.raises(ValueError):
+        vp.norm_key("not a key")
+
+
+def test_alibaba_pins_the_console_host_key_else_first_use(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    later = datetime.fromtimestamp(clock() + 7200, timezone.utc)
+    made = []
+
+    def host(ip, key, tofu):
+        made.append((key, tofu))
+        h = FakeHost(ip, None, "v")
+        h.host_key = key or "ssh-ed25519 AAAAFirstSeen"
+        return h
+
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    v = vp.AlibabaVantage("cn-primary", cfg, FakeEcs(clock, polls=0), host, provision_timeout_s=60, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    lease = v.acquire({}, later)
+    assert made == [("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIConsoleKey", False)]
+    assert lease.host_key_source == "console"
+    # No key on the console: first use, only after half the deadline.
+    made.clear()
+    v.api = FakeEcs(clock, polls=0, console="booting\n")
+    start = clock()
+    lease = v.acquire({}, later)
+    assert made == [(None, True)] and lease.host_key_source == "first use" and clock() - start >= 30
+    assert lease.host_key == "ssh-ed25519 AAAAFirstSeen"
+
+
+def hosts_cfg(**over):
+    k = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKey"
+    c = {"server": {"address": "192.0.2.1", "ssh_user": "root", "ssh_key_file": "/k", "host_key": k},
+         "cn": {r: {"kind": "alibaba", **{k: "x" for k in vp.AlibabaVantage.REQUIRED}} for r in ("primary", "confirm")},
+         "ru": {"primary": {"kind": "standing", "address": "198.51.100.20", "ssh_user": "u", "ssh_key_file": "/k",
+                            "host_key": k},
+                "confirm": {"kind": "standing", "address": "198.51.100.21", "ssh_user": "u", "ssh_key_file": "/k",
+                            "host_key": k}}}
+    c.update(over)
+    return c
+
+
+# Cost safety (review findings).
+
+class DeadSSH(FakeHost):
+    def run(self, argv, timeout):
+        raise vp.RemoteError("connection refused")
+
+
+def broken_ssh(t):
+    """Makes every vantage host t provisions refuse SSH."""
+    for v in t.c.vps.values():
+        v.host_factory = lambda ip, key, tofu: DeadSSH(ip, None, "v")
+
+
+def test_the_ledger_entry_is_written_before_runinstances(tmp_path):
+    seen = []
+    t = make(tmp_path)
+
+    def on_run(iid):
+        led = json.load(open(os.path.join(t.run_dir, "live", "ledger.json")))
+        token = t.ecs.instances[iid]["token"]
+        seen.append(led["instances"].get(token))
+
+    t.ecs.on_run = on_run
+    t.c.evaluate(CANDIDATE, "h")
+    assert seen and all(e is not None and e["end"] is None for e in seen)
+
+
+def test_a_failed_provision_is_charged_until_its_deletion(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    broken_ssh(t)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and t.ecs.instances == {}
+    entries = list(t.c.budget.state["instances"].values())
+    assert len(entries) == 1 and entries[0]["end"] is not None and entries[0]["instance_id"] == "i-1"
+    # Charged for the whole provisioning attempt, not zero.
+    assert entries[0]["charged_s"] >= 60
+
+
+def test_a_runinstances_error_is_found_by_token_deleted_and_charged(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+
+    def timeout(iid):
+        t.clock.t += 20
+        raise TimeoutError("read timed out")
+
+    t.ecs.on_run = timeout
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and t.ecs.instances == {} and ("delete", ("i-1",)) in t.ecs.calls
+    (e,) = t.c.budget.state["instances"].values()
+    assert e["instance_id"] == "i-1" and e["end"] is not None and e["charged_s"] >= 20
+
+
+def test_one_deadline_covers_both_provisioning_waits(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=50)  # running only after about 50 s
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: DeadSSH(ip, None, "v"), provision_timeout_s=60,
+                          clock=clock, sleep=clock.sleep, poll_s=1, utcnow=utc)
+    start = clock()
+    with pytest.raises(vp.ProvisionError):
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
+    assert clock() - start <= 61
+
+
+def test_broken_ssh_raises_the_ledger_until_the_limit_stops_it(tmp_path):
+    t = make(tmp_path, approval=(10 ** 6, 3.0), settings=ls(provision_timeout_s=600))
+    broken_ssh(t)
+    used, n = [], 0
+    while n < 50:
+        n += 1
+        out = t.c.evaluate(CANDIDATE, f"h{n}")
+        used.append(t.c.budget.vps_hours())
+        t.c.tick()
+        if out.get("limit_reached"):
+            break
+    assert out.get("limit_reached") and n > 1
+    assert all(b > a for a, b in zip(used, used[1:-1]))  # every attempt was charged
+    provisions = t.ecs.n
+    assert t.c.budget.vps_hours() <= 3.0
+    t.c.evaluate(CANDIDATE, "again")
+    assert t.ecs.n == provisions and t.ecs.instances == {}
+
+
+def test_the_reservation_counts_a_provision_per_try(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=2, provision_timeout_s=600))
+    c = t.c.cfg
+    batch = c.batch_s(t.c.onsets.largest("cn-primary") + c.ls.late_margin_s) + c.ls.void_wait_s
+    # Each of the three tries: its batch, and a provision with its release.
+    assert t.c._batch_hours(t.c.primary) == pytest.approx(3 * (batch + 600 + 60) / 3600)
+
+
+def test_auto_release_is_bounded_by_the_remaining_vps_hours(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    now = t.clock()
+    autos = sorted(e["auto_release"] for e in t.c.budget.state["instances"].values())
+    assert len(autos) == 2 and all(a < t.c.teardown_at - 3600 for a in autos)
+    # Every instance at its own auto-release stays within the limit.
+    worst = t.c.budget.vps_hours() + t.c.budget.committed_s(now) / 3600
+    assert worst <= 3.0
+    for i in t.ecs.instances.values():
+        assert datetime.strptime(i["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() in autos
+
+
+def test_no_provision_when_31_minutes_would_exceed_whats_left(tmp_path):
+    t = make(tmp_path, approval=(1000, 0.9))  # under 31 minutes each for two vantage points
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and "31-minute" in out["void"] and t.ecs.calls == []
+
+
+def test_an_instance_is_let_go_before_its_auto_release(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    first = min(h.auto_release for h in t.c.held.values())
+    # Within a minute of its auto-release, and recently used, so not idle.
+    t.clock.t = first - 30
+    for h in t.c.held.values():
+        h.last_used = t.clock()
+    t.c.tick()
+    assert len(t.ecs.instances) == 1
+
+
+def test_sigterm_releases_every_instance(tmp_path):
+    import signal
+    import time as _time
+
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    srv = co.Server(t.c, co.socket_path(t.run_dir), tick_s=3600)
+    old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        srv.install_signals()
+        th = threading.Thread(target=srv.serve, daemon=True)
+        th.start()
+        _time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        th.join(10)
+        assert not th.is_alive() and t.ecs.instances == {}
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        srv.server_close()
+
+
+class _Proc:
+    def __init__(self, polls=None, code=0):
+        self.polls, self.returncode, self.terminated = list(polls or []), code, False
+
+    def poll(self):
+        if self.terminated:
+            return -15
+        return self.polls.pop(0) if self.polls else None
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.terminated = True
+
+
+def _run_search(tmp_path, coordinators, search, sleep=lambda s: None, max_restarts=3):
+    calls = []
+    procs = iter(coordinators)
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: calls.append(req["op"]) or {"ok": True}):
+        code = run_search.with_coordinator(str(tmp_path), lambda: search,
+                                           popen=lambda argv: calls.append("serve") or next(procs),
+                                           call=lambda argv: calls.append(argv[-2]), sleep=sleep,
+                                           max_restarts=max_restarts)
+    return code, calls
+
+
+def test_run_search_restarts_a_dead_coordinator(tmp_path):
+    search = _Proc(polls=[None, None, None, 0])
+    dead, alive = _Proc(polls=[None, 1]), _Proc()
+    code, calls = _run_search(tmp_path, [dead, alive], search)
+    assert code == 0 and calls.count("serve") == 2 and calls[-2:] == ["sweep", "report"]
+
+
+def test_run_search_stops_the_search_when_the_coordinator_keeps_dying(tmp_path):
+    search = _Proc()
+    code, calls = _run_search(tmp_path, [_Proc(polls=[1] * 10) for _ in range(3)], search, max_restarts=1)
+    assert code == 1 and search.terminated and calls[-2:] == ["sweep", "report"]
+
+
+def test_run_search_sweeps_on_a_signal(tmp_path):
+    import signal
+
+    search = _Proc()
+    fired = []
+
+    def sleep(s):
+        if not fired:
+            fired.append(1)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as e:
+        _run_search(tmp_path, [_Proc()], search, sleep=sleep)
+    assert e.value.code == 128 + signal.SIGTERM and search.terminated
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_run_search_sweeps_after_a_signal_and_records_calls(tmp_path):
+    import signal
+
+    calls = []
+    fired = []
+
+    def sleep(s):
+        if not fired:
+            fired.append(1)
+            os.kill(os.getpid(), signal.SIGHUP)
+
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: calls.append(req["op"]) or {"ok": True}):
+        with pytest.raises(SystemExit):
+            run_search.with_coordinator(str(tmp_path), lambda: _Proc(), popen=lambda argv: _Proc(),
+                                        call=lambda argv: calls.append(argv[-2]), sleep=sleep)
+    assert calls[-3:] == ["shutdown", "sweep", "report"]
+
+
+def test_a_failed_release_is_retried_and_charged_until_gone(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    t.ecs.undeletable = set(t.ecs.instances)
+    t.clock.t += 601
+    t.c.tick()  # idle: deletion attempted, not confirmed
+    assert t.c.held == {} and len(t.c.budget.releasing_keys()) == 2
+    led = json.load(open(os.path.join(t.run_dir, "live", "ledger.json")))
+    assert sum(1 for e in led["instances"].values() if e["releasing"] and e["end"] is None) == 2
+    before = t.c.budget.vps_hours()
+    t.clock.t += 600
+    t.c.tick()
+    assert t.c.budget.vps_hours() > before and len(t.c.budget.releasing_keys()) == 2
+    assert t.c.report()["instances_releasing"]
+    # At the limit, with these included, nothing new is provisioned.
+    co.approve(t.run_dir, 1000, t.c.budget.vps_hours() + 0.01, "operator")
+    n = t.ecs.n
+    assert t.c.evaluate(CANDIDATE, "h2").get("limit_reached") and t.ecs.n == n
+    # Once deletion goes through, the charges close.
+    t.ecs.undeletable = set()
+    t.c.tick()
+    assert t.c.budget.releasing_keys() == [] and t.ecs.instances == {}
+
+
+def test_one_coordinator_per_run_and_no_sweep_beside_it(tmp_path):
+    run = str(tmp_path / "run")
+    lock = co.instance_lock(run)
+    try:
+        with pytest.raises(co.AlreadyRunning):
+            co.instance_lock(run)
+        with mock.patch.object(co, "from_snapshot", side_effect=AssertionError("must not load")):
+            assert co.main(["sweep", run]) == 1
+            assert co.main(["serve", run]) == 1
+    finally:
+        lock.close()
+    co.instance_lock(run).close()
+
+
+class TwoClocks:
+    def __init__(self):
+        self.wall, self.mono = 1_000_000.0, 50.0
+
+
+def test_lifetimes_run_on_the_monotonic_clock_and_never_shrink(tmp_path):
+    c = TwoClocks()
+    co.approve(str(tmp_path), 10, 10.0, "tester")
+    b = co.Budget(str(tmp_path), clock=lambda: c.wall, mono=lambda: c.mono)
+    b.provisioning("k", "cn-primary", "r", c.wall + 3600)
+    c.mono += 600
+    c.wall -= 5000  # an NTP step backward
+    assert b.charged_s("k") == pytest.approx(600)
+    b.checkpoint()
+    # A restarted process, its monotonic clock reset, never charges less.
+    c2 = TwoClocks()
+    c2.wall = c.wall
+    b2 = co.Budget(str(tmp_path), clock=lambda: c2.wall, mono=lambda: c2.mono)
+    assert b2.charged_s("k") >= 600
+    b2.ended("k")
+    assert b2.state["instances"]["k"]["charged_s"] >= 600
+
+
+def test_idle_time_runs_on_the_monotonic_clock(tmp_path):
+    t = make(tmp_path)
+    mono = {"t": 0.0}
+    t.c.mono = lambda: mono["t"]
+    t.c.budget.mono = t.c.mono
+    t.c.evaluate(CANDIDATE, "h")
+    t.clock.t += 5000  # the wall clock jumps; the monotonic one doesn't
+    t.c.tick()
+    assert len(t.ecs.instances) == 2
+    mono["t"] += 601
+    t.c.tick()
+    assert t.ecs.instances == {}
+
+
+def test_the_socket_is_private(tmp_path, monkeypatch):
+    short = tmp_path / "r"
+    monkeypatch.setattr(co, "MAX_SOCKET_PATH", 1000)
+    assert co.socket_path(str(short)) == os.path.join(str(short), "live", "coordinator.sock")
+    # A run directory too long for a Unix socket path: the user's own 0700
+    # directory instead.
+    monkeypatch.setattr(co, "MAX_SOCKET_PATH", 10)
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: str(tmp_path))
+    p = co.socket_path(str(short))
+    d = os.path.dirname(p)
+    assert d == os.path.join(str(tmp_path), f"qg-{os.getuid()}") and os.stat(d).st_mode & 0o777 == 0o700
+    os.chmod(d, 0o755)
+    with pytest.raises(RuntimeError, match="0700"):
+        co.socket_path(str(short))
+
+
+def test_the_socket_is_0600_and_checks_its_peer(tmp_path, monkeypatch):
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: "/tmp")
+    t = make(tmp_path)
+    path = co.socket_path(t.run_dir)
+    srv = co.Server(t.c, path, tick_s=3600)
+    th = threading.Thread(target=srv.serve, daemon=True)
+    th.start()
+    try:
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        uids = []
+        real = co.peer_uid
+        monkeypatch.setattr(co, "peer_uid", lambda s: uids.append(real(s)) or uids[-1])
+        assert co.Client(path).call({"op": "ping"}, 5) == {"ok": True}
+        assert uids == [os.getuid()] or uids == [None]
+        monkeypatch.setattr(co, "peer_uid", lambda s: os.getuid() + 1)
+        assert "refused" in co.Client(path).call({"op": "ping"}, 5)["void"]
+    finally:
+        srv.shutdown()
+        th.join(10)
+        srv.server_close()
+
+
+def test_an_unconfirmed_result_scores_half_and_isnt_promotable(live_run, tmp_path):
+    base = {"success_rate": 1.0, "primary": {"vantage": "ru-primary"}}
+    un = {**base, "confirm": None, "confirmed": False, "unconfirmed": True, "elite": False}
+    r_un, _ = run_live(live_run, tmp_path, lambda n: {"passed": True, "success_rate": 1.0}, un)
+    ok = {**base, "confirm": {"vantage": "ru-confirm"}, "confirmed": True, "unconfirmed": False, "elite": True}
+    r_ok, _ = run_live(live_run, tmp_path, lambda n: {"passed": True, "success_rate": 1.0}, ok)
+    assert r_un.metrics["success_rate"] == r_ok.metrics["success_rate"] == 1.0
+    assert r_un.metrics["combined_score"] == pytest.approx(r_ok.metrics["combined_score"] * 0.5, abs=0.06)
+    assert r_ok.metrics["combined_score"] > r_un.metrics["combined_score"]
+    rec = live.Records(str(tmp_path / "rec"))
+    rec.note_result("u", {"success_rate": 1.0, "elite": True, "confirmed": False, "unconfirmed": True})
+    rec.note_result("c", {"success_rate": 1.0, "elite": True, "confirmed": True})
+    assert rec.report()["promotable"] == ["c"]
+
+
+def test_a_run_stopped_mid_evaluation_provisions_nothing_more(tmp_path):
+    t = make(tmp_path)
+    policy = t.world.policy
+
+    def stop_during_the_candidate(spec):
+        if spec == CANDIDATE and t.c.stopped is None:
+            t.c.shutdown("stopped by its operator")
+        return policy(spec)
+
+    t.world.policy = stop_during_the_candidate
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and "confirmation" in out["void"]
+    assert t.ecs.n == 1 and t.ecs.instances == {}

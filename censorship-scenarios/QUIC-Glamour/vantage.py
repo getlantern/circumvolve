@@ -13,8 +13,9 @@ so the coordinator is tested with fakes:
   instance carrying a set of tags, for instances a crashed coordinator
   left behind.
   - AlibabaVantage, for China: an ECS instance provisioned for each lease,
-    with tags and an auto-release time at the run's teardown deadline, and
-    released after it, through EcsApi. AlibabaEcsApi implements EcsApi on
+    with tags, an idempotency token and a provider-side auto-release time
+    the coordinator bounds by the run's remaining VPS-hours, and deleted
+    after it, through EcsApi. AlibabaEcsApi implements EcsApi on
     the Alibaba Cloud SDK; tests use a fake, and nothing here runs without
     credentials the SDK finds on its own (its default credential chain).
   - StandingVantage, for Russia: a machine we already have. It is never
@@ -23,8 +24,8 @@ so the coordinator is tested with fakes:
 
 The hosts file (live-hosts.yaml, outside the repository) names the test
 server and each country's primary and confirmation vantage points by
-address, SSH user and key path. It holds no secret: a key that looks like
-one (a password, a secret, an access key) is refused.
+address, SSH user, key path and pinned host key. It holds no secret: a
+key that looks like one (a password, a secret, an access key) is refused.
 """
 
 import json
@@ -95,41 +96,68 @@ class RemoteHost(ABC):
         pass
 
 
+def norm_key(line: str) -> str:
+    """A host key as "type base64", whatever follows it on its line."""
+    parts = (line or "").split()
+    if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-")):
+        raise ValueError(f"not an SSH host key: {line!r}")
+    return f"{parts[0]} {parts[1]}"
+
+
 class SSHHost(RemoteHost):
-    """A RemoteHost over SSH (paramiko). The private key is a file the
-    hosts file names; host keys go to known_hosts, a file of the run's
-    own, accepting a new host's key on first use, since a fresh instance's
-    key can't be known before it exists."""
+    """A RemoteHost over SSH (paramiko), with the server's host key pinned:
+    the hosts file gives it for a standing machine and the test server,
+    and a freshly provisioned instance's comes from its console output
+    (AlibabaVantage). Without a pinned key it refuses to connect, unless
+    tofu is set, which only an instance this run just created gets: then
+    the first key seen is pinned for the instance's lifetime. Either way the
+    key the server presents is checked against the pin after connecting,
+    and paramiko itself rejects an unknown key (RejectPolicy)."""
 
     def __init__(self, address: str, user: str, key_file: str, port: int = 22,
-                 known_hosts: Optional[str] = None, connect_timeout: float = 15.0,
+                 host_key: Optional[str] = None, tofu: bool = False, connect_timeout: float = 15.0,
                  client_factory: Optional[Callable[[], object]] = None):
         self.address, self.user, self.port = address, user, port
         self.key_file = os.path.expanduser(key_file)
-        self.known_hosts, self.connect_timeout = known_hosts, connect_timeout
+        self.host_key = norm_key(host_key) if host_key else None
+        self.tofu, self.connect_timeout = tofu, connect_timeout
         self._factory = client_factory
         self._client = None
+
+    def _paramiko_client(self):
+        import paramiko
+
+        c = paramiko.SSHClient()
+        name = self.address if self.port == 22 else f"[{self.address}]:{self.port}"
+        if self.host_key:
+            entry = paramiko.hostkeys.HostKeyEntry.from_line(f"{name} {self.host_key}")
+            c.get_host_keys().add(name, entry.key.get_name(), entry.key)
+            c.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:
+            # tofu only: the key is checked and pinned below.
+            c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        return c
 
     def _connect(self):
         if self._client is not None:
             return self._client
-        if self._factory is None:
-            import paramiko
-
-            c = paramiko.SSHClient()
-            if self.known_hosts and os.path.exists(self.known_hosts):
-                c.load_host_keys(self.known_hosts)
-            c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        else:
-            c = self._factory()
+        if not self.host_key and not self.tofu:
+            raise RemoteError(f"ssh {self.address}: no pinned host key; the hosts file must give host_key")
+        c = self._factory() if self._factory else self._paramiko_client()
         try:
             c.connect(self.address, port=self.port, username=self.user, key_filename=self.key_file,
                       timeout=self.connect_timeout, allow_agent=False, look_for_keys=False)
+            k = c.get_transport().get_remote_server_key()
+            got = f"{k.get_name()} {k.get_base64()}"
         except Exception as e:
+            c.close()
             raise RemoteError(f"ssh {self.user}@{self.address}: {e}") from e
-        if self.known_hosts and self._factory is None:
-            os.makedirs(os.path.dirname(self.known_hosts) or ".", exist_ok=True)
-            c.save_host_keys(self.known_hosts)
+        if self.host_key and got != self.host_key:
+            c.close()
+            raise RemoteError(f"ssh {self.address}: host key mismatch: pinned {self.host_key[:40]}..., "
+                              f"offered {got[:40]}...")
+        if not self.host_key:
+            self.host_key, self.tofu = got, False  # pinned for the instance's lifetime
         self._client = c
         return c
 
@@ -191,6 +219,18 @@ class Lease:
     instance_id: Optional[str]  # None for a standing machine
     region: str = ""
     provisioned: bool = False  # it costs VPS-hours while it exists
+    host_key: str = ""
+    host_key_source: str = ""  # "pinned", "console" or "first use"
+
+
+class ProvisionError(RemoteError):
+    """A provision failed. instance_ids names what it created, and deleted
+    says whether their deletion was confirmed: an instance not confirmed
+    gone keeps costing, and the coordinator keeps trying to delete it."""
+
+    def __init__(self, msg: str, instance_ids: List[str], deleted: bool):
+        super().__init__(msg)
+        self.instance_ids, self.deleted = instance_ids, deleted
 
 
 class VantagePoint(ABC):
@@ -200,15 +240,23 @@ class VantagePoint(ABC):
     provisioned: bool = False
 
     @abstractmethod
-    def acquire(self, tags: Dict[str, str], release_by: datetime) -> Lease:
+    def acquire(self, tags: Dict[str, str], release_by: datetime, token: str = "",
+                created: Callable[[str], None] = lambda iid: None) -> Lease:
         """A host to run a batch from. A provisioned vantage point creates
-        an instance carrying tags, set to be released by the provider at
-        release_by at the latest, and waits for it to take commands; on any
-        failure it releases what it created before raising RemoteError."""
+        an instance carrying tags, with token as RunInstances' idempotency
+        key, set to be released by the provider at release_by, calls
+        created(id) as soon as it has the instance's ID, and waits for it
+        to take commands within one deadline; on any failure it deletes
+        what it created and raises ProvisionError."""
 
     @abstractmethod
     def release(self, lease: Lease) -> None:
-        """Gives the host back; a provisioned instance is deleted."""
+        """Gives the host back; a provisioned instance is deleted, and
+        RemoteError raised unless its deletion is confirmed."""
+
+    def delete_ids(self, ids: List[str]) -> bool:
+        """Deletes instances by ID; whether they're confirmed gone."""
+        return True
 
     def sweep(self, tags: Dict[str, str]) -> List["Instance"]:
         """Releases every instance carrying all of tags, and returns them.
@@ -225,11 +273,12 @@ class StandingVantage(VantagePoint):
     def __init__(self, name: str, country: str, host: RemoteHost):
         self.name, self.country, self.host = name, country, host
 
-    def acquire(self, tags, release_by) -> Lease:
+    def acquire(self, tags, release_by, token="", created=lambda iid: None) -> Lease:
         r = self.host.run(["true"], 30)
         if r.code != 0:
             raise RemoteError(f"{self.name}: the standing host {self.host.address} doesn't take commands")
-        return Lease(self.name, self.host, None)
+        return Lease(self.name, self.host, None, host_key=getattr(self.host, "host_key", "") or "",
+                     host_key_source="pinned")
 
     def release(self, lease: Lease) -> None:
         lease.host.close()
@@ -245,11 +294,13 @@ class Instance(NamedTuple):
 
 
 class EcsApi(ABC):
-    """The three Alibaba Cloud ECS calls a vantage point needs."""
+    """The Alibaba Cloud ECS calls a vantage point needs."""
 
     @abstractmethod
-    def run_instance(self, region: str, params: dict, tags: Dict[str, str], auto_release: str, name: str) -> str:
-        """RunInstances for one pay-as-you-go instance; returns its ID."""
+    def run_instance(self, region: str, params: dict, tags: Dict[str, str], auto_release: str, name: str,
+                     client_token: str) -> str:
+        """RunInstances for one pay-as-you-go instance, idempotent under
+        client_token; returns its ID."""
 
     @abstractmethod
     def describe(self, region: str, ids: Optional[List[str]] = None,
@@ -260,33 +311,60 @@ class EcsApi(ABC):
     def delete(self, region: str, ids: List[str]) -> None:
         """DeleteInstances, forced, so a running instance goes too."""
 
+    def console_output(self, region: str, instance_id: str) -> str:
+        """GetInstanceConsoleOutput, decoded; "" when there is none yet."""
+        return ""
+
 
 # Alibaba Cloud refuses an auto-release time sooner than half an hour
 # ahead.
 MIN_AUTO_RELEASE = timedelta(minutes=31)
+TAG_TOKEN = "circumvolve-token"
+
+
+def console_host_key(text: str) -> Optional[str]:
+    """The host key cloud-init prints to the console between its SSH HOST
+    KEY KEYS markers, ed25519 first."""
+    if "-----BEGIN SSH HOST KEY KEYS-----" not in text:
+        return None
+    block = text.split("-----BEGIN SSH HOST KEY KEYS-----", 1)[1].split("-----END SSH HOST KEY KEYS-----", 1)[0]
+    keys = []
+    for line in block.splitlines():
+        try:
+            keys.append(norm_key(line))
+        except ValueError:
+            continue
+    keys.sort(key=lambda k: not k.startswith("ssh-ed25519"))
+    return keys[0] if keys else None
 
 
 class AlibabaVantage(VantagePoint):
     """An Alibaba Cloud ECS instance per lease (China, §19.10): a fresh IP
-    each time, in the region the hosts file names. Each lease's instance
-    carries the run's tags and an auto-release time at the run's teardown
-    deadline, so the provider releases it even if every coordinator is
-    gone."""
+    each time, in the region the hosts file names. Each instance carries
+    the run's tags and its RunInstances token as a tag, and an auto-release
+    time the coordinator sets from the run's remaining VPS-hours, so the
+    provider releases it even if every coordinator is gone. Its SSH host key
+    comes from its console output; only if that never shows one within the
+    first half of the provisioning deadline is the first key seen pinned,
+    for this instance the run just created."""
 
     provisioned = True
     REQUIRED = ("region", "image_id", "instance_type", "security_group_id", "vswitch_id", "key_pair_name",
                 "ssh_user", "ssh_key_file")
 
-    def __init__(self, name: str, cfg: dict, api: EcsApi, host_factory: Callable[[str], RemoteHost],
+    def __init__(self, name: str, cfg: dict, api: EcsApi,
+                 host_factory: Callable[[str, Optional[str], bool], RemoteHost],
                  country: str = "cn", provision_timeout_s: float = 600.0, poll_s: float = 5.0,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 utcnow: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         missing = [k for k in self.REQUIRED if not cfg.get(k)]
         if missing:
             raise ValueError(f"vantage point {name}: missing {', '.join(missing)}")
         self.name, self.country, self.cfg, self.api = name, country, cfg, api
         self.region = cfg["region"]
         self.host_factory = host_factory
-        self.timeout, self.poll_s, self.clock, self.sleep = provision_timeout_s, poll_s, clock, sleep
+        self.timeout, self.poll_s, self.clock, self.sleep, self.utcnow = \
+            provision_timeout_s, poll_s, clock, sleep, utcnow
 
     def params(self) -> dict:
         c = self.cfg
@@ -297,61 +375,88 @@ class AlibabaVantage(VantagePoint):
             "internet_max_bandwidth_out": int(c.get("bandwidth_out_mbps", 10)),
         }
 
-    def acquire(self, tags: Dict[str, str], release_by: datetime) -> Lease:
-        at = max(release_by, datetime.now(timezone.utc) + MIN_AUTO_RELEASE)
-        auto = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def acquire(self, tags, release_by, token="", created=lambda iid: None) -> Lease:
+        if release_by < self.utcnow() + MIN_AUTO_RELEASE:
+            raise ValueError(f"{self.name}: an auto-release before {MIN_AUTO_RELEASE} from now isn't allowed")
+        auto = release_by.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        token = token or os.urandom(8).hex()
+        tags = {**tags, TAG_TOKEN: token}
         try:
-            iid = self.api.run_instance(self.region, self.params(), tags, auto, f"qg-{self.name}")
+            iid = self.api.run_instance(self.region, self.params(), tags, auto, f"qg-{self.name}", token)
         except Exception as e:
-            raise RemoteError(f"{self.name}: RunInstances: {e}") from e
-        try:
-            ip = self._wait_running(iid)
-            host = self.host_factory(ip)
-            self._wait_commands(host)
-            return Lease(self.name, host, iid, self.region, provisioned=True)
-        except BaseException as e:
+            # The call may have created the instance before failing: find
+            # it by its token's tag, and delete it.
             try:
-                self.api.delete(self.region, [iid])
-            except Exception as de:
-                raise RemoteError(f"{self.name}: {e}; and releasing {iid} failed too ({de}): the sweep must "
-                                  "catch it") from e
-            if isinstance(e, RemoteError):
-                raise
-            raise RemoteError(f"{self.name}: {e}") from e
+                found = [i.id for i in self.api.describe(self.region, tags={TAG_TOKEN: token})]
+            except Exception:
+                raise ProvisionError(f"{self.name}: RunInstances: {e}; and looking it up by token failed",
+                                     [], False) from e
+            for i in found:
+                created(i)
+            raise ProvisionError(f"{self.name}: RunInstances: {e}", found, self.delete_ids(found)) from e
+        created(iid)
+        until = self.clock() + self.timeout  # one deadline for both waits
+        try:
+            ip = self._wait_running(iid, until)
+            host, key, source = self._wait_commands(iid, ip, until)
+            return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
+                         host_key_source=source)
+        except BaseException as e:
+            raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_ids([iid])) from e
 
-    def _wait_running(self, iid: str) -> str:
-        until = self.clock() + self.timeout
+    def _wait_running(self, iid: str, until: float) -> str:
         while True:
             got = self.api.describe(self.region, ids=[iid])
             if got and got[0].status == "Running" and got[0].public_ip:
                 return got[0].public_ip
             if self.clock() >= until:
-                raise RemoteError(f"{self.name}: instance {iid} not running with a public IP after {self.timeout:.0f}s")
-            self.sleep(self.poll_s)
+                raise RemoteError(f"instance {iid} not running with a public IP within {self.timeout:.0f}s")
+            self.sleep(min(self.poll_s, max(0.0, until - self.clock())))
 
-    def _wait_commands(self, host: RemoteHost) -> None:
-        until = self.clock() + self.timeout
+    def _wait_commands(self, iid: str, ip: str, until: float):
+        tofu_after = until - self.timeout / 2
+        host, source = None, ""
         while True:
-            try:
-                if host.run(["true"], 30).code == 0:
-                    return
-            except RemoteError:
-                pass
+            if host is None:
+                try:
+                    key = console_host_key(self.api.console_output(self.region, iid))
+                except Exception:
+                    key = None
+                if key:
+                    host, source = self.host_factory(ip, key, False), "console"
+                elif self.clock() >= tofu_after:
+                    host, source = self.host_factory(ip, None, True), "first use"
+            if host is not None:
+                try:
+                    if host.run(["true"], 30).code == 0:
+                        return host, getattr(host, "host_key", None), source
+                except RemoteError:
+                    pass
             if self.clock() >= until:
-                raise RemoteError(f"{self.name}: {host.address} took no SSH command within {self.timeout:.0f}s")
-            self.sleep(self.poll_s)
+                raise RemoteError(f"{ip} took no SSH command within {self.timeout:.0f}s")
+            self.sleep(min(self.poll_s, max(0.0, until - self.clock())))
+
+    def delete_ids(self, ids: List[str]) -> bool:
+        if not ids:
+            return True
+        try:
+            present = [i.id for i in self.api.describe(self.region, ids=list(ids))]
+            if present:
+                self.api.delete(self.region, present)
+            return not self.api.describe(self.region, ids=list(ids))
+        except Exception as e:
+            logger.error("%s: deleting %s: %s", self.name, ids, e)
+            return False
 
     def release(self, lease: Lease) -> None:
         lease.host.close()
-        try:
-            self.api.delete(self.region, [lease.instance_id])
-        except Exception as e:
-            raise RemoteError(f"{self.name}: DeleteInstances {lease.instance_id}: {e}") from e
+        if not self.delete_ids([lease.instance_id]):
+            raise RemoteError(f"{self.name}: {lease.instance_id} isn't confirmed deleted")
 
     def sweep(self, tags: Dict[str, str]) -> List["Instance"]:
         found = self.api.describe(self.region, tags=tags)
         if found:
-            self.api.delete(self.region, [i.id for i in found])
+            self.delete_ids([i.id for i in found])
         return found
 
 
@@ -387,11 +492,11 @@ class AlibabaEcsApi(EcsApi):
                                                       endpoint=f"ecs.{region}.aliyuncs.com"))
         return self._clients[region]
 
-    def run_instance(self, region, params, tags, auto_release, name) -> str:
+    def run_instance(self, region, params, tags, auto_release, name, client_token) -> str:
         m = self._modules().models
         req = m.RunInstancesRequest(
             region_id=region, amount=1, instance_charge_type="PostPaid", internet_charge_type="PayByTraffic",
-            auto_release_time=auto_release, instance_name=name,
+            auto_release_time=auto_release, instance_name=name, client_token=client_token,
             tag=[m.RunInstancesRequestTag(key=k, value=v) for k, v in sorted(tags.items())],
             **params,
         )
@@ -419,6 +524,15 @@ class AlibabaEcsApi(EcsApi):
             if page * 100 >= (body.total_count or 0):
                 return out
             page += 1
+
+    def console_output(self, region, instance_id) -> str:
+        import base64
+
+        m = self._modules().models
+        body = self._client(region).get_instance_console_output(
+            m.GetInstanceConsoleOutputRequest(region_id=region, instance_id=instance_id)).body
+        out = getattr(body, "console_output", "") or ""
+        return base64.b64decode(out).decode("utf-8", "replace") if out else ""
 
     def delete(self, region, ids) -> None:
         if not ids:
@@ -458,24 +572,35 @@ class Hosts:
 CONFIRM_REQUIRED = ("cn",)
 
 
-def load_hosts(cfg: dict, country: str, known_hosts: str, provision_timeout_s: float = 600.0,
-               ecs: Optional[EcsApi] = None,
-               ssh: Optional[Callable[[str, str, str], RemoteHost]] = None) -> Hosts:
+def load_hosts(cfg: dict, country: str, provision_timeout_s: float = 600.0, ecs: Optional[EcsApi] = None,
+               ssh: Optional[Callable[..., RemoteHost]] = None) -> Hosts:
     """The test server and the country's vantage points from a hosts file's
     contents: a primary, and a confirmation vantage point where there is
     one. Russia starts on one standing machine (§19.8, §19.10), and its
     results stay unconfirmed until a second at another ISP is configured;
-    China provisions both per run, so it must name both. Refuses Iran, and
+    China provisions both per run, so it must name both. The test server
+    and a standing machine need a pinned host_key. Refuses Iran, and
     anything that looks like a secret."""
     _no_secrets(cfg)
     if country == "ir":
         raise Refused("Iran has no vantage point yet (§19.10): it comes later")
-    ssh = ssh or (lambda addr, user, key: SSHHost(addr, user, key, known_hosts=known_hosts))
+    ssh = ssh or (lambda addr, user, key, host_key=None, tofu=False:
+                  SSHHost(addr, user, key, host_key=host_key, tofu=tofu))
+
+    def pinned(where, d):
+        if not d.get("host_key"):
+            raise ValueError(f"hosts file: {where}.host_key is required: its SSH host key, pinned "
+                             "(ssh-keyscan it over a trusted path)")
+        try:
+            return norm_key(d["host_key"])
+        except ValueError as e:
+            raise ValueError(f"hosts file: {where}.host_key: {e}") from e
+
     srv = cfg.get("server") or {}
     for k in ("address", "ssh_user", "ssh_key_file"):
         if not srv.get(k):
             raise ValueError(f"hosts file: server.{k} is required")
-    server = ssh(srv["address"], srv["ssh_user"], srv["ssh_key_file"])
+    server = ssh(srv["address"], srv["ssh_user"], srv["ssh_key_file"], pinned("server", srv))
     vps = cfg.get(country) or {}
     out = {}
     for role in ("primary", "confirm"):
@@ -492,13 +617,14 @@ def load_hosts(cfg: dict, country: str, known_hosts: str, provision_timeout_s: f
             if country != "cn":
                 raise Refused(f"{name}: Alibaba Cloud instances are China's vantage points")
             out[role] = AlibabaVantage(name, v, ecs or AlibabaEcsApi(),
-                                       lambda ip, v=v: ssh(ip, v["ssh_user"], v["ssh_key_file"]),
+                                       lambda ip, key, tofu, v=v: ssh(ip, v["ssh_user"], v["ssh_key_file"], key, tofu),
                                        country=country, provision_timeout_s=provision_timeout_s)
         elif kind == "standing":
             for k in ("address", "ssh_user", "ssh_key_file"):
                 if not v.get(k):
                     raise ValueError(f"hosts file: {country}.{role}.{k} is required")
-            out[role] = StandingVantage(name, country, ssh(v["address"], v["ssh_user"], v["ssh_key_file"]))
+            out[role] = StandingVantage(name, country, ssh(v["address"], v["ssh_user"], v["ssh_key_file"],
+                                                           pinned(f"{country}.{role}", v)))
         else:
             raise ValueError(f"hosts file: {country}.{role}.kind must be alibaba or standing, not {kind!r}")
     c = out["confirm"]
