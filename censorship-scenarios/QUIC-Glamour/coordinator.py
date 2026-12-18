@@ -214,18 +214,57 @@ def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str 
            "note": note}
     path = approvals_path(run_dir)
     with _flock(path):
+        current_approval(run_dir)  # refuses to append to a file that doesn't parse
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        live.fsync_dir(os.path.dirname(path))
     return rec
 
 
+class StateCorrupt(Exception):
+    """A state file the budget depends on exists and doesn't parse: the
+    coordinator refuses to start rather than reset the budget."""
+
+
 def current_approval(run_dir: str) -> Optional[dict]:
+    path = approvals_path(run_dir)
     try:
-        with open(approvals_path(run_dir), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             lines = [l for l in f if l.strip()]
-    except OSError:
+    except FileNotFoundError:
         return None
-    return json.loads(lines[-1]) if lines else None
+    try:
+        recs = [json.loads(l) for l in lines]
+        for r in recs:
+            if not (isinstance(r, dict) and isinstance(r.get("runs"), int) and isinstance(r.get("vps_hours"), (int, float))):
+                raise ValueError(f"not an approval: {r!r}")
+    except ValueError as e:
+        raise StateCorrupt(f"{path} doesn't parse ({e}); fix or restore it: the run's limit comes from it") from e
+    return recs[-1] if recs else None
+
+
+def _read_state(path: str) -> Optional[dict]:
+    """A state file's JSON, None when it doesn't exist; StateCorrupt when
+    it exists and doesn't parse."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    try:
+        got = json.loads(text)
+        if not isinstance(got, dict) or not isinstance(got.get("instances"), dict):
+            raise ValueError("not a ledger")
+        return got
+    except ValueError as e:
+        raise StateCorrupt(f"{path} doesn't parse ({e}); fix or restore it rather than reset the run's charges") from e
+
+
+# Charged beyond each instance's auto-release: Alibaba may round the time
+# or release a little late.
+CHARGE_MARGIN_S = 120.0
 
 
 class Budget:
@@ -250,8 +289,9 @@ class Budget:
         self.run_dir, self.clock, self.mono = run_dir, clock, mono
         self.path = os.path.join(run_dir, "live", "ledger.json")
         self._lock = threading.RLock()
-        self.state = _read(self.path, None) or {
+        self.state = _read_state(self.path) or {
             "runs_used": 0, "instances": {}, "limit_reached": [], "teardown_at": None, "stops": []}
+        self.limit()  # refuses an approvals file that doesn't parse
         self.reserved = 0  # never persisted: a restart holds no reservation
         # Monotonic time each entry this process charged was opened at, for
         # a refund that a wall-clock step can't shrink.
@@ -308,37 +348,48 @@ class Budget:
             self.reserved -= r.runs
             r.runs = 0
 
-    def charge(self, key: str, vantage: str, region: str, auto_release: float, tags: Dict[str, str]) -> None:
-        """Charges an instance's full window, now to auto_release, before
-        its RunInstances call, persisted with what it takes to ask the same
-        call again under its token. LimitReached when it doesn't fit."""
+    def charge(self, key: str, vantage: str, region: str, auto_release: float, tags: Dict[str, str],
+               provider_now: Optional[float] = None, account: Optional[str] = None) -> None:
+        """Charges an instance's full window before its RunInstances call:
+        from now to auto_release, plus CHARGE_MARGIN_S for a provider that
+        rounds or releases late, with now the earlier of the local clock
+        and the provider's (provider_now), since AutoReleaseTime is
+        absolute. Persisted with what it takes to ask the same call again
+        under its token, and the account it is charged under.
+        LimitReached when it doesn't fit."""
         with self._lock:
             now = self.clock()
-            window = auto_release - now
+            start = min(now, provider_now) if provider_now is not None else now
+            window = auto_release - start + CHARGE_MARGIN_S
             if window > self.left_s():
                 raise LimitReached(f"an instance's {window / 3600:.2f} VPS-hours to its auto-release don't fit in the "
                                    f"{max(self.left_s(), 0) / 3600:.2f} the approval leaves")
             self.state["instances"][key] = {
                 "vantage": vantage, "region": region, "instance_id": None, "start": now, "window_s": window,
                 "refunded_s": None, "auto_release": auto_release, "tags": dict(tags), "delete_accepted": False,
-                "not_found": False, "seen": False}
+                "not_found": False, "seen": False, "account": account}
             self._mono[key] = self.mono()
             self._save()
 
-    def adopt(self, key: str, vantage: str, region: str, instance_id: str, created: float, window_end: float) -> None:
+    def adopt(self, key: str, vantage: str, region: str, instance_id: str, created: float, window_end: float,
+              unbounded: bool = False) -> None:
         """An instance a sweep found: charged its own full window, from its
-        creation to its auto-release (window_end). An existing entry's
-        charge becomes the larger of the two, so an adoption never lowers
-        one; a refunded entry the provider still lists is open again."""
+        creation to its auto-release (window_end), plus the margin. An
+        existing entry's charge becomes the larger of the two, so an
+        adoption never lowers one; a refunded entry the provider still
+        lists is open again. unbounded marks one whose reported
+        auto-release is missing or later than its window_end."""
         with self._lock:
             e = self.state["instances"].get(key)
             if e is None:
                 self.state["instances"][key] = {
                     "vantage": vantage, "region": region, "instance_id": instance_id, "start": created,
-                    "window_s": max(0.0, window_end - created), "refunded_s": None, "auto_release": window_end,
-                    "tags": {}, "delete_accepted": False, "not_found": False, "seen": True}
+                    "window_s": max(0.0, window_end - created) + CHARGE_MARGIN_S, "refunded_s": None,
+                    "auto_release": window_end, "tags": {}, "delete_accepted": False, "not_found": False,
+                    "seen": True, "unbounded": unbounded}
             else:
-                e["window_s"] = max(self.charge_s(key), window_end - e["start"])
+                e["unbounded"] = e.get("unbounded", False) or unbounded
+                e["window_s"] = max(self.charge_s(key), window_end - e["start"] + CHARGE_MARGIN_S)
                 e["refunded_s"] = None
                 e["auto_release"] = max(e.get("auto_release") or 0.0, window_end)
                 e["instance_id"] = e.get("instance_id") or instance_id
@@ -598,9 +649,23 @@ class Coordinator:
             e = budget.state["instances"].get(key)
             if e is not None and e.get("instance_id") and e["instance_id"] != inst.id:
                 key = f"{key}/{inst.id}"
-            end = _parse_time(inst.auto_release) or budget.state.get("teardown_at") or now
+            # Its reported auto-release bounds its cost, if it has one no
+            # later than the run's teardown deadline. One without, or with a
+            # later one, is charged to the teardown deadline and, as every
+            # instance a sweep finds, deleted at once.
+            teardown = budget.state.get("teardown_at") or now
+            at = _parse_time(inst.auto_release)
+            unbounded = at is None or at > teardown + vp.AUTO_RELEASE_SLACK_S
+            if unbounded:
+                logger.error("%s: %s reports auto-release %s, beyond the run's bound: deleting it", v.name, inst.id,
+                             inst.auto_release or "unset")
             budget.adopt(key, v.name, inst.region or getattr(v, "region", ""), inst.id,
-                         _parse_time(inst.created) or now, end)
+                         _parse_time(inst.created) or now, teardown if unbounded else at, unbounded)
+            if budget is self.budget and self.budget.vps_hours() > self.budget.limit()["vps_hours"]:
+                # It doesn't fit: stop now, not at the next tick.
+                with self._lock:
+                    detached = self._stop(f"an adopted instance ({inst.id}) took the run's charges past its limit")
+                self._finish(detached)
             self._resolve(key, budget)
 
     def sweep_all(self) -> dict:
@@ -664,10 +729,23 @@ class Coordinator:
         v = self._vantage_for(e)
         if v is None:
             return False
+        # Under other credentials, NotFound and an empty describe say
+        # nothing about the instance.
+        if e.get("account") and v.account() != e["account"]:
+            return False
         iid = e.get("instance_id")
         if not iid:
             if not e.get("tags") or not e.get("auto_release"):
                 return False
+            # Resending RunInstances can create a second instance if the
+            # token's idempotency record has expired: charge a second full
+            # window for it first, or don't resend.
+            resend = f"{key}/resend"
+            if resend not in budget.state["instances"]:
+                try:
+                    budget.charge(resend, e["vantage"], e["region"], e["auto_release"], {}, account=e.get("account"))
+                except LimitReached:
+                    return False
             try:
                 iid = v.recover(key, e["tags"], datetime.fromtimestamp(e["auto_release"], timezone.utc))
             except Exception as ex:
@@ -689,8 +767,11 @@ class Coordinator:
                 return False
             gone = v.confirm_gone(iid)
         e = budget.state["instances"][key]
-        trusted = e.get("delete_accepted") or (e.get("not_found") and (e.get("seen")
-                                                                     or self.clock() >= e["auto_release"]))
+        # A refund needs an accepted deletion, then the instance gone by
+        # its ID. NotFound alone counts only past its auto-release, where
+        # the refund is its whole window anyway. An empty describe alone
+        # never refunds.
+        trusted = e.get("delete_accepted") or (e.get("not_found") and self.clock() >= e["auto_release"])
         if gone is True and trusted:
             budget.refund(key)
             return True
@@ -809,7 +890,8 @@ class Coordinator:
         now = self.clock()
         held = {n for n, h in self.held.items() if not h.released}
         slots = max(1, sum(1 for n, x in self.vps.items() if x.provisioned and n not in held))
-        auto_s = min(self.teardown_at - now, self.budget.left_s() / slots, self.cfg.ls.instance_window_h * 3600)
+        auto_s = min(self.teardown_at - now, self.budget.left_s() / slots - CHARGE_MARGIN_S,
+                     self.cfg.ls.instance_window_h * 3600)
         floor = vp.MIN_AUTO_RELEASE.total_seconds()
         if auto_s < floor:
             raise LimitReached(f"{v.name} could run only {max(auto_s, 0) / 60:.0f} more minutes within the run's "
@@ -836,6 +918,9 @@ class Coordinator:
             past = v.provisioned and self.teardown_at is not None and self.clock() >= self.teardown_at
             detached = self._stop("the run's teardown deadline passed") if past else []
         self._finish(detached)
+        # Read before taking the lock: both are API calls.
+        provider_now = v.server_now() if v.provisioned else None
+        account = v.account() if v.provisioned else None
         with self._lock:
             if v.provisioned and self.stopped:
                 raise LimitReached(self.stopped)
@@ -844,7 +929,8 @@ class Coordinator:
                 release_by = self._release_by(v)
                 key = uuid.uuid4().hex
                 # Charged in full, and persisted, before RunInstances.
-                self.budget.charge(key, v.name, getattr(v, "region", ""), release_by, tags)
+                self.budget.charge(key, v.name, getattr(v, "region", ""), release_by, tags,
+                                   provider_now=provider_now, account=account)
                 with self._inflight_cv:
                     self._inflight.add(key)
         when = datetime.fromtimestamp(release_by, timezone.utc) if release_by else self.deadline_utc()

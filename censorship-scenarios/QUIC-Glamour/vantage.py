@@ -272,6 +272,14 @@ class VantagePoint(ABC):
         coordinator's rule): a just-created instance can be invisible."""
         raise NotImplementedError
 
+    def account(self) -> Optional[str]:
+        """The account the vantage point's credentials act as, or None."""
+        return None
+
+    def server_now(self) -> Optional[float]:
+        """The provider's clock now, or None when it can't be read."""
+        return None
+
     def recover(self, token: str, tags: Dict[str, str], release_by: datetime) -> str:
         """The ID RunInstances gave, or gives, under token: the same call
         again, which the provider answers idempotently with the same
@@ -334,6 +342,46 @@ class EcsApi(ABC):
     def console_output(self, region: str, instance_id: str) -> str:
         """GetInstanceConsoleOutput, decoded; "" when there is none yet."""
         return ""
+
+    def account(self) -> Optional[str]:
+        """The account the credentials act as (STS GetCallerIdentity), or
+        None when it can't be told."""
+        return None
+
+    def server_time(self, region: str) -> Optional[float]:
+        """The provider's clock, from an API response's Date header, or
+        None when no response gives one."""
+        return None
+
+
+class EcsError(Exception):
+    """An ECS API error, with its error code."""
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+
+
+# DeleteInstances' error for an ID the account has no instance under.
+NOT_FOUND_CODE = "InvalidInstanceId.NotFound"
+# How far the reported AutoReleaseTime may lag the requested one.
+AUTO_RELEASE_SLACK_S = 60.0
+
+
+def error_code(e: Exception) -> Optional[str]:
+    """An API error's code: the SDK's TeaException and EcsError carry it
+    as .code."""
+    code = getattr(e, "code", None)
+    return code if isinstance(code, str) else None
+
+
+def parse_utc(s: str) -> Optional[float]:
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 # Alibaba Cloud refuses an auto-release time sooner than half an hour
@@ -440,17 +488,24 @@ class AlibabaVantage(VantagePoint):
         created(iid)
         until = self.clock() + self.timeout  # one deadline for both waits
         try:
-            ip = self._wait_running(iid, until)
+            ip = self._wait_running(iid, until, release_by)
             host, key, source = self._wait_commands(iid, ip, until)
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
             raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid)) from e
 
-    def _wait_running(self, iid: str, until: float) -> str:
+    def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:
             got = self.api.describe(self.region, ids=[iid])
             if got and got[0].status == "Running" and got[0].public_ip:
+                # The run's whole VPS-hour bound rests on the provider
+                # releasing the instance when asked: it must report that.
+                at = parse_utc(got[0].auto_release)
+                want = release_by.timestamp()
+                if at is None or at > want + AUTO_RELEASE_SLACK_S:
+                    raise RemoteError(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
+                                      f"{auto_release_str(release_by)}: its cost isn't bounded")
                 return got[0].public_ip
             if self.clock() >= until:
                 raise RemoteError(f"instance {iid} not running with a public IP within {self.timeout:.0f}s")
@@ -489,9 +544,23 @@ class AlibabaVantage(VantagePoint):
             self.api.delete(self.region, [instance_id])
             return "accepted"
         except Exception as e:
-            if "NotFound" in str(e):
+            if error_code(e) == NOT_FOUND_CODE:
                 return "not_found"
             logger.error("%s: deleting %s: %s", self.name, instance_id, e)
+            return None
+
+    def account(self) -> Optional[str]:
+        try:
+            return self.api.account()
+        except Exception as e:
+            logger.error("%s: reading the account: %s", self.name, e)
+            return None
+
+    def server_now(self) -> Optional[float]:
+        try:
+            return self.api.server_time(self.region)
+        except Exception as e:
+            logger.error("%s: reading the provider's clock: %s", self.name, e)
             return None
 
     def confirm_gone(self, instance_id: str) -> Optional[bool]:
@@ -502,15 +571,13 @@ class AlibabaVantage(VantagePoint):
             return None
         return not any(i.id == instance_id and i.status not in GONE_STATUSES for i in got)
 
-    def delete_confirmed(self, instance_id: str, seen: bool = False) -> bool:
-        """A deletion accepted (or, for an instance seen before, NotFound),
-        then the instance's absence by its ID."""
-        d = self.delete(instance_id)
-        return (d == "accepted" or (seen and d == "not_found")) and self.confirm_gone(instance_id) is True
+    def delete_confirmed(self, instance_id: str) -> bool:
+        """A deletion accepted, then the instance's absence by its ID."""
+        return self.delete(instance_id) == "accepted" and self.confirm_gone(instance_id) is True
 
     def release(self, lease: Lease) -> None:
         lease.host.close()
-        if not self.delete_confirmed(lease.instance_id, seen=True):
+        if not self.delete_confirmed(lease.instance_id):
             raise RemoteError(f"{self.name}: {lease.instance_id} isn't confirmed deleted")
 
     def find(self, tags: Dict[str, str]) -> List["Instance"]:
@@ -590,6 +657,23 @@ class AlibabaEcsApi(EcsApi):
             m.GetInstanceConsoleOutputRequest(region_id=region, instance_id=instance_id)).body
         out = getattr(body, "console_output", "") or ""
         return base64.b64decode(out).decode("utf-8", "replace") if out else ""
+
+    def account(self) -> Optional[str]:
+        if not hasattr(self, "_account"):
+            from alibabacloud_sts20150401.client import Client as StsClient
+
+            s = self._modules()
+            sts = StsClient(s.Config(credential=s.Credential(), endpoint="sts.aliyuncs.com"))
+            self._account = str(sts.get_caller_identity().body.account_id)
+        return self._account
+
+    def server_time(self, region) -> Optional[float]:
+        from email.utils import parsedate_to_datetime
+
+        m = self._modules().models
+        resp = self._client(region).describe_instances(m.DescribeInstancesRequest(region_id=region, page_size=1))
+        date = {k.lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()}.get("date")
+        return parsedate_to_datetime(date).timestamp() if date else None
 
     def delete(self, region, ids) -> None:
         if not ids:
