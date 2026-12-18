@@ -129,18 +129,19 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
         until = time.monotonic() + wait_s
         while True:
             try:
-                client.call({"op": "ping"}, 5)
-                return proc
-            except OSError:
-                if proc.poll() is not None or time.monotonic() >= until:
-                    raise SystemExit("the live coordinator didn't start")
-                sleep(0.5)
+                if client.call({"op": "ping"}, 5).get("ok") is True:
+                    return proc
+            except (OSError, ValueError):
+                pass  # not listening yet, or it closed without a whole reply
+            if proc.poll() is not None or time.monotonic() >= until:
+                raise SystemExit("the live coordinator didn't start")
+            sleep(0.5)
 
     def on_signal(signum, frame):
         raise SystemExit(128 + signum)
 
     old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    search = None
+    search, code, cleanup = None, None, []
     try:
         start()
         search = start_search()
@@ -152,11 +153,13 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
                 if restarts > max_restarts:
                     print(f"the live coordinator died {restarts} times; stopping the search", file=sys.stderr)
                     stop(search)
-                    return 1
+                    code = 1
+                    break
                 print(f"the live coordinator died (exit {proc.poll()}); restarting it", file=sys.stderr)
                 start()
             sleep(poll_s)
-        return search.returncode
+        if code is None:
+            code = search.returncode
     finally:
         # Every step is bounded, and the coordinator's shutdown and the
         # sweep run even if the search won't exit.
@@ -168,22 +171,40 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
                     print(f"stopping the search: {e!r}", file=sys.stderr)
             proc = child.get("proc")
             if proc is not None:
-                try:
-                    client.call({"op": "shutdown"}, 30)
-                    proc.wait(timeout=COORDINATOR_STOP_S)
-                except Exception:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=60)
-                    except Exception:
-                        pass
+                stop_coordinator(proc, client)
         finally:
             try:
-                call(me + ["sweep", out])
-                call(me + ["report", out])
+                cleanup.append(call(me + ["sweep", out]))
+                cleanup.append(call(me + ["report", out]))
             finally:
                 for sig, h in old.items():
                     signal.signal(sig, h)
+    # A failed cleanup isn't hidden behind a search that succeeded.
+    if code == 0 and any(cleanup):
+        print(f"the live run's cleanup failed (exit {[c for c in cleanup if c]})", file=sys.stderr)
+        return next(c for c in cleanup if c)
+    return code
+
+
+def stop_coordinator(proc, client, grace_s: float = COORDINATOR_STOP_S) -> None:
+    """Asks the coordinator to shut down, which waits for provisions and
+    resolves its ledger. If the request can't be delivered, SIGTERM does the
+    same through its handler; only after a bounded grace is it killed."""
+    try:
+        client.call({"op": "shutdown"}, 30)
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+    try:
+        proc.wait(timeout=grace_s)
+        return
+    except Exception:
+        pass
+    proc.kill()
+    try:
+        proc.wait(timeout=60)
+    except Exception:
+        pass
 
 
 def launch(out: str, iterations=None) -> tuple:

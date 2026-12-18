@@ -186,7 +186,8 @@ class FakeEcs(vp.EcsApi):
         self.n += 1
         iid = f"i-{self.n}"
         self.tokens[client_token] = iid
-        created = vp.auto_release_str(datetime.fromtimestamp(self.clock() + self.skew, timezone.utc)) \
+        # Alibaba gives CreationTime in whole minutes.
+        created = datetime.fromtimestamp(self.clock() + self.skew, timezone.utc).strftime("%Y-%m-%dT%H:%MZ") \
             if self.report_created else ""
         self.instances[iid] = {"region": region, "tags": dict(tags), "polls": self.polls, "auto": auto_release,
                                "params": params, "created": created, "token": client_token}
@@ -763,20 +764,43 @@ class _Key:
         return self.b
 
 
-def fake_ssh_client(execd, offered="ssh-ed25519 AAAAPinned"):
-    class Chan:
-        def recv_exit_status(self):
-            return 0
+class FakeChannel:
+    """A paramiko channel: its output, then its exit status."""
 
-        def shutdown_write(self):
-            pass
+    def __init__(self, out=b"", err=b"", code=0):
+        self.out, self.err, self.code, self.closed = bytearray(out), bytearray(err), code, False
 
+    def recv_ready(self):
+        return bool(self.out)
+
+    def recv(self, n):
+        b, self.out = bytes(self.out[:n]), self.out[n:]
+        return b
+
+    def recv_stderr_ready(self):
+        return bool(self.err)
+
+    def recv_stderr(self, n):
+        b, self.err = bytes(self.err[:n]), self.err[n:]
+        return b
+
+    def exit_status_ready(self):
+        return True
+
+    def recv_exit_status(self):
+        return self.code
+
+    def shutdown_write(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def fake_ssh_client(execd, offered="ssh-ed25519 AAAAPinned", channel=None):
     class Stream:
-        def __init__(self, data=b""):
-            self.data, self.channel, self.written = data, Chan(), b""
-
-        def read(self):
-            return self.data
+        def __init__(self, ch):
+            self.channel, self.written = ch, b""
 
         def write(self, b):
             self.written += b
@@ -790,9 +814,10 @@ def fake_ssh_client(execd, offered="ssh-ed25519 AAAAPinned"):
 
         def exec_command(self, cmd, timeout):
             execd.append(("exec", cmd))
-            i = Stream()
+            ch = channel() if channel else FakeChannel(b"4242\n" if "nohup" in cmd else b"ok")
+            i = Stream(ch)
             execd.append(("stdin", i))
-            return i, Stream(b"4242\n" if "nohup" in cmd else b"ok"), Stream()
+            return i, Stream(ch), Stream(ch)
 
         def close(self):
             execd.append(("close",))
@@ -1291,7 +1316,7 @@ def test_a_runinstances_error_is_found_by_token_deleted_and_charged(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
 
     def timeout(iid):
-        t.clock.t += 20
+        t.clock.t += 120  # past the minute its CreationTime covers
         raise TimeoutError("read timeout")
 
     t.ecs.on_run = timeout
@@ -1343,8 +1368,9 @@ def test_auto_release_is_bounded_by_the_remaining_vps_hours(tmp_path):
     entries = list(t.c.budget.state["instances"].values())
     assert len(entries) == 2
     # Each window shares what the approval leaves, and all are charged.
-    assert [e["window_s"] for e in entries] == pytest.approx([1.5 * 3600, 1.5 * 3600], abs=1)
-    assert t.c.budget.vps_hours() == pytest.approx(3.0, abs=1e-3)
+    # Whole-minute release times: each within a minute of its share.
+    assert [e["window_s"] for e in entries] == pytest.approx([1.5 * 3600, 1.5 * 3600], abs=60)
+    assert 3.0 - 2 / 60 <= t.c.budget.vps_hours() <= 3.0
     for e in entries:
         i = t.ecs.instances[e["instance_id"]]
         at = datetime.strptime(i["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
@@ -1688,12 +1714,12 @@ def test_a_runinstances_that_never_answers_stays_open_until_it_does(tmp_path):
     r = t.c.budget.state["instances"][rkey]
     assert r["sent"] and r["window_s"] >= e["window_s"] - 1 and r["tags"] == {vp.TAG_TOKEN: key}
     assert t.c.budget.charge_s(key) == e["window_s"]  # its cap, and no more
-    sends = len([c for c in t.ecs.calls if c[0] == "run"])
+    assert t.attempts == [key, key]  # the first call, and its one resend
     down["on"] = False
     t.clock.t += 6000
     t.c.tick()
     # One resend per entry: no third RunInstances under the token.
-    assert len([c for c in t.ecs.calls if c[0] == "run"]) == sends
+    assert t.attempts == [key, key]
     assert t.c.budget.charge_s(key) == e["window_s"]
     t.clock.t = e["auto_release"] + 1
     t.c.tick()
@@ -1712,7 +1738,7 @@ def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_pat
     c2.start()
     assert sorted(c2.budget.open_keys()) == sorted(open_before) and len(t.ecs.instances) == 2
     # Their full windows stay charged, so nothing is created past the limit.
-    assert c2.budget.vps_hours() == pytest.approx(3.0, abs=1e-3)
+    assert 3.0 - 2 / 60 <= c2.budget.vps_hours() <= 3.0
     n = t.ecs.n
     out = c2.evaluate(CANDIDATE, "h1")
     assert out.get("limit_reached") and t.ecs.n == n
@@ -1905,9 +1931,10 @@ def test_adopted_instances_are_charged_their_own_window(tmp_path):
     t.ecs.undeletable = {a, u}
     t.c.start()
     ka, ku = t.c.budget.key_for(a), t.c.budget.key_for(u)
-    assert t.c.budget.charge_s(ka) == pytest.approx(7200 + co.CHARGE_MARGIN_S, abs=1)
+    # From the start of the minute its CreationTime covers.
+    assert 7200 + co.CHARGE_MARGIN_S <= t.c.budget.charge_s(ka) <= 7260 + co.CHARGE_MARGIN_S
     # Unknown auto-release: up to the teardown deadline, and flagged.
-    assert t.c.budget.charge_s(ku) == pytest.approx(t.c.teardown_at - now + co.CHARGE_MARGIN_S, abs=1)
+    assert 0 <= t.c.budget.charge_s(ku) - (t.c.teardown_at - now + co.CHARGE_MARGIN_S) <= 60
     assert t.c.budget.state["instances"][ku]["unbounded"] and not t.c.budget.state["instances"][ka]["unbounded"]
 
 
@@ -2005,6 +2032,47 @@ def test_tick_makes_no_api_call_under_the_lock(tmp_path):
     assert not any(held)
 
 
+def assert_covered(b, ecs, clock):
+    """Each instance is covered by a charge of its own, no less than it has
+    lived. One attached to an entry by its ID takes that entry; the others
+    must be matched, each to a distinct free entry of its token (the
+    original or its resend): a charge covers one instance at most."""
+    entries = b.state["instances"]
+    taken, loose = {}, []
+    for iid in ecs.life:
+        key = b.key_for(iid)
+        if key is None:
+            loose.append(iid)
+            continue
+        assert key not in taken, f"{iid} and {taken.get(key)} share the charge {key}"
+        taken[key] = iid
+        assert b.charge_s(key) >= ecs.lived(iid) - 1e-6, \
+            f"{iid}: charge below its real cost: {entries[key]}, life {ecs.life[iid]}, " \
+            f"skew {ecs.skew:.0f}, now {clock():.0f}"
+
+    def options(iid):
+        tok = ecs.token_of[iid]
+        return [k for k in (tok, f"{tok}/resend") if k in entries and k not in taken
+                and entries[k].get("instance_id") in (None, iid) and b.charge_s(k) >= ecs.lived(iid) - 1e-6]
+
+    match = {}
+
+    def assign(iid, seen):
+        for k in options(iid):
+            if k in seen:
+                continue
+            seen.add(k)
+            if k not in match or assign(match[k], seen):
+                match[k] = iid
+                return True
+        return False
+
+    for iid in loose:
+        assert assign(iid, set()), \
+            f"{iid} has no charge of its own covering it: options {options(iid)}, life {ecs.life[iid]}, " \
+            f"token {ecs.token_of[iid]}, skew {ecs.skew:.0f}, now {clock():.0f}"
+
+
 class RealEcs(FakeEcs):
     """A FakeEcs that keeps each instance's real lifetime and releases it at
     its auto-release, invisible instances included."""
@@ -2058,7 +2126,7 @@ class RealEcs(FakeEcs):
 stats = []
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", range(200))
 def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
     import random
 
@@ -2070,6 +2138,7 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
     t = make(tmp_path, clock=clock, ecs=ecs, approval=(10 ** 6, limit_h), settings=ls(void_retries=1))
     state = {"c": t.c, "down": False, "describe_down": False}
     provider_refunds = [0]
+    events = {}
     real_refund = co.Budget.refund
 
     def counting_refund(self, key, provider_elapsed=None):
@@ -2100,22 +2169,13 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
         ecs.advance()
         spent = sum(ecs.lived(i) for i in ecs.life)
         assert spent <= limit_h * 3600 + 1e-6, f"spent {spent / 3600:.3f} h of {limit_h} h"
-        b = state["c"].budget
-        for iid in ecs.life:
-            key = b.key_for(iid)
-            if key is None:
-                tok = ecs.token_of[iid]
-                e = b.state["instances"].get(tok)
-                # A second instance under the token is the resend's to cover.
-                key = f"{tok}/resend" if e and e.get("instance_id") not in (None, iid) else tok
-            assert key in b.state["instances"], f"{iid} has no charge"
-            assert b.charge_s(key) >= ecs.lived(iid) - 1e-6, \
-                f"{iid}: charge below its real cost: {b.state['instances'][key]}, life {ecs.life[iid]}, " \
-                f"skew {ecs.skew:.0f}, now {clock():.0f}"
+        assert_covered(state["c"].budget, ecs, clock)
 
     for step in range(40):
         ev = rng.choice(["evaluate", "evaluate", "ssh", "hide", "refuse", "describe", "reveal", "advance",
-                         "advance", "restart", "sweep", "tick", "expire", "hide_expire", "hide_expire"])
+                         "advance", "restart", "sweep", "tick", "expire", "hide_expire", "hide_expire",
+                         "clock_down"])
+        events[ev] = events.get(ev, 0) + 1
         if ev == "evaluate":
             state["c"].evaluate(CANDIDATE, f"h{step}")
         elif ev == "ssh":
@@ -2145,6 +2205,14 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
             restart()
         elif ev == "sweep":
             state["c"].sweep(vp.sweep_tags("r1"))
+        elif ev == "clock_down":
+            # The provider's clock can't be read: nothing may be charged, or
+            # trusted, by a skewed local clock alone.
+            server_time = ecs.server_time
+            ecs.server_time = lambda region: None
+            state["c"].evaluate(CANDIDATE, f"c{step}")
+            state["c"].tick()
+            ecs.server_time = server_time
         elif ev == "expire":
             if ecs.used:
                 ecs.expire(rng.choice(sorted(ecs.used)))
@@ -2164,7 +2232,7 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
         check()
     stats.append((len(ecs.life), sum(1 for i in ecs.life if ecs.life[i][1] is None),
                   len(state["c"].budget.open_keys()), state["c"].budget.vps_hours(), ecs.seconds, ecs.skew,
-                  provider_refunds[0]))
+                  provider_refunds[0], events))
     assert state["c"].budget.state["instances"], "nothing was ever charged"
 
 
@@ -2346,17 +2414,26 @@ def test_a_resend_needs_a_second_window_that_fits(tmp_path):
 # Verification of 1a132ab.
 
 def _no_id_entry(t):
-    """An entry whose RunInstances never answered."""
+    """An entry whose RunInstances never answered. Every attempt, failed or
+    not, is recorded by its token in t.attempts."""
     down = {"on": True}
     real = t.ecs.run_instance
-    t.ecs.run_instance = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("x")) if down["on"] else real(*a, **k)
+    t.attempts = []
+
+    def run(*a, **k):
+        t.attempts.append(a[-1] if a else k["client_token"])
+        if down["on"]:
+            raise TimeoutError("x")
+        return real(*a, **k)
+
+    t.ecs.run_instance = run
     t.c.evaluate(CANDIDATE, "h")
     (key,) = [k for k in t.c.budget.open_keys() if not k.endswith("/resend")]
     return key, down
 
 
 def test_a_restart_past_the_auto_release_never_charges_negative(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.1), settings=ls(void_retries=0))
+    t = make(tmp_path, approval=(1000, 1.2), settings=ls(void_retries=0))
     key, down = _no_id_entry(t)
     for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
         del t.c.budget.state["instances"][k]  # as if the coordinator died before resending
@@ -2606,7 +2683,8 @@ def test_the_deadline_is_rechecked_after_the_lock(tmp_path):
 def test_a_client_that_stopped_waiting_isnt_served(tmp_path):
     t = make(tmp_path)
     out = t.c.evaluate(CANDIDATE, "h", waiting=lambda: False)
-    assert "stopped waiting" in out["void"] and t.world.clients == []
+    # Nothing provisioned, and nothing run, for a client already gone.
+    assert "stopped waiting" in out["void"] and t.world.clients == [] and t.ecs.calls == []
     a, b = __import__("socket").socketpair()
     try:
         assert co.peer_open(a)
@@ -2745,7 +2823,7 @@ def test_the_first_calls_instance_is_the_originals_by_creation_time(tmp_path):
 
     def created_then_failed(iid):
         t.ecs.on_run = None
-        t.clock.t += 5
+        t.clock.t += 120  # past the minute its CreationTime covers
         raise TimeoutError("read timeout")
 
     t.ecs.on_run = created_then_failed
@@ -2760,12 +2838,14 @@ def test_the_first_calls_instance_is_the_originals_by_creation_time(tmp_path):
 def test_one_resend_per_entry(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
     key, down = _no_id_entry(t)
-    sent = [c for c in t.ecs.calls if c[0] == "run"]
+    # The first call and its one resend, both refused.
+    assert t.attempts == [key, key]
+    down["on"] = False
     for _ in range(5):
         t.clock.t += 700
         t.c._backoff.clear()
         t.c.tick()
-    assert [c for c in t.ecs.calls if c[0] == "run"] == sent
+    assert t.attempts == [key, key]
 
 
 # Copilot's round 2 on #13.
@@ -2970,3 +3050,339 @@ def test_a_duplicate_after_a_failed_resend_is_attached_to_the_resend(tmp_path):
                               "polls": 0, "auto": "", "created": "", "token": key}
     t.c.sweep(vp.sweep_tags("r1"))
     assert t.c.budget.key_for("i-9") == rkey and f"{key}/i-9" not in t.c.budget.state["instances"]
+
+
+# Copilot's round 3 and CodeRabbit on #13.
+
+def test_a_stale_release_never_frees_another_leases_port(tmp_path):  # 4974004688
+    clock = Clock()
+    p = co.PortTable(str(tmp_path / "ports.json"), 20000, 20001, 10, clock=clock, sleep=clock.sleep)
+    a = p.lease("v1|a|s", 1, hold_s=30, until=clock.t, server="s", owner="A")
+    clock.t += 100  # A overruns its hold; B leases the port under another key
+    b = p.lease("v2|b|s", 1, hold_s=300, until=clock.t, server="s", owner="B")
+    assert a == b
+    p.release("v1|a|s", a, server="s", owner="A")  # A's late release
+    with pytest.raises(co.NoPorts):
+        p.lease("v3|c|s", 1, hold_s=30, until=clock.t, server="s", owner="C")
+    p.release("v2|b|s", b, server="s", owner="B")
+    assert p.lease("v3|c|s", 1, hold_s=30, until=clock.t, server="s", owner="C") == b
+
+
+def test_a_port_is_held_for_the_servers_whole_lifetime(tmp_path):  # 4974004770, 4974023499
+    t = make(tmp_path)
+    holds, lifetimes = [], []
+    real_lease, real_spawn = t.c.ports.lease, t.server.spawn
+    t.c.ports.lease = lambda *a, **k: holds.append(k["hold_s"]) or real_lease(*a, **k)
+    t.server.spawn = lambda argv, out: lifetimes.append(int(argv[1].rstrip("s"))) or real_spawn(argv, out)
+    t.c.evaluate(CANDIDATE, "h")
+    assert holds and all(h >= l + co.SPEC_OVERHEAD_S for h, l in zip(holds, lifetimes))
+
+
+def test_a_server_not_confirmed_stopped_keeps_its_ports_held(tmp_path):  # 4974023499
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.server.kill = lambda handle: None  # the kill doesn't take
+    t.c.evaluate(CANDIDATE, "h")
+    table = json.load(open(t.c.ports.path))
+    active = table[f"active|{t.server.address}"]
+    assert active and all(isinstance(e, dict) and e["until"] > t.clock() for e in active.values())
+    # And they stay tracked, for a restart to stop.
+    assert json.load(open(t.c._servers_path))
+
+
+def test_a_failed_registration_still_stops_the_server(tmp_path):  # 4974004785
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real = t.c._track_server
+
+    def broken(handle, info):
+        if info is not None:
+            raise OSError("disk full")
+        return real(handle, info)
+
+    t.c._track_server = broken
+    with pytest.raises(OSError):
+        t.c.evaluate(CANDIDATE, "h")
+    assert t.world.servers and not any(s["live"] for s in t.world.servers.values())
+
+
+def test_each_dispatch_rechecks_the_client(tmp_path):  # 4974004760
+    t = make(tmp_path)
+    alive = {"on": True}
+    real = t.world.policy
+
+    def gone_after_the_first(spec):
+        alive["on"] = False  # the client disconnects during the first run
+        return real(spec)
+
+    t.world.policy = gone_after_the_first
+    out = t.c.evaluate(CANDIDATE, "h", waiting=lambda: alive["on"])
+    assert "stopped waiting" in out["void"] and len(t.world.clients) == 1
+
+
+class OnsetLock(AdvancingLock):
+    """A lock whose holder before us measured a much longer onset."""
+
+    def __init__(self, clock, coordinator):
+        super().__init__(clock, 0)
+        self.c = coordinator
+
+    def __enter__(self):
+        super().__enter__()
+        self.c.onsets.add("cn-primary", 2000.0)
+
+
+def test_the_batch_estimate_is_recomputed_under_the_lock(tmp_path):  # 4974004747
+    t = make(tmp_path)
+    t.c._vp_locks["cn-primary"] = OnsetLock(t.clock, t.c)
+    late = t.c.onsets.largest("cn-primary") + t.c.cfg.ls.late_margin_s
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + t.c.cfg.batch_s(late) + 60)
+    assert "deadline passed while waiting" in out["void"] and t.world.clients == []
+
+
+def test_the_failing_control_waits_out_its_probes(tmp_path):  # 4974023563
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    neg = t.world.clients[0]
+    assert "--probe" in neg
+    late_ms = int(neg[neg.index("--late-after") + 1].rstrip("ms"))
+    assert late_ms >= (co.PROBE_S + t.c.cfg.ls.late_margin_s) * 1000
+
+
+def test_an_unsent_resend_is_refunded(tmp_path):  # 4974004704
+    t = make(tmp_path, settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    t.c.budget.set(rkey, sent=False)  # a crash between its charge and its marker
+    assert t.c._resolve(rkey) and t.c.budget.charge_s(rkey) == 0
+
+
+def test_resend_recovery_is_claimed_once(tmp_path):  # 4974004717
+    t = make(tmp_path, approval=(1000, 10.0), settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
+        del t.c.budget.state["instances"][k]
+    calls = []
+    gate = threading.Barrier(2)
+    real = t.c.primary.recover
+
+    def slow(*a, **k):
+        calls.append(a)
+        __import__("time").sleep(0.2)
+        return real(*a, **k)
+
+    t.c.primary.recover = slow
+    real_now = t.c.primary.server_now
+    first_two = [0]
+
+    def together():
+        # The two resolvers read the clock at once, then race for the claim.
+        first_two[0] += 1
+        if first_two[0] <= 2:
+            gate.wait(2)
+        return real_now()
+
+    t.c.primary.server_now = together
+    down["on"] = False
+    ths = [threading.Thread(target=t.c._resolve, args=(key,)) for _ in range(2)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join(10)
+    assert len(calls) == 1
+
+
+def test_a_known_resend_instance_is_deleted_past_its_release(tmp_path):  # 4974004725
+    t = make(tmp_path, settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    iid = FakeEcs.run_instance(t.ecs, "cn-hangzhou", {}, {vp.TAG_TOKEN: key}, "", "x", "dup")
+    t.c.budget.created(rkey, iid)
+    t.ecs.undeletable = {iid}
+    t.clock.t = t.c.budget.state["instances"][rkey]["auto_release"] + 10
+    assert not t.c._resolve(rkey)  # not spent: its instance may still run
+    t.ecs.undeletable = set()
+    assert t.c._resolve(rkey) and iid not in t.ecs.instances
+
+
+def test_in_flight_is_cleared_when_failure_handling_raises(tmp_path):  # 4974004732
+    t = make(tmp_path, settings=ls(void_retries=0))
+    broken_ssh(t)
+    t.c._resolve = lambda *a, **k: (_ for _ in ()).throw(OSError("ledger write failed"))
+    with pytest.raises(OSError):
+        t.c.evaluate(CANDIDATE, "h")
+    assert t.c._inflight == set()
+
+
+def test_make_config_refuses_a_bad_approval_before_the_snapshot(tmp_path):  # 4974004801
+    with pytest.raises(SystemExit, match="1000"):
+        make_config.live_approval(SimpleNamespace(approve_runs=10, approve_vps_hours=1001.0, approver="op",
+                                                  out=str(tmp_path / "run")))
+    assert not (tmp_path / "run").exists()
+
+
+def test_an_incomplete_ping_reply_is_retried(tmp_path):  # 4974004808
+    replies = iter([ValueError("Expecting value"), {"ok": False}, {"ok": True}, {"ok": True}, {"ok": True}])
+
+    def call(self, req, timeout):
+        if req["op"] != "ping":
+            return {"ok": True}
+        r = next(replies)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    with mock.patch.object(co.Client, "call", call):
+        code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
+                                           call=lambda argv: 0, sleep=lambda s: None)
+    assert code == 0
+
+
+def test_a_failed_shutdown_request_sends_sigterm_first():  # 4974004816
+    events = []
+
+    class P:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append("term")
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            events.append("wait")
+            return 0
+
+    class C:
+        def call(self, req, timeout):
+            raise OSError("socket gone")
+
+    run_search.stop_coordinator(P(), C(), grace_s=1)
+    assert events == ["term", "wait"]
+
+
+def test_a_failed_cleanup_is_reported(tmp_path):  # 4974004826
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}):
+        code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
+                                           call=lambda argv: 3 if argv[-2] == "sweep" else 0, sleep=lambda s: None)
+    assert code == 3
+
+
+def test_ssh_commands_have_one_overall_deadline():  # 4974004856
+    import time as _time
+
+    class Chatty(FakeChannel):
+        def recv_ready(self):
+            return True
+
+        def recv(self, n):
+            _time.sleep(0.01)
+            return b"."
+
+        def exit_status_ready(self):
+            return False
+
+    chans = []
+    h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned",
+                   client_factory=fake_ssh_client([], channel=lambda: chans.append(Chatty()) or chans[-1]))
+    start = _time.monotonic()
+    with pytest.raises(vp.RemoteError, match="no exit within"):
+        h.run(["yes"], 0.3)
+    assert _time.monotonic() - start < 2 and chans[0].closed
+
+
+def test_release_times_are_whole_minutes_and_keep_the_floor(tmp_path):  # 4974004863
+    t = make(tmp_path)
+    t.clock.t = 1_000_058.0  # 58 s into a minute
+    rb = t.c._release_by(t.c.primary)
+    assert rb % 60 == 0 and rb - t.clock() >= vp.MIN_AUTO_RELEASE.total_seconds()
+    utc = lambda: datetime.fromtimestamp(t.clock(), timezone.utc)  # noqa: E731
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, t.ecs, None, clock=t.clock,
+                          sleep=t.clock.sleep, utcnow=utc)
+    # 31 minutes and 5 s ahead, which ECS keeps as 30 minutes and some.
+    with pytest.raises(ValueError, match="auto-release"):
+        v.acquire({}, datetime.fromtimestamp(t.clock() + 31 * 60 + 5, timezone.utc))
+
+
+def test_a_failing_created_callback_still_deletes(tmp_path):  # 4974004873
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=0)
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, ecs,
+                          lambda ip, k, tf: FakeHost(ip, None, "v"), clock=clock, sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc),
+                  created=lambda iid: (_ for _ in ()).throw(OSError("ledger write failed")))
+    assert e.value.deleted and ecs.instances == {}
+
+
+def test_an_instance_that_never_reports_its_release_is_unbounded(tmp_path):  # 4974004885
+    t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
+    t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline
+    t.ecs.undeletable = {"i-1"}
+    t.c.evaluate(CANDIDATE, "h")
+    e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
+    assert e["unbounded"] and e["window_s"] >= t.c.teardown_at - e["start"]
+
+
+@pytest.mark.parametrize("s, want", [
+    ("2026-12-18T01:02Z", 60.0), ("2026-12-18T01:02:03Z", 1.0), ("2026-12-18T01:02:03.5Z", 0.0),
+])
+def test_creation_times_are_intervals_at_their_precision(s, want):  # 4974004893
+    lo, hi = vp.utc_interval(s)
+    assert hi - lo == want and lo == vp.parse_utc(s)
+
+
+def test_a_creation_minute_overlapping_the_resend_isnt_placed(tmp_path):  # 4974004893
+    t = make(tmp_path, settings=ls(void_retries=0))
+
+    def created_then_failed(iid):
+        t.ecs.on_run = None
+        t.clock.t += 20  # the resend comes within the minute its CreationTime covers
+        raise TimeoutError("read timeout")
+
+    t.ecs.on_run = created_then_failed
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    # It may be the first call's, or the resend's: charged as the resend's,
+    # and the original keeps its window.
+    assert t.c.budget.state["instances"][f"{key}/resend"]["instance_id"] == "i-1"
+    assert t.c.budget.state["instances"][key]["instance_id"] is None and key in t.c.budget.open_keys()
+
+
+def test_nothing_is_charged_without_the_providers_clock(tmp_path):  # 4974023422
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.ecs.server_time = lambda region: None
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and "clock" in out["void"] and t.c.budget.state["instances"] == {} and t.ecs.calls == []
+
+
+def test_a_resend_needs_the_providers_clock(tmp_path):  # 4974023422
+    t = make(tmp_path, settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
+        del t.c.budget.state["instances"][k]
+    t.ecs.server_time = lambda region: None
+    down["on"] = False
+    assert not t.c._resolve(key) and rkey not in t.c.budget.state["instances"]
+
+
+def test_an_entry_is_resolved_by_the_vantage_point_it_was_charged_under(tmp_path):  # 4974023473
+    t = make(tmp_path)
+    t.c.confirm.region = t.c.primary.region = "cn-hangzhou"  # both in one region
+    assert t.c._vantage_for({"vantage": "cn-confirm", "region": "cn-hangzhou"}) is t.c.confirm
+    assert t.c._vantage_for({"vantage": "cn-primary", "region": "cn-hangzhou"}) is t.c.primary
+
+
+def test_the_coverage_oracle_rejects_one_charge_for_two_instances(tmp_path):  # 4974004839
+    co.approve(str(tmp_path), 10, 10.0, "tester")
+    c = TwoClocks()
+    b = co.Budget(str(tmp_path), clock=lambda: c.wall, mono=lambda: c.mono)
+    b.charge("tok", "v", "r", c.wall + 1000, {}, account="a")
+    ecs = SimpleNamespace(life={"i-1": [0, 700, 1e9], "i-2": [0, 700, 1e9]}, token_of={"i-1": "tok", "i-2": "tok"},
+                          lived=lambda iid: 700.0, skew=0.0)
+    with pytest.raises(AssertionError, match="no charge of its own"):
+        assert_covered(b, ecs, lambda: c.wall)
+    b.charge("tok/resend", "v", "r", c.wall + 1000, {}, account="a")
+    assert_covered(b, ecs, lambda: c.wall)

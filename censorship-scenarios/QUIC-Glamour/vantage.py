@@ -162,18 +162,41 @@ class SSHHost(RemoteHost):
         return c
 
     def _exec(self, command: str, timeout: float, stdin: Optional[bytes] = None) -> CommandResult:
+        """Runs command, finishing or raising RemoteError within timeout in
+        all: paramiko's own timeout bounds each channel read, not the
+        command, so one that keeps writing would outlast it."""
+        deadline = time.monotonic() + timeout
         c = self._connect()
         try:
             i, o, e = c.exec_command(command, timeout=timeout)
+            ch = o.channel
             if stdin is not None:
                 i.write(stdin)
-                i.channel.shutdown_write()
-            out, err = o.read(), e.read()
-            code = o.channel.recv_exit_status()
+                ch.shutdown_write()
+            out, err = bytearray(), bytearray()
+            while True:
+                drained = False
+                if ch.recv_ready():
+                    out += ch.recv(65536)
+                    drained = True
+                if ch.recv_stderr_ready():
+                    err += ch.recv_stderr(65536)
+                    drained = True
+                if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready():
+                    break
+                if time.monotonic() >= deadline:
+                    ch.close()
+                    raise RemoteError(f"ssh {self.address}: {command[:80]}: no exit within {timeout:.0f}s")
+                if not drained:
+                    time.sleep(0.05)
+            code = ch.recv_exit_status()
+        except RemoteError:
+            self.close()
+            raise
         except Exception as ex:
             self.close()
             raise RemoteError(f"ssh {self.address}: {command[:80]}: {ex}") from ex
-        return CommandResult(code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
+        return CommandResult(code, bytes(out).decode("utf-8", "replace"), bytes(err).decode("utf-8", "replace"))
 
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         return self._exec(shlex.join(argv), timeout)
@@ -288,7 +311,16 @@ class VantagePoint(ABC):
 
     def created_at(self, instance_id: str) -> Optional[float]:
         """The instance's creation time by the provider's clock, from a
-        DescribeInstances by its ID, or None."""
+        DescribeInstances by its ID, or None: the start of the interval
+        its CreationTime covers (created_interval), the earliest it can
+        have been, for a refund's baseline."""
+        iv = self.created_interval(instance_id)
+        return iv[0] if iv else None
+
+    def created_interval(self, instance_id: str) -> Optional[tuple]:
+        """The interval [start, end) the instance's CreationTime covers:
+        Alibaba gives whole minutes, so a time without seconds spans its
+        minute. None when it can't be read."""
         return None
 
     def recover(self, token: str, tags: Dict[str, str], release_by: datetime) -> str:
@@ -406,6 +438,20 @@ def parse_utc(s) -> Optional[float]:
     return d.timestamp()
 
 
+def utc_interval(s) -> Optional[tuple]:
+    """The interval a UTC time covers at its precision: a minute when it
+    has no seconds, a second when it has whole seconds, and its own
+    instant with fractions."""
+    t = parse_utc(s)
+    if t is None:
+        return None
+    body = s.strip().rstrip("Zz").split("+")[0]
+    clock = body.split("T", 1)[1] if "T" in body else ""
+    if clock.count(":") == 1:
+        return (t, t + 60.0)
+    return (t, t + (0.0 if "." in clock else 1.0))
+
+
 class Unbounded(RemoteError):
     """An instance that doesn't report the auto-release it asked for: its
     cost isn't bounded by its window."""
@@ -488,7 +534,9 @@ class AlibabaVantage(VantagePoint):
 
     def acquire(self, tags, release_by, token="", created=lambda iid: None, sending=lambda: None,
                 now=None) -> Lease:
-        if release_by < (now or self.utcnow()) + MIN_AUTO_RELEASE:
+        # ECS keeps whole minutes, rounding down: the floor holds for what it
+        # keeps.
+        if release_by.replace(second=0, microsecond=0) < (now or self.utcnow()) + MIN_AUTO_RELEASE:
             raise ValueError(f"{self.name}: an auto-release before {MIN_AUTO_RELEASE} from now isn't allowed")
         token = token or os.urandom(8).hex()
         sending()  # from here on, an instance may exist under the token
@@ -500,16 +548,20 @@ class AlibabaVantage(VantagePoint):
             # token's idempotency record has expired, so only the
             # coordinator resends, after charging a second window for it.
             raise ProvisionError(f"{self.name}: RunInstances: {e}; no ID under token {token}", [], False) from e
-        created(iid)
-        until = self.clock() + self.timeout  # one deadline for both waits
+        verified = []  # set once the instance reports the auto-release it asked for
         try:
+            created(iid)
+            until = self.clock() + self.timeout  # one deadline for both waits
             ip = self._wait_running(iid, until, release_by)
+            verified.append(True)
             host, key, source = self._wait_commands(iid, ip, until)
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
+            # Unverified, its release time is unknown: it may outlive its
+            # window, so it is unbounded, whether or not it said otherwise.
             raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid),
-                                 unbounded=isinstance(e, Unbounded)) from e
+                                 unbounded=not verified) from e
 
     def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:
@@ -574,12 +626,12 @@ class AlibabaVantage(VantagePoint):
             logger.error("%s: reading the account: %s", self.name, e)
             return None
 
-    def created_at(self, instance_id: str) -> Optional[float]:
+    def created_interval(self, instance_id: str) -> Optional[tuple]:
         try:
             got = [i for i in self.api.describe(self.region, ids=[instance_id]) if i.id == instance_id]
         except Exception:
             return None
-        return parse_utc(got[0].created) if got else None
+        return utc_interval(got[0].created) if got else None
 
     def server_now(self) -> Optional[float]:
         try:

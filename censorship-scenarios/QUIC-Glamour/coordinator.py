@@ -111,6 +111,10 @@ class LimitReached(Exception):
     """The run's approved live work doesn't cover what a spec needs."""
 
 
+class Abandoned(Exception):
+    """The client stopped waiting, or the deadline passed, mid-batch."""
+
+
 class NoPorts(Exception):
     """No server port cooled down in time."""
 
@@ -153,16 +157,22 @@ class PortTable:
     def _free(self, used: Dict[str, float], now: float) -> List[int]:
         return [p for p in range(self.low, self.high) if now - used.get(str(p), -1e18) >= self.cooldown_s]
 
-    def try_lease(self, key: str, n: int, hold_s: float, server: str = "") -> Optional[List[int]]:
+    @staticmethod
+    def _held_until(entry) -> float:
+        # An active entry: {"until", "owner"}, or a bare time from older code.
+        return entry.get("until", -1e18) if isinstance(entry, dict) else float(entry)
+
+    def try_lease(self, key: str, n: int, hold_s: float, server: str = "", owner: str = "") -> Optional[List[int]]:
         """Besides each key's cooldowns, a port in use on a server is taken
         for every key, vantage point and run sharing the table: all of a
-        server's glamour-loops bind 0.0.0.0."""
+        server's glamour-loops bind 0.0.0.0. Each such hold carries its
+        lease's owner token, so only that lease's release clears it."""
         with _flock(self.path):
             table = _read(self.path, {})
             used = table.setdefault(key, {})
             active = table.setdefault(f"active|{server}", {}) if server else {}
             now = self.clock()
-            free = [p for p in self._free(used, now) if active.get(str(p), -1e18) <= now]
+            free = [p for p in self._free(used, now) if self._held_until(active.get(str(p), -1e18)) <= now]
             if len(free) < n:
                 return None
             start = self.rng.randrange(len(free))
@@ -170,22 +180,27 @@ class PortTable:
             for p in got:
                 used[str(p)] = now + hold_s
                 if server:
-                    active[str(p)] = now + hold_s
+                    active[str(p)] = {"until": now + hold_s, "owner": owner}
             live.write_json(self.path, table)
             return got
 
-    def lease(self, key: str, n: int, hold_s: float, until: float, server: str = "") -> List[int]:
+    def lease(self, key: str, n: int, hold_s: float, until: float, server: str = "", owner: str = "") -> List[int]:
         """n ports free under key, waiting for them to cool down until the
         clock reaches until."""
         while True:
-            got = self.try_lease(key, n, hold_s, server)
+            got = self.try_lease(key, n, hold_s, server, owner)
             if got is not None:
                 return got
             if self.clock() >= until:
                 raise NoPorts(f"fewer than {n} server ports cooled down for {key} in time")
             self.sleep(min(5.0, max(0.1, until - self.clock())))
 
-    def release(self, key: str, ports: List[int], server: str = "") -> None:
+    def release(self, key: str, ports: List[int], server: str = "", owner: str = "",
+                keep_active: bool = False) -> None:
+        """Starts the ports' cooldowns under key, and frees their holds on
+        the server: only holds this lease (owner) made, and none when
+        keep_active, as for a server not confirmed stopped, whose hold then
+        lasts its full lifetime."""
         with _flock(self.path):
             table = _read(self.path, {})
             used = table.setdefault(key, {})
@@ -193,7 +208,9 @@ class PortTable:
             now = self.clock()
             for p in ports:
                 used[str(p)] = now
-                active.pop(str(p), None)
+                entry = active.get(str(p))
+                if not keep_active and isinstance(entry, dict) and entry.get("owner") == owner:
+                    active.pop(str(p))
             live.write_json(self.path, table)
 
 
@@ -208,18 +225,23 @@ MAX_APPROVED_RUNS = 1_000_000
 MAX_APPROVED_VPS_HOURS = 1000.0
 
 
-def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str = "") -> dict:
-    """Records a new approval of the run's live work: the limit from then
-    on. Only an operator calls this (make_config.py when the run is
-    created, `coordinator.py approve` later); the coordinator and the
-    evaluator never do."""
+def check_approval(runs, vps_hours, approver) -> None:
+    """ValueError unless an approval's limits and approver are valid."""
     if not isinstance(runs, int) or isinstance(runs, bool) or not 1 <= runs <= MAX_APPROVED_RUNS:
         raise ValueError(f"an approval's runs must be a whole number from 1 to {MAX_APPROVED_RUNS}")
     if not (isinstance(vps_hours, (int, float)) and math.isfinite(vps_hours) and 0 <= vps_hours <= MAX_APPROVED_VPS_HOURS):
         raise ValueError(f"an approval's VPS-hours must be finite, from 0 (a standing-host run) to "
                          f"{MAX_APPROVED_VPS_HOURS}")
-    if not approver.strip():
+    if not str(approver or "").strip():
         raise ValueError("an approval names its approver")
+
+
+def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str = "") -> dict:
+    """Records a new approval of the run's live work: the limit from then
+    on. Only an operator calls this (make_config.py when the run is
+    created, `coordinator.py approve` later); the coordinator and the
+    evaluator never do."""
+    check_approval(runs, vps_hours, approver)
     rec = {"at": live.now_iso(), "approver": approver.strip(), "runs": int(runs), "vps_hours": float(vps_hours),
            "note": note}
     path = approvals_path(run_dir)
@@ -289,9 +311,9 @@ def _read_state(path: str) -> Optional[dict]:
         raise StateCorrupt(f"{path} doesn't parse ({e}); fix or restore it rather than reset the run's charges") from e
 
 
-# How long before a resend an instance's CreationTime must be to count as
-# the first call's: CreationTime has whole seconds.
-CREATED_BEFORE_S = 2.0
+# How long before a resend the end of an instance's CreationTime interval
+# must be to count as the first call's.
+CREATED_BEFORE_S = 1.0
 # Charged beyond each instance's auto-release: Alibaba may round the time
 # or release a little late.
 CHARGE_MARGIN_S = 120.0
@@ -850,8 +872,12 @@ class Coordinator:
         return out
 
     def _vantage_for(self, e: dict) -> Optional[vp.VantagePoint]:
-        """The vantage point that can see an entry's instance: one in the
-        entry's own region."""
+        """The vantage point that can see an entry's instance: the one it
+        was charged under, by name, if it is in the entry's region; else one
+        in that region."""
+        v = self.vps.get(e.get("vantage"))
+        if v is not None and v.provisioned and getattr(v, "region", None) == e.get("region"):
+            return v
         for v in self.vps.values():
             if v.provisioned and getattr(v, "region", None) == e.get("region"):
                 return v
@@ -908,25 +934,36 @@ class Coordinator:
                 # passes, the entry keeps its window.
                 return False
             requested = e.get("requested_auto") or e["auto_release"]
-            if resend not in budget.state["instances"]:
-                try:
-                    budget.charge(resend, e["vantage"], e["region"], requested, {vp.TAG_TOKEN: key},
-                                  provider_now=v.server_now(), account=acct, resend_of=key,
-                                  since=e.get("window_start", e["start"]))
-                except (LimitReached, ValueError):
+            # The provider's clock, read before the claim: no charge without
+            # it, and it places what the resend brings back.
+            resent_at = v.server_now()
+            if resent_at is None or not math.isfinite(resent_at):
+                return False
+            with self._lock:
+                # Claimed under the lock, charge and marker together, so
+                # overlapping resolvers resend at most once.
+                if budget.state["instances"].get(resend, {}).get("sent"):
                     return False
-            resent_at = v.server_now()  # by the provider's clock, to place what comes back
-            budget.set(resend, sent=True)
+                if resend not in budget.state["instances"]:
+                    try:
+                        budget.charge(resend, e["vantage"], e["region"], requested, {vp.TAG_TOKEN: key},
+                                      provider_now=resent_at, account=acct, resend_of=key,
+                                      since=e.get("window_start", e["start"]))
+                    except (LimitReached, ValueError):
+                        return False
+                budget.set(resend, sent=True)
             try:
                 iid = v.recover(key, e["tags"], datetime.fromtimestamp(requested, timezone.utc))
             except Exception as ex:
                 logger.error("recovering token %s: %s", key, ex)
                 return False
-            created = v.created_at(iid)
-            if resent_at is not None and created is not None and created <= resent_at - CREATED_BEFORE_S:
-                # Created before the resend (CreationTime has whole seconds,
-                # hence the margin): the first call's instance, answered
-                # idempotently. The resend created nothing.
+            created = v.created_interval(iid)
+            if created is not None and created[1] + CREATED_BEFORE_S <= resent_at:
+                # Created before the resend, by the whole interval its
+                # CreationTime covers (Alibaba gives whole minutes): the
+                # first call's instance, answered idempotently. The resend
+                # created nothing. An interval overlapping the resend can't
+                # be placed, and takes the conservative branch below.
                 budget.created(key, iid)
                 budget.refund_none(resend)
             else:
@@ -945,12 +982,20 @@ class Coordinator:
         lifetime; without one, the entry keeps its window and is spent at
         its auto-release. A lookup finding nothing refunds nothing: an
         instance not yet listed would then run uncharged."""
-        r = budget.state["instances"][rkey]
+        with self._lock:
+            r = budget.state["instances"][rkey]
+            if not r.get("sent"):
+                # Its RunInstances never went out (a crash between the charge
+                # and the marker): nothing can exist under it.
+                budget.refund_none(rkey)
+                return True
+        if r.get("instance_id"):
+            # A known instance is deleted by ID, whatever the time: past its
+            # release time it may still run if its bound wasn't verified.
+            return self._delete_and_refund(rkey, budget, v, r["instance_id"])
         if self.clock() >= r["auto_release"]:
             budget.spent(rkey)
             return True
-        if r.get("instance_id"):
-            return self._delete_and_refund(rkey, budget, v, r["instance_id"])
         return False
 
     def _delete_and_refund(self, key: str, budget: "Budget", v: vp.VantagePoint, iid: str) -> bool:
@@ -1111,9 +1156,13 @@ class Coordinator:
         auto_s = min(self.teardown_at - now, self.budget.left_s() / slots - CHARGE_MARGIN_S,
                      self.cfg.ls.instance_window_h * 3600)
         floor = vp.MIN_AUTO_RELEASE.total_seconds()
+        # ECS keeps whole minutes of AutoReleaseTime, rounding down: ask for
+        # a whole minute, so what it keeps is what was charged and checked.
+        release_by = math.floor((now + auto_s) / 60) * 60
+        auto_s = release_by - now
         # The floor holds by both clocks: acquire() checks it against the
         # later one, which it is given (Coordinator._acquire).
-        if now + auto_s - later < floor:
+        if release_by - later < floor:
             raise LimitReached(f"{v.name} could run only {max(auto_s, 0) / 60:.0f} more minutes within the run's "
                                f"VPS-hours and teardown deadline, under Alibaba Cloud's {floor / 60:.0f}-minute "
                                "minimum auto-release")
@@ -1145,6 +1194,10 @@ class Coordinator:
             # Without it, no later answer could be told to be about this
             # instance: refuse rather than charge an entry nothing resolves.
             raise vp.RemoteError(f"{v.name}: the provider's account can't be read (STS GetCallerIdentity)")
+        if v.provisioned and (provider_now is None or not math.isfinite(provider_now)):
+            # AutoReleaseTime is by the provider's clock: without it a skew
+            # could outlast the window charged.
+            raise vp.RemoteError(f"{v.name}: the provider's clock can't be read; nothing is charged without it")
         with self._lock:
             if v.provisioned and self.stopped:
                 raise LimitReached(self.stopped)
@@ -1164,22 +1217,26 @@ class Coordinator:
             lease = v.acquire(tags, when, token=key, created=lambda iid: key and self.budget.created(key, iid),
                               sending=lambda: key and self.budget.set(key, sent=True), now=later)
         except vp.ProvisionError as e:
-            if key:
-                if e.unbounded:
-                    # It may outlive its window: charged to the teardown
-                    # deadline until its deletion is confirmed.
-                    self.budget.extend(key, self.teardown_at)
-                if e.deleted:
-                    self.budget.set(key, delete_accepted=True, seen=True)
-                self._resolve(key)
-            self._not_inflight(key)
+            try:
+                if key:
+                    if e.unbounded:
+                        # It may outlive its window: charged to the teardown
+                        # deadline until its deletion is confirmed.
+                        self.budget.extend(key, self.teardown_at)
+                    if e.deleted:
+                        self.budget.set(key, delete_accepted=True, seen=True)
+                    self._resolve(key)
+            finally:
+                self._not_inflight(key)
             raise
         except BaseException as e:
             sent = key and self.budget.state["instances"][key].get("sent")
-            if key and not sent:
-                # Nothing went out: nothing can exist under the token.
-                self.budget.refund_none(key)
-            self._not_inflight(key)
+            try:
+                if key and not sent:
+                    # Nothing went out: nothing can exist under the token.
+                    self.budget.refund_none(key)
+            finally:
+                self._not_inflight(key)
             if isinstance(e, Exception) and not sent:
                 raise vp.RemoteError(f"{v.name}: provisioning failed before RunInstances: {e}") from e
             raise
@@ -1272,15 +1329,25 @@ class Coordinator:
             if deadline is not None and self.clock() + self.cfg.batch_s(late) > deadline:
                 return {"void": "the evaluation's deadline leaves no time for a batch at " + v.name
                                 + (f" (earlier batches: {' | '.join(whys)})" if whys else "")}
+            def check(need_s: float) -> None:
+                if not waiting():
+                    raise Abandoned("the client stopped waiting")
+                if deadline is not None and self.clock() + need_s > deadline:
+                    raise Abandoned("the evaluation's deadline leaves no time for the next runs")
+
             try:
                 with self._vp_locks[v.name]:
                     # The wait for the lock may have outlasted the deadline,
-                    # or the client.
+                    # or the client; and the batch ahead may have measured a
+                    # longer onset, which this batch starts with.
+                    late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
                     if deadline is not None and self.clock() + self.cfg.batch_s(late) > deadline:
                         return {"void": f"the evaluation's deadline passed while waiting for {v.name}"}
                     if not waiting():
                         return {"void": f"the client stopped waiting while {v.name} was busy"}
-                    r = self._batch(v, spec, res)
+                    r = self._batch(v, spec, res, check)
+            except Abandoned as e:
+                return {"void": f"{v.name}: {e}"}
             except LimitReached as e:
                 self.budget.note_limit(str(e))
                 return {"void": f"the run's live work stopped: {e}", "limit_reached": True}
@@ -1340,7 +1407,8 @@ class Coordinator:
             self._track_server(pid, None)
         return stopped
 
-    def _batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation) -> dict:
+    def _batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation,
+               check: Callable[[float], None] = lambda need_s: None) -> dict:
         c = self.cfg
         h = self._acquire(v)
         try:
@@ -1355,8 +1423,10 @@ class Coordinator:
             out = {"vantage": v.name, "address": h.lease.host.address, "region": h.lease.region,
                    "instance": h.lease.instance_id, "started": live.now_iso(),
                    "host_key_source": h.lease.host_key_source}
-            neg_late = self.onsets.largest(v.name) + c.ls.late_margin_s
-            neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res)
+            # The failing control's late exchange waits out its probes, so a
+            # block that begins within them is seen, not missed.
+            neg_late = max(self.onsets.largest(v.name), PROBE_S) + c.ls.late_margin_s
+            neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res, check)
             why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu)
             if why:
                 return {"void": f"{v.name}: {why}"}
@@ -1364,11 +1434,11 @@ class Coordinator:
             if onset is not None:
                 self.onsets.add(v.name, onset)
             late = self.onsets.largest(v.name) + c.ls.late_margin_s
-            pos = self._run_spec(h, key, POSITIVE, c.positive, late, False, res)
+            pos = self._run_spec(h, key, POSITIVE, c.positive, late, False, res, check)
             why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu)
             if why:
                 return {"void": f"{v.name}: {why}"}
-            cand = self._run_spec(h, key, CANDIDATE, spec, late, False, res)
+            cand = self._run_spec(h, key, CANDIDATE, spec, late, False, res, check)
             bad = [r for r in cand["runs"] if ladder.infra_stage(r)]
             if bad:
                 return {"void": f"{v.name}: the candidate's run failed at {bad[0].get('stage')}, before its traffic"}
@@ -1388,30 +1458,37 @@ class Coordinator:
             self._done_with(h)
 
     def _run_spec(self, h: _Held, key: str, label: str, data: bytes, late_after: float, probe: bool,
-                  res: Reservation) -> dict:
+                  res: Reservation, check: Callable[[float], None] = lambda need_s: None) -> dict:
         """k runs of one spec: its server on the test server, on k ports
-        from the cooldown table, and its client at the vantage point."""
+        from the cooldown table, and its client at the vantage point.
+        check(need_s) raises Abandoned when the client has stopped waiting,
+        or the deadline leaves less than need_s, before anything is spent."""
         c = self.cfg
         k = c.k
         run_s = k * c.per_run_s(late_after) + 30
-        ports = self.ports.lease(key, k, hold_s=run_s + SPEC_OVERHEAD_S, until=self.clock() + 2 * c.ls.cooldown(c.country),
-                                 server=self.server.address)
+        # A bounded lifetime is the backstop for a server whose coordinator
+        # dies before killing it. Its ports are held from the lease through
+        # the upload and the start, for that whole lifetime.
+        lifetime = int(run_s + SPEC_OVERHEAD_S + SERVER_SLACK_S)
+        owner = uuid.uuid4().hex
+        ports = self.ports.lease(key, k, hold_s=lifetime + SPEC_OVERHEAD_S,
+                                 until=self.clock() + 2 * c.ls.cooldown(c.country), server=self.server.address,
+                                 owner=owner)
         plist = ",".join(str(p) for p in ports)
         d = f"{self.root}/b-{uuid.uuid4().hex[:12]}"
         tag = label.replace(" ", "-")
         spec_path, out_path, arr_path = f"{d}/{tag}.json", f"{d}/{tag}.out", f"{d}/{tag}.arrivals"
         binary = f"{self.root}/glamour-loop"
+        stopped = True  # no server, nothing to stop
         try:
             self.server.put(spec_path, data)
-            # A bounded lifetime is the backstop for a server whose
-            # coordinator dies before killing it.
-            lifetime = int(run_s + SPEC_OVERHEAD_S + SERVER_SLACK_S)
             handle = self.server.spawn(["timeout", f"{lifetime}s", binary, "server", "--spec", spec_path,
                                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", c.forbidden_domain,
                                         "--arrivals", arr_path], out_path)
-            self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
-                                        "started": self.clock()})
+            stopped = False
             try:
+                self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
+                                            "started": self.clock()})
                 self._wait_ready(out_path)
                 h.lease.host.put(spec_path, data)
                 argv = [binary, "client", "--spec", spec_path, "--server", f"{self.server.address}:{ports[0]}",
@@ -1420,19 +1497,33 @@ class Coordinator:
                         "--late-timeout", go_duration(c.ls.late_timeout_s)]
                 if probe:
                     argv.append("--probe")
+                check(run_s)
                 self.budget.spend(res, k)
                 r = h.lease.host.run(argv, run_s)
             finally:
-                self.server.kill(handle)
-                self._track_server(handle, None)
+                stopped = self._stop_server(handle)
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
         finally:
-            self.ports.release(key, ports, server=self.server.address)
+            self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
         runs = parse_runs(r.stdout)
         if r.code not in (0, 1) or len(runs) != k:
             raise vp.RemoteError(f"{label}: the client exited {r.code} after {len(runs)} of {k} runs: "
                                  f"{r.stderr.strip()[-500:]}")
         return {"runs": runs, "ports": ports, "arrivals": arrivals}
+
+    def _stop_server(self, handle: str) -> bool:
+        """Kills a test-server glamour-loop and confirms it is gone (its
+        /proc entry missing). Unconfirmed, it stays tracked, for a restart
+        to stop, and its ports stay held for its lifetime."""
+        try:
+            self.server.kill(handle)
+            gone = self.server.run(["cat", f"/proc/{handle}/cmdline"], 30).code != 0
+        except vp.RemoteError as e:
+            logger.error("stopping test-server glamour-loop %s: %s", handle, e)
+            return False
+        if gone:
+            self._track_server(handle, None)
+        return gone
 
     def _wait_ready(self, out_path: str, timeout_s: float = 15.0) -> None:
         until = self.clock() + timeout_s

@@ -269,8 +269,13 @@ def live_approval(args) -> tuple:
                         getattr(args, "approver", None))
     if runs is None or hours is None or not who:
         raise SystemExit("a live run needs an approved limit: --approve-runs, --approve-vps-hours and --approver")
-    if runs < 1 or hours < 0:
-        raise SystemExit("--approve-runs must be at least 1 and --approve-vps-hours 0 or more")
+    import coordinator
+
+    try:
+        # The same check approve() makes, before the snapshot exists.
+        coordinator.check_approval(runs, hours, who)
+    except ValueError as e:
+        raise SystemExit(f"the approval: {e}")
     if not getattr(args, "out", None):
         raise SystemExit("a live run needs --out: its approval and records live in the run's directory")
     return runs, hours, who
