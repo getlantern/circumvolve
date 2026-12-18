@@ -805,7 +805,7 @@ def test_the_daemon_serves_evaluations(tmp_path, monkeypatch):
 
 
 def test_run_search_always_stops_sweeps_and_reports(tmp_path):
-    calls = []
+    calls, argvs = [], []
 
     class Proc:
         def poll(self):
@@ -822,10 +822,12 @@ def test_run_search_always_stops_sweeps_and_reports(tmp_path):
 
     with mock.patch.object(co.Client, "call", lambda self, req, timeout: calls.append(req["op"]) or {"ok": True}):
         with pytest.raises(RuntimeError):
-            run_search.with_coordinator(str(tmp_path), search, popen=lambda argv: calls.append(argv[-2:]) or Proc(),
+            run_search.with_coordinator(str(tmp_path), search,
+                                        popen=lambda argv: calls.append(argv[-2:]) or argvs.append(argv) or Proc(),
                                         call=lambda argv: calls.append(argv[-2]))
     assert calls[0] == ["serve", str(tmp_path)] and calls[1] == "ping"
     assert calls[2:] == ["shutdown", "waited", "sweep", "report"]
+    assert argvs[0][1] == os.path.join(str(tmp_path), "code", "coordinator.py")
 
 
 # The evaluator's in-country stage.

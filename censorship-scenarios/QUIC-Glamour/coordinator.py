@@ -854,7 +854,7 @@ def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
         remote_bin = f.read()
     cfg = Config(s.run_id, snap.run_dir, s.country, s.forbidden_domain, s.transfer_bytes, s.path_mtu, ls,
                  positive, remote_bin)
-    ports = PortTable(os.path.join(s.path(ls.state_dir), "ports.json"), ls.port_low, ls.port_high,
+    ports = PortTable(os.path.join(s.path(os.path.expanduser(ls.state_dir)), "ports.json"), ls.port_low, ls.port_high,
                       ls.cooldown(s.country))
     return Coordinator(cfg, hosts.server, hosts.primary, hosts.confirm, ports)
 

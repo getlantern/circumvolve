@@ -77,7 +77,8 @@ def with_coordinator(out: str, search, popen=subprocess.Popen, call=subprocess.c
 
     import coordinator
 
-    me = [sys.executable, os.path.join(HERE, "coordinator.py")]
+    # The run's own frozen coordinator, never the checkout's.
+    me = [sys.executable, os.path.join(out, "code", "coordinator.py")]
     proc = popen(me + ["serve", out])
     try:
         client = coordinator.Client(coordinator.socket_path(out))

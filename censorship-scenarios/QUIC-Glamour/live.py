@@ -85,9 +85,9 @@ class LiveSettings:
     cooldown_margin_s: float = 10.0
     port_low: int = 20000
     port_high: int = 32000
-    # The port cooldown table, shared by every live run, since a standing
-    # machine's ports stay blocked from one run to the next.
-    state_dir: str = "runs/live-state"
+    # The port cooldown table, shared by every live run and checkout, since
+    # a standing machine's ports stay blocked from one run to the next.
+    state_dir: str = "~/.circumvolve/quic-glamour/live-state"
     # glamour-loop for the vantage points and the test server.
     remote_bin: str = "bin/glamour-loop-linux-amd64"
     # VPS lifetimes: an instance idle this long is released; every
