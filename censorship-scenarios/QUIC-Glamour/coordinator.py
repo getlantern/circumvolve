@@ -1,0 +1,914 @@
+"""The coordinator: the in-country stage of a live search (glamour
+DESIGN.md §19.3 stage 4, §19.4, §19.10).
+
+It runs beside CircumVolve as one process per run (`coordinator.py serve`),
+since OpenEvolve's evaluations run in a process pool and in-country work
+must outlive any one of them: an instance is kept between batches, and
+released on the coordinator's own clock. Evaluations reach it over a Unix
+socket (Client). It owns:
+
+- **Ports** (PortTable): a cooldown table per vantage point, server address
+  and port, shared by every live run, so no run gets a port another run
+  touched within the country's residual block (180 s in China, 420 s in
+  Russia, plus a margin). The pool lies below the client's source ports.
+  Russia's block is per 4-tuple, so a fresh source port would do there; the
+  table rests the server port anyway, which costs throughput, not
+  correctness.
+- **Controls**: every batch runs the empty spec, which must fail as a drop
+  fails a run, and a framing builtin, which must pass every run, before the
+  candidate, all with the blocked SNI. Either going the wrong way voids the
+  batch, which runs again after void_wait_s, a bounded number of times.
+- **Onset**: the failing control's runs trace every datagram and send
+  probes, and the test server logs every arrival (harness/main.go). A
+  run's onset is when the first datagram from which none of the rest
+  arrived was sent, counted from its first datagram; none when its last
+  datagram arrived. The late exchange waits the largest onset among the
+  vantage point's controls of the last onset_window_s, plus a margin.
+  glamour-loop counts that wait from the end of the transfer, which is
+  after the Initial, so the exchange is never before the onset.
+- **Confirmation**: a spec at a success rate of at least one half runs k
+  more times at the second vantage point, with its own controls; its
+  success rate is the lower of the two, so it counts as an elite only if
+  both pass it.
+- **The budget** (Budget): an approved limit in in-country runs and
+  VPS-hours. Before an evaluation dispatches anything, it reserves the
+  worst case: both vantage points' batches with every retry, controls
+  included. A spec whose reservation doesn't fit isn't dispatched and is
+  void. VPS-hours are instance lifetimes, from provisioning to release,
+  enforced by tick(): an instance idle for idle_release_s is released;
+  once the lifetimes, with the time the live instances would take to
+  release, reach the limit, every instance is released and none is
+  provisioned again; past the run's teardown deadline every instance is
+  released. On start, a sweep by tag releases instances a crashed
+  coordinator of the run left behind. The limit comes from the run's
+  approvals file, which only `coordinator.py approve` writes: nothing the
+  run does raises it.
+"""
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import random
+import socket
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import ladder  # noqa: E402
+import live  # noqa: E402
+import vantage as vp  # noqa: E402
+from glamour_spec import parse_runs  # noqa: E402
+from middlebox import go_duration  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+EMPTY_SPEC = b'{"shaping":1}'
+NEGATIVE, POSITIVE, CANDIDATE = ladder.NEGATIVE, ladder.POSITIVE, ladder.CANDIDATE
+LABELS = (NEGATIVE, POSITIVE, CANDIDATE)
+
+# How long the probes run after a run's first datagram (harness/main.go).
+PROBE_S = 10.0
+# Starting the server and copying files, per spec of a batch.
+SPEC_OVERHEAD_S = 30.0
+
+
+class LimitReached(Exception):
+    """The run's approved live work doesn't cover what a spec needs."""
+
+
+class NoPorts(Exception):
+    """No server port cooled down in time."""
+
+
+@contextmanager
+def _flock(path: str):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _read(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+class PortTable:
+    """Server ports per (vantage point, its address, the server's address):
+    a port is free when no run touched it within cooldown_s. A lease marks
+    its ports as in use until hold_s from now, so a coordinator that dies
+    holding them frees them after hold_s plus the cooldown; release() marks
+    them used now. Persisted under a file lock, for every run sharing the
+    state directory."""
+
+    def __init__(self, path: str, low: int, high: int, cooldown_s: float,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+                 rng: Optional[random.Random] = None):
+        if not 1024 <= low < high <= 32768:
+            raise ValueError(f"the port pool [{low}, {high}) must lie below the client's source ports (32768+)")
+        self.path, self.low, self.high, self.cooldown_s = path, low, high, cooldown_s
+        self.clock, self.sleep, self.rng = clock, sleep, rng or random.SystemRandom()
+
+    def _free(self, used: Dict[str, float], now: float) -> List[int]:
+        return [p for p in range(self.low, self.high) if now - used.get(str(p), -1e18) >= self.cooldown_s]
+
+    def try_lease(self, key: str, n: int, hold_s: float) -> Optional[List[int]]:
+        with _flock(self.path):
+            table = _read(self.path, {})
+            used = table.setdefault(key, {})
+            now = self.clock()
+            free = self._free(used, now)
+            if len(free) < n:
+                return None
+            start = self.rng.randrange(len(free))
+            got = [free[(start + i) % len(free)] for i in range(n)]
+            for p in got:
+                used[str(p)] = now + hold_s
+            live.write_json(self.path, table)
+            return got
+
+    def lease(self, key: str, n: int, hold_s: float, until: float) -> List[int]:
+        """n ports free under key, waiting for them to cool down until the
+        clock reaches until."""
+        while True:
+            got = self.try_lease(key, n, hold_s)
+            if got is not None:
+                return got
+            if self.clock() >= until:
+                raise NoPorts(f"fewer than {n} server ports cooled down for {key} in time")
+            self.sleep(min(5.0, max(0.1, until - self.clock())))
+
+    def release(self, key: str, ports: List[int]) -> None:
+        with _flock(self.path):
+            table = _read(self.path, {})
+            used = table.setdefault(key, {})
+            now = self.clock()
+            for p in ports:
+                used[str(p)] = now
+            live.write_json(self.path, table)
+
+
+# Approvals: the only source of the run's limit.
+
+def approvals_path(run_dir: str) -> str:
+    return os.path.join(run_dir, "live", "approvals.jsonl")
+
+
+def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str = "") -> dict:
+    """Records a new approval of the run's live work: the limit from then
+    on. Only an operator calls this (make_config.py when the run is
+    created, `coordinator.py approve` later); the coordinator and the
+    evaluator never do."""
+    if runs < 0 or not (vps_hours >= 0) or not approver.strip():
+        raise ValueError("an approval names its approver and limits of 0 or more")
+    rec = {"at": live.now_iso(), "approver": approver.strip(), "runs": int(runs), "vps_hours": float(vps_hours),
+           "note": note}
+    path = approvals_path(run_dir)
+    with _flock(path):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+    return rec
+
+
+def current_approval(run_dir: str) -> Optional[dict]:
+    try:
+        with open(approvals_path(run_dir), encoding="utf-8") as f:
+            lines = [l for l in f if l.strip()]
+    except OSError:
+        return None
+    return json.loads(lines[-1]) if lines else None
+
+
+class Budget:
+    """The run's live work against its approved limit, in in-country runs
+    and VPS-hours, persisted in <run_dir>/live/ledger.json."""
+
+    def __init__(self, run_dir: str, clock: Callable[[], float] = time.time):
+        self.run_dir, self.clock = run_dir, clock
+        self.path = os.path.join(run_dir, "live", "ledger.json")
+        self._lock = threading.RLock()
+        self.state = _read(self.path, None) or {
+            "runs_used": 0, "instances": {}, "limit_reached": [], "teardown_at": None, "stops": []}
+        self.reserved = 0  # never persisted: a restart holds no reservation
+
+    def _save(self) -> None:
+        live.write_json(self.path, self.state)
+
+    def limit(self) -> dict:
+        a = current_approval(self.run_dir)
+        return {"runs": 0, "vps_hours": 0.0} if a is None else a
+
+    def reserve(self, runs: int, hours: float, now: float, live_instances: int, release_s: float) -> "Reservation":
+        """Reserves runs, and checks that hours more of VPS lifetime fit;
+        LimitReached otherwise."""
+        with self._lock:
+            lim = self.limit()
+            left = lim["runs"] - self.state["runs_used"] - self.reserved
+            if runs > left:
+                raise LimitReached(f"a spec needs up to {runs} in-country runs, controls, retries and confirmation "
+                                   f"included, and {max(left, 0)} of the {lim['runs']} approved are left")
+            have = lim["vps_hours"] - self.vps_hours(now) - live_instances * release_s / 3600
+            if hours > have:
+                raise LimitReached(f"a spec needs up to {hours:.2f} more VPS-hours and {max(have, 0):.2f} of the "
+                                   f"{lim['vps_hours']:g} approved are left")
+            self.reserved += runs
+            return Reservation(runs)
+
+    def spend(self, r: "Reservation", runs: int) -> None:
+        with self._lock:
+            if runs > r.runs:
+                raise LimitReached(f"{runs} runs dispatched past the {r.runs} reserved")
+            r.runs -= runs
+            self.reserved -= runs
+            self.state["runs_used"] += runs
+            self._save()
+
+    def free(self, r: "Reservation") -> None:
+        with self._lock:
+            self.reserved -= r.runs
+            r.runs = 0
+
+    def started(self, iid: str, vantage: str, at: float) -> None:
+        with self._lock:
+            self.state["instances"][iid] = {"vantage": vantage, "start": at, "end": None}
+            self._save()
+
+    def ended(self, iid: str, at: float) -> None:
+        with self._lock:
+            rec = self.state["instances"].get(iid)
+            if rec is not None and rec["end"] is None:
+                rec["end"] = at
+                self._save()
+
+    def open_instances(self) -> List[str]:
+        return [i for i, r in self.state["instances"].items() if r["end"] is None]
+
+    def vps_hours(self, now: float) -> float:
+        return sum(((r["end"] if r["end"] is not None else now) - r["start"])
+                   for r in self.state["instances"].values()) / 3600
+
+    def note_limit(self, why: str) -> None:
+        with self._lock:
+            self.state["limit_reached"].append({"at": live.now_iso(), "why": why})
+            self._save()
+
+    def note_stop(self, why: str) -> None:
+        with self._lock:
+            self.state["stops"].append({"at": live.now_iso(), "why": why})
+            self._save()
+
+
+@dataclass
+class Reservation:
+    runs: int
+
+
+# Onset.
+
+def arrived_by_port(log: str) -> Dict[int, set]:
+    out: Dict[int, set] = {}
+    for line in log.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            a = json.loads(line)
+        except ValueError:
+            continue
+        if "arrival" in a:
+            out.setdefault(int(a.get("port", 0)), set()).add(a["arrival"])
+    return out
+
+
+def _port(run: dict) -> int:
+    try:
+        return int(run.get("server_addr", "").rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def run_onset(run: dict, arrived: set) -> Optional[float]:
+    """When sustained loss began in a traced run, in seconds from its first
+    datagram: the send time of the first datagram from which none of the
+    rest arrived, not the first one lost. None when its last datagram
+    arrived, or it sent nothing. Writes the socket refused never left, and
+    are left out."""
+    sent = [s for s in run.get("trace") or [] if s.get("ok")]
+    if not sent or sent[-1]["id"] in arrived:
+        return None
+    i = len(sent) - 1
+    while i > 0 and sent[i - 1]["id"] not in arrived:
+        i -= 1
+    return float(sent[i]["t_ms"]) / 1000
+
+
+def batch_onset(runs: List[dict], log: str) -> Optional[float]:
+    """The largest onset among a control's runs, or None when none set
+    one."""
+    by_port = arrived_by_port(log)
+    got = [o for o in (run_onset(r, by_port.get(_port(r), set())) for r in runs) if o is not None]
+    return max(got) if got else None
+
+
+class Onsets:
+    """The onsets measured at each vantage point, in <run_dir>/live/."""
+
+    def __init__(self, run_dir: str, window_s: float, prior: float, clock: Callable[[], float] = time.time):
+        self.path = os.path.join(run_dir, "live", "onsets.json")
+        self.window_s, self.prior, self.clock = window_s, prior, clock
+        self._lock = threading.Lock()
+
+    def add(self, vantage: str, onset: float) -> None:
+        with self._lock:
+            got = _read(self.path, [])
+            got.append({"vantage": vantage, "at": self.clock(), "onset_s": onset})
+            live.write_json(self.path, got)
+
+    def largest(self, vantage: str) -> float:
+        """The largest onset among the vantage point's recent controls, or,
+        before any, the country's rung's modelled onset."""
+        now = self.clock()
+        recent = [o["onset_s"] for o in _read(self.path, [])
+                  if o["vantage"] == vantage and now - o["at"] <= self.window_s]
+        return max(recent) if recent else self.prior
+
+
+# Judging a batch.
+
+def control_void(label: str, runs: List[dict], k: int, mtu: int) -> Optional[str]:
+    """Why a control voids its batch, or None. A real censor keeps no log we
+    can read, so the blocked control must only fail as a drop fails a run;
+    the framing builtin must pass every run (§19.4)."""
+    if label == NEGATIVE:
+        if len(runs) != k:
+            return f"the empty spec made {len(runs)} of {k} runs"
+        for r in runs:
+            if ladder.succeeded(r, mtu):
+                return "the empty spec passed: the censor isn't blocking this path now"
+            if not ladder.drop_failure(r):
+                return (f"the empty spec didn't fail as a drop fails it ({ladder.summary([r])}): something "
+                        "other than the censor stopped it")
+        return None
+    if label == POSITIVE and ladder.success_rate(runs, k, mtu) < 1:
+        return f"the framing builtin failed on this path ({ladder.summary(runs) or 'no runs'}): the path or server is broken"
+    return None
+
+
+@dataclass
+class Config:
+    run_id: str
+    run_dir: str
+    country: str
+    forbidden_domain: str
+    transfer_bytes: int
+    path_mtu: int
+    ls: live.LiveSettings
+    positive: bytes  # the framing builtin
+    remote_bin: bytes  # glamour-loop for linux
+
+    @property
+    def k(self) -> int:
+        return self.ls.runs
+
+    def per_run_s(self, late_after: float) -> float:
+        return self.ls.run_timeout_s + late_after + self.ls.late_timeout_s + PROBE_S + 5
+
+    def batch_s(self, late_after: float) -> float:
+        return 3 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
+
+    def worst_runs(self) -> int:
+        """The most runs one spec can dispatch: three specs, k runs each,
+        every batch retried, at both vantage points."""
+        return 2 * (self.ls.void_retries + 1) * 3 * self.k
+
+
+@dataclass
+class _Held:
+    lease: vp.Lease
+    started: float
+    last_used: float
+    busy: int = 0
+    released: bool = False
+    prepared: bool = False
+
+
+class Coordinator:
+    def __init__(self, cfg: Config, server: vp.RemoteHost, primary: vp.VantagePoint, confirm: vp.VantagePoint,
+                 ports: PortTable, clock: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep):
+        self.cfg, self.server, self.clock, self.sleep = cfg, server, clock, sleep
+        self.vps = {primary.name: primary, confirm.name: confirm}
+        self.primary, self.confirm = primary, confirm
+        self.ports = ports
+        self.budget = Budget(cfg.run_dir, clock)
+        self.onsets = Onsets(cfg.run_dir, cfg.ls.onset_window_s,
+                             ladder.RUNGS[live.GATE_RUNG[cfg.country]].onset_s, clock)
+        self.held: Dict[str, _Held] = {}
+        self._lock = threading.RLock()
+        self._vp_locks = {n: threading.Lock() for n in self.vps}
+        # Why no more instances may be provisioned, once one applies.
+        self.stopped: Optional[str] = None
+        self.root = f"/tmp/qg-{cfg.run_id}"
+        self.server_prepared = False
+
+    # Lifecycle.
+
+    @property
+    def teardown_at(self) -> float:
+        return self.budget.state["teardown_at"]
+
+    def start(self) -> List[str]:
+        """Fixes the run's teardown deadline (once, across restarts), and
+        sweeps instances a crashed coordinator of this run left behind.
+        Returns the IDs swept."""
+        now = self.clock()
+        if self.budget.state["teardown_at"] is None:
+            self.budget.state["teardown_at"] = now + self.cfg.ls.teardown_after_h * 3600
+            self.budget._save()
+        return self.sweep(vp.sweep_tags(self.cfg.run_id))
+
+    def sweep(self, tags: Dict[str, str]) -> List[str]:
+        swept = []
+        now = self.clock()
+        for v in self.vps.values():
+            try:
+                got = v.sweep(tags)
+            except Exception as e:
+                logger.error("sweeping %s: %s", v.name, e)
+                continue
+            for inst in got:
+                swept.append(inst.id)
+                if inst.id not in self.budget.state["instances"]:
+                    # Provisioned but never recorded: charged from its
+                    # creation when the provider says, else from now.
+                    self.budget.started(inst.id, v.name, _parse_time(inst.created) or now)
+                self.budget.ended(inst.id, now)
+        return swept
+
+    def deadline_utc(self) -> datetime:
+        return datetime.fromtimestamp(self.teardown_at, timezone.utc)
+
+    def tick(self) -> None:
+        """Enforces VPS lifetimes on the coordinator's own clock: the
+        teardown deadline, the VPS-hour limit, then idle release."""
+        now = self.clock()
+        with self._lock:
+            live_held = [h for h in self.held.values() if not h.released and h.lease.provisioned]
+            if self.teardown_at is not None and now >= self.teardown_at:
+                self._stop("the run's teardown deadline passed")
+                return
+            lim = self.budget.limit()["vps_hours"]
+            if self.budget.vps_hours(now) + len(live_held) * self.cfg.ls.release_estimate_s / 3600 >= lim:
+                self._stop(f"the run reached its limit of {lim:g} VPS-hours")
+                return
+            for name, h in list(self.held.items()):
+                if not h.released and h.busy == 0 and now - h.last_used >= self.cfg.ls.idle_release_s:
+                    self._release(name, "idle")
+
+    def _stop(self, why: str) -> None:
+        if self.stopped is None:
+            self.stopped = why
+            self.budget.note_stop(why)
+        for name in list(self.held):
+            self._release(name, why)
+
+    def shutdown(self, why: str = "the run ended") -> None:
+        with self._lock:
+            self._stop(why)
+
+    def _release(self, name: str, why: str) -> None:
+        h = self.held.pop(name, None)
+        if h is None or h.released:
+            return
+        h.released = True
+        try:
+            self.vps[name].release(h.lease)
+        except Exception as e:
+            logger.error("releasing %s (%s): %s; the sweep must catch it", name, why, e)
+            return
+        if h.lease.provisioned:
+            self.budget.ended(h.lease.instance_id, self.clock())
+
+    def _acquire(self, v: vp.VantagePoint) -> _Held:
+        """The vantage point's held host, provisioned if none is held.
+        Called with the vantage point's lock."""
+        with self._lock:
+            h = self.held.get(v.name)
+            if h is not None and not h.released:
+                h.busy += 1
+                return h
+            if v.provisioned and self.teardown_at is not None and self.clock() >= self.teardown_at:
+                self._stop("the run's teardown deadline passed")
+            if v.provisioned and self.stopped:
+                raise LimitReached(self.stopped)
+        lease = v.acquire(vp.run_tags(self.cfg.run_id, v.name, self.deadline_utc()), self.deadline_utc())
+        now = self.clock()
+        with self._lock:
+            if lease.provisioned:
+                self.budget.started(lease.instance_id, v.name, now)
+            h = _Held(lease, now, now, busy=1)
+            self.held[v.name] = h
+            if v.provisioned and self.stopped:
+                # Stopped while it was being provisioned.
+                self._release(v.name, self.stopped)
+                raise LimitReached(self.stopped)
+        return h
+
+    def _done_with(self, h: _Held) -> None:
+        with self._lock:
+            h.busy -= 1
+            h.last_used = self.clock()
+
+    # Evaluation.
+
+    def evaluate(self, spec: bytes, content_hash: str, deadline: Optional[float] = None) -> dict:
+        """The spec's in-country result: {"void": why} when it couldn't be
+        scored, else its success rate, its batches and whether it
+        confirmed."""
+        c = self.cfg
+        now = self.clock()
+        hours = sum(self._batch_hours(v) for v in (self.primary, self.confirm))
+        try:
+            with self._lock:
+                if self.stopped and (self.primary.provisioned or self.confirm.provisioned):
+                    raise LimitReached(self.stopped)
+                live_n = sum(1 for h in self.held.values() if not h.released and h.lease.provisioned)
+                res = self.budget.reserve(c.worst_runs(), hours, now, live_n, c.ls.release_estimate_s)
+        except LimitReached as e:
+            self.budget.note_limit(str(e))
+            return {"void": f"the run's approved live work is used up: {e}", "limit_reached": True}
+        try:
+            p = self._confirmed_batch(self.primary, spec, res, deadline)
+            if "void" in p:
+                return p
+            out = {"primary": p, "confirm": None, "evidence": live.EVIDENCE}
+            rate = p["success_rate"]
+            if rate >= live.PASS_RATE:
+                cf = self._confirmed_batch(self.confirm, spec, res, deadline)
+                if "void" in cf:
+                    return {"void": f"confirmation at {self.confirm.name}: {cf['void']}",
+                            "limit_reached": cf.get("limit_reached", False), "primary": p}
+                out["confirm"] = cf
+                rate = min(rate, cf["success_rate"])
+            out["success_rate"] = rate
+            out["confirmed"] = out["confirm"] is not None
+            out["elite"] = out["confirmed"] and rate >= live.PASS_RATE
+            return out
+        finally:
+            self.budget.free(res)
+
+    def _batch_hours(self, v: vp.VantagePoint) -> float:
+        if not v.provisioned:
+            return 0.0
+        c = self.cfg
+        late = self.onsets.largest(v.name) + c.ls.late_margin_s
+        per_try = c.batch_s(late) + c.ls.void_wait_s
+        return ((c.ls.void_retries + 1) * per_try + c.ls.provision_timeout_s + c.ls.release_estimate_s) / 3600
+
+    def _confirmed_batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation,
+                         deadline: Optional[float]) -> dict:
+        """A batch at v, run again while its controls void it, up to
+        void_retries more times."""
+        whys = []
+        for attempt in range(self.cfg.ls.void_retries + 1):
+            if attempt:
+                self.sleep(self.cfg.ls.void_wait_s)
+            late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
+            if deadline is not None and self.clock() + self.cfg.batch_s(late) > deadline:
+                return {"void": "the evaluation's deadline leaves no time for a batch at " + v.name
+                                + (f" (earlier batches: {' | '.join(whys)})" if whys else "")}
+            try:
+                with self._vp_locks[v.name]:
+                    r = self._batch(v, spec, res)
+            except LimitReached as e:
+                self.budget.note_limit(str(e))
+                return {"void": f"the run's live work stopped: {e}", "limit_reached": True}
+            except (vp.RemoteError, NoPorts) as e:
+                whys.append(str(e))
+                continue
+            if "void" in r:
+                whys.append(r["void"])
+                continue
+            return r
+        return {"void": f"{v.name}: still void after {len(whys)} batches: " + " | ".join(whys)}
+
+    def _prepare(self, host: vp.RemoteHost) -> str:
+        path = f"{self.root}/glamour-loop"
+        host.put(path, self.cfg.remote_bin, 0o755)
+        return path
+
+    def _batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation) -> dict:
+        c = self.cfg
+        h = self._acquire(v)
+        try:
+            if not h.prepared:
+                self._prepare(h.lease.host)
+                h.prepared = True
+            if not self.server_prepared:
+                self._prepare(self.server)
+                self.server_prepared = True
+            key = f"{v.name}|{h.lease.host.address}|{self.server.address}"
+            started = self.clock()
+            out = {"vantage": v.name, "address": h.lease.host.address, "region": h.lease.region,
+                   "instance": h.lease.instance_id, "started": live.now_iso()}
+            neg_late = self.onsets.largest(v.name) + c.ls.late_margin_s
+            neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res)
+            why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu)
+            if why:
+                return {"void": f"{v.name}: {why}"}
+            onset = batch_onset(neg["runs"], neg["arrivals"])
+            if onset is not None:
+                self.onsets.add(v.name, onset)
+            late = self.onsets.largest(v.name) + c.ls.late_margin_s
+            pos = self._run_spec(h, key, POSITIVE, c.positive, late, False, res)
+            why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu)
+            if why:
+                return {"void": f"{v.name}: {why}"}
+            cand = self._run_spec(h, key, CANDIDATE, spec, late, False, res)
+            bad = [r for r in cand["runs"] if ladder.infra_stage(r)]
+            if bad:
+                return {"void": f"{v.name}: the candidate's run failed at {bad[0].get('stage')}, before its traffic"}
+            rate = ladder.success_rate(cand["runs"], c.k, c.path_mtu)
+            out.update({
+                "success_rate": rate,
+                "passed": rate >= live.PASS_RATE,
+                "runs": ladder.summary(cand["runs"]) or "no runs",
+                "onset_s": onset,
+                "late_after_s": late,
+                "controls": {NEGATIVE: ladder.summary(neg["runs"]), POSITIVE: ladder.summary(pos["runs"])},
+                "ports": {NEGATIVE: neg["ports"], POSITIVE: pos["ports"], CANDIDATE: cand["ports"]},
+                "elapsed_s": round(self.clock() - started, 1),
+            })
+            return out
+        finally:
+            self._done_with(h)
+
+    def _run_spec(self, h: _Held, key: str, label: str, data: bytes, late_after: float, probe: bool,
+                  res: Reservation) -> dict:
+        """k runs of one spec: its server on the test server, on k ports
+        from the cooldown table, and its client at the vantage point."""
+        c = self.cfg
+        k = c.k
+        run_s = k * c.per_run_s(late_after) + 30
+        ports = self.ports.lease(key, k, hold_s=run_s + SPEC_OVERHEAD_S, until=self.clock() + 2 * c.ls.cooldown(c.country))
+        plist = ",".join(str(p) for p in ports)
+        d = f"{self.root}/b-{uuid.uuid4().hex[:12]}"
+        tag = label.replace(" ", "-")
+        spec_path, out_path, arr_path = f"{d}/{tag}.json", f"{d}/{tag}.out", f"{d}/{tag}.arrivals"
+        binary = f"{self.root}/glamour-loop"
+        try:
+            self.server.put(spec_path, data)
+            handle = self.server.spawn([binary, "server", "--spec", spec_path, "--listen", "0.0.0.0:0",
+                                        "--ports", plist, "--sni", c.forbidden_domain, "--arrivals", arr_path],
+                                       out_path)
+            try:
+                self._wait_ready(out_path)
+                h.lease.host.put(spec_path, data)
+                argv = [binary, "client", "--spec", spec_path, "--server", f"{self.server.address}:{ports[0]}",
+                        "--ports", plist, "--sni", c.forbidden_domain, "--bytes", str(c.transfer_bytes),
+                        "--timeout", go_duration(c.ls.run_timeout_s), "--late-after", go_duration(late_after),
+                        "--late-timeout", go_duration(c.ls.late_timeout_s)]
+                if probe:
+                    argv.append("--probe")
+                self.budget.spend(res, k)
+                r = h.lease.host.run(argv, run_s)
+            finally:
+                self.server.kill(handle)
+            arrivals = self.server.read(arr_path).decode("utf-8", "replace")
+        finally:
+            self.ports.release(key, ports)
+        runs = parse_runs(r.stdout)
+        if r.code not in (0, 1) or len(runs) != k:
+            raise vp.RemoteError(f"{label}: the client exited {r.code} after {len(runs)} of {k} runs: "
+                                 f"{r.stderr.strip()[-500:]}")
+        return {"runs": runs, "ports": ports, "arrivals": arrivals}
+
+    def _wait_ready(self, out_path: str, timeout_s: float = 15.0) -> None:
+        until = self.clock() + timeout_s
+        while True:
+            text = self.server.read(out_path).decode("utf-8", "replace")
+            if any(l.startswith("ready ") for l in text.splitlines()):
+                return
+            if self.clock() >= until:
+                raise vp.RemoteError(f"the test server's glamour-loop never got ready: {text.strip()[-300:]}")
+            self.sleep(0.5)
+
+    def report(self) -> dict:
+        now = self.clock()
+        lim = self.budget.limit()
+        return {
+            "limit": {"runs": lim["runs"], "vps_hours": lim["vps_hours"], "approver": lim.get("approver")},
+            "runs_used": self.budget.state["runs_used"],
+            "runs_reserved": self.budget.reserved,
+            "vps_hours_used": round(self.budget.vps_hours(now), 4),
+            "instances_live": [h.lease.instance_id for h in self.held.values()
+                               if not h.released and h.lease.provisioned],
+            "limit_reached": self.budget.state["limit_reached"],
+            "stopped": self.stopped,
+            "teardown_at": self.teardown_at,
+        }
+
+
+def _parse_time(s: str) -> Optional[float]:
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+# The daemon and its client.
+
+def socket_path(run_dir: str) -> str:
+    """A short path for the run's socket: Unix socket paths are limited to
+    about 100 bytes, which a run directory can exceed."""
+    h = hashlib.sha256(os.path.abspath(run_dir).encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"qg-{h}.sock")
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            req = json.loads(self.rfile.readline())
+            resp = self.server.dispatch(req)
+        except Exception as e:
+            logger.exception("coordinator request")
+            resp = {"void": f"the coordinator failed: {e!r}"}
+        self.wfile.write((json.dumps(resp) + "\n").encode())
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, coord: Coordinator, path: str, tick_s: float = 5.0):
+        if os.path.exists(path):
+            os.unlink(path)
+        super().__init__(path, _Handler)
+        self.coord, self.tick_s = coord, tick_s
+        self._stop = threading.Event()
+        self._ticker = threading.Thread(target=self._tick, daemon=True)
+
+    def _tick(self):
+        while not self._stop.wait(self.tick_s):
+            try:
+                self.coord.tick()
+            except Exception:
+                logger.exception("tick")
+
+    def serve(self):
+        self._ticker.start()
+        try:
+            self.serve_forever(poll_interval=0.2)
+        finally:
+            self._stop.set()
+            self.coord.shutdown()
+
+    def dispatch(self, req: dict) -> dict:
+        op = req.get("op")
+        if op == "evaluate":
+            return self.coord.evaluate(base64.b64decode(req["spec_b64"]), req["content_hash"], req.get("deadline"))
+        if op == "report":
+            return self.coord.report()
+        if op == "ping":
+            return {"ok": True}
+        if op == "shutdown":
+            threading.Thread(target=self.shutdown, daemon=True).start()
+            return {"ok": True}
+        return {"void": f"unknown op {op!r}"}
+
+
+class Client:
+    def __init__(self, path: str):
+        self.path = path
+
+    def call(self, req: dict, timeout: Optional[float]) -> dict:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(self.path)
+            s.sendall((json.dumps(req) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            s.close()
+        return json.loads(buf)
+
+    def evaluate(self, spec: bytes, content_hash: str, deadline: float) -> dict:
+        """The coordinator's verdict, waiting no later than the wall-clock
+        deadline; a coordinator that can't be reached gives a void."""
+        try:
+            return self.call({"op": "evaluate", "spec_b64": base64.b64encode(spec).decode(),
+                              "content_hash": content_hash, "deadline": deadline},
+                             max(1.0, deadline - time.time() + 30))
+        except (OSError, ValueError) as e:
+            return {"void": f"the coordinator at {self.path} couldn't be reached: {e}"}
+
+
+def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
+                  ssh: Optional[Callable[[str, str, str], vp.RemoteHost]] = None) -> Coordinator:
+    """The coordinator of a live run, from its frozen snapshot: settings,
+    hosts file, framing builtin and glamour-loop for linux."""
+    import snapshot
+    import yaml
+
+    snap = snapshot.open_run(run_dir)
+    s = snap.settings
+    if s.fitness != "live":
+        raise SystemExit(f"{run_dir} isn't a live run")
+    ls = live.live_settings(s.live)
+    with open(snap.live_file("hosts.yaml"), encoding="utf-8") as f:
+        hosts_cfg = yaml.safe_load(f) or {}
+    hosts = vp.load_hosts(hosts_cfg, s.country, os.path.join(snap.run_dir, "live", "known_hosts"),
+                          ls.provision_timeout_s, ecs=ecs, ssh=ssh)
+    with open(snap.live_file("positive.json"), "rb") as f:
+        positive = f.read()
+    with open(snap.live_file("glamour-loop"), "rb") as f:
+        remote_bin = f.read()
+    cfg = Config(s.run_id, snap.run_dir, s.country, s.forbidden_domain, s.transfer_bytes, s.path_mtu, ls,
+                 positive, remote_bin)
+    ports = PortTable(os.path.join(s.path(ls.state_dir), "ports.json"), ls.port_low, ls.port_high,
+                      ls.cooldown(s.country))
+    return Coordinator(cfg, hosts.server, hosts.primary, hosts.confirm, ports)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="The QUIC-Glamour live coordinator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("serve", help="run the coordinator for a live run until stopped")
+    p.add_argument("run_dir")
+    p = sub.add_parser("stop", help="stop a running coordinator, releasing every instance")
+    p.add_argument("run_dir")
+    p = sub.add_parser("report", help="the run's gate counts, disagreements and live work")
+    p.add_argument("run_dir")
+    p = sub.add_parser("sweep", help="release instances a crashed coordinator left behind")
+    p.add_argument("run_dir")
+    p.add_argument("--all-runs", action="store_true", help="every instance any live run of the scenario tagged")
+    p = sub.add_parser("approve", help="record a new approval of the run's live work, its limit from now on")
+    p.add_argument("run_dir")
+    p.add_argument("--runs", type=int, required=True)
+    p.add_argument("--vps-hours", type=float, required=True)
+    p.add_argument("--approver", required=True)
+    p.add_argument("--note", default="")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    run_dir = os.path.abspath(a.run_dir)
+    if a.cmd == "approve":
+        print(json.dumps(approve(run_dir, a.runs, a.vps_hours, a.approver, a.note)))
+        return 0
+    if a.cmd == "report":
+        out = {"gate": live.Records(run_dir).report()}
+        try:
+            out["live"] = Client(socket_path(run_dir)).call({"op": "report"}, 10)
+        except OSError:
+            b = Budget(run_dir)
+            out["live"] = {"limit": b.limit(), "runs_used": b.state["runs_used"],
+                           "vps_hours_used": round(b.vps_hours(time.time()), 4),
+                           "limit_reached": b.state["limit_reached"], "coordinator": "not running"}
+        print(json.dumps(out, indent=2))
+        return 0
+    if a.cmd == "stop":
+        print(json.dumps(Client(socket_path(run_dir)).call({"op": "shutdown"}, 30)))
+        return 0
+    coord = from_snapshot(run_dir)
+    if a.cmd == "sweep":
+        print(json.dumps({"swept": coord.sweep(vp.sweep_tags(None if a.all_runs else coord.cfg.run_id))}))
+        return 0
+    swept = coord.start()
+    if swept:
+        logger.warning("swept %d instances a crashed coordinator left: %s", len(swept), swept)
+    srv = Server(coord, socket_path(run_dir))
+    logger.info("coordinator for %s on %s", run_dir, srv.server_address)
+    srv.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

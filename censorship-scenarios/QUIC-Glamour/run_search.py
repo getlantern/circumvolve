@@ -39,6 +39,9 @@ def main():
     ap.add_argument("--country", default="cn")
     ap.add_argument("--max-level", type=int, default=6)
     ap.add_argument("--fitness", default="ladder")
+    ap.add_argument("--approve-runs", type=int, help="live: the approved limit of in-country runs")
+    ap.add_argument("--approve-vps-hours", type=float, help="live: the approved limit of VPS-hours")
+    ap.add_argument("--approver", help="live: who approved the limit")
     ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--iterations", type=int)
     ap.add_argument("--score-seeds", action="store_true")
@@ -52,10 +55,50 @@ def main():
         argv.append("--score-seeds")
     if a.rungs:
         argv += ["--rungs", a.rungs]
+    if a.fitness == "live":
+        for flag, v in (("--approve-runs", a.approve_runs), ("--approve-vps-hours", a.approve_vps_hours),
+                        ("--approver", a.approver)):
+            if v is not None:
+                argv += [flag, str(v)]
     make_config.main(argv)
     cmd, env = launch(out, a.iterations)
     print(json.dumps({"run": out, "command": cmd}))
-    return subprocess.call(cmd, env=env)
+    if a.fitness != "live":
+        return subprocess.call(cmd, env=env)
+    return with_coordinator(out, lambda: subprocess.call(cmd, env=env))
+
+
+def with_coordinator(out: str, search, popen=subprocess.Popen, call=subprocess.call, wait_s: float = 30.0) -> int:
+    """Runs search with the live run's coordinator beside it (§19.10), and
+    afterwards, however the search ends, stops it, which releases every
+    instance, sweeps the run's tag for any left behind, and prints the
+    run's report: gate counts, disagreements and live work."""
+    import time
+
+    import coordinator
+
+    me = [sys.executable, os.path.join(HERE, "coordinator.py")]
+    proc = popen(me + ["serve", out])
+    try:
+        client = coordinator.Client(coordinator.socket_path(out))
+        until = time.monotonic() + wait_s
+        while True:
+            try:
+                client.call({"op": "ping"}, 5)
+                break
+            except OSError:
+                if proc.poll() is not None or time.monotonic() >= until:
+                    raise SystemExit("the live coordinator didn't start")
+                time.sleep(0.5)
+        return search()
+    finally:
+        try:
+            coordinator.Client(coordinator.socket_path(out)).call({"op": "shutdown"}, 30)
+            proc.wait(timeout=600)
+        except Exception:
+            proc.kill()
+        call(me + ["sweep", out])
+        call(me + ["report", out])
 
 
 def launch(out: str, iterations=None) -> tuple:

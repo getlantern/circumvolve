@@ -101,6 +101,22 @@ def render_script(rung: Rung, forbidden_domain: str) -> str:
     return text.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.strip().lower().rstrip(".")).replace("{{ONSET_S}}", repr(float(rung.onset_s)))
 
 
+# Whose failure each glamour-loop stage is (harness/main.go). The harness
+# and host fail at args, compile (the spec already passed glamour check),
+# listen and dial, before the spec's traffic; the spec's server side fails
+# at serve, its connection at handshake and transfer. A stage not listed is
+# the harness's.
+INFRA, SPEC = "infra", "spec"
+STAGES = {
+    "args": INFRA, "compile": INFRA, "listen": INFRA, "dial": INFRA,
+    "serve": SPEC, "handshake": SPEC, "transfer": SPEC, "late": SPEC, "done": SPEC,
+}
+
+
+def infra_stage(run: dict) -> bool:
+    return STAGES.get(run.get("stage"), INFRA) == INFRA
+
+
 def flow(run: dict) -> str:
     return f"{run.get('local_addr', '')}>{run.get('server_addr', '')}"
 

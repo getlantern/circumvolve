@@ -1,0 +1,53 @@
+# A live run's hosts (glamour DESIGN.md §19.10). Copy to live-hosts.yaml,
+# which git ignores, and fill in. Addresses, SSH users and key file paths
+# only: a key named like a secret (password, secret, access_key, token) is
+# refused. Alibaba Cloud credentials come from the SDK's own default chain
+# (ALIBABA_CLOUD_ACCESS_KEY_ID and _SECRET in the environment, or a
+# profile), never from this file.
+
+# The test server outside the country: runs glamour-loop's server, with its
+# arrival log, on the live port pool (20000-31999 UDP must be open).
+server:
+  address: 203.0.113.10
+  ssh_user: root
+  ssh_key_file: ~/.ssh/qg-server
+
+# China: an Alibaba Cloud ECS instance per lease, released after it, tagged
+# circumvolve=quic-glamour and with an auto-release time at the run's
+# teardown deadline.
+cn:
+  primary:
+    kind: alibaba
+    region: cn-hangzhou
+    image_id: ubuntu_22_04_x64_20G_alibase_20240101.vhd
+    instance_type: ecs.t6-c1m1.large
+    security_group_id: sg-xxxxxxxx
+    vswitch_id: vsw-xxxxxxxx
+    key_pair_name: qg-live
+    bandwidth_out_mbps: 10
+    ssh_user: root
+    ssh_key_file: ~/.ssh/qg-live
+  confirm:
+    kind: alibaba
+    region: cn-shanghai
+    image_id: ubuntu_22_04_x64_20G_alibase_20240101.vhd
+    instance_type: ecs.t6-c1m1.large
+    security_group_id: sg-yyyyyyyy
+    vswitch_id: vsw-yyyyyyyy
+    key_pair_name: qg-live
+    ssh_user: root
+    ssh_key_file: ~/.ssh/qg-live
+
+# Russia: standing machines, never provisioned or released. The
+# confirmation vantage point must be a second machine.
+ru:
+  primary:
+    kind: standing
+    address: 198.51.100.20
+    ssh_user: qg
+    ssh_key_file: ~/.ssh/qg-ru
+  confirm:
+    kind: standing
+    address: 198.51.100.21
+    ssh_user: qg
+    ssh_key_file: ~/.ssh/qg-ru

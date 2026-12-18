@@ -39,6 +39,15 @@ the checkout or on the docker host changes under a run.
    still void voids the candidate. With fitness "loopback" this stage is
    skipped and a passing loopback scores 1: for testing the pipeline only,
    never a search.
+6. In country (fitness "live", §19.10): the ladder gates the spec (live.py):
+   it goes in country when it passes its country's rung, or when the
+   run's seeded sample draws it; otherwise it scores zero, with an
+   artifact naming the rung. The coordinator (coordinator.py) runs it at
+   the scenario's vantage point with §19.4's controls, and at a second one
+   to confirm; its fitness is the in-country success rate. A spec whose
+   batches stay void, or that the run's approved live work can't cover,
+   is void. Its results are evidence about the censor only (live.EVIDENCE),
+   cached for the run, the vantage point and the UTC day.
 
 A void result (an evaluation that couldn't run: a tool that won't start,
 docker, a harness stage before the candidate's traffic, a rung still void,
@@ -58,6 +67,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional
 
 import yaml
@@ -67,7 +77,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import glamour_spec as gs  # noqa: E402
+import coordinator  # noqa: E402
 import ladder  # noqa: E402
+import live  # noqa: E402
 import middlebox  # noqa: E402
 import snapshot  # noqa: E402
 from families import family_name, family_of  # noqa: E402
@@ -91,23 +103,12 @@ NEGATIVE, POSITIVE, CANDIDATE = ladder.NEGATIVE, ladder.POSITIVE, ladder.CANDIDA
 # out of its database and never caches it (its metrics_utils.EVALUATION_VOID).
 VOID = "evaluation_void"
 
-# Whose failure each glamour-loop stage is (harness/main.go). The harness
-# and host fail at args, compile (the spec already passed glamour check),
-# listen and dial, before the spec's traffic; the spec's server side fails
-# at serve, its connection at handshake and transfer. A stage not listed is
-# the harness's.
-INFRA, SPEC = "infra", "spec"
-STAGES = {
-    "args": INFRA, "compile": INFRA, "listen": INFRA, "dial": INFRA,
-    "serve": SPEC, "handshake": SPEC, "transfer": SPEC, "late": SPEC, "done": SPEC,
-}
+INFRA, SPEC, STAGES, infra_stage = ladder.INFRA, ladder.SPEC, ladder.STAGES, ladder.infra_stage
 
 
-def infra_stage(run: dict) -> bool:
-    return STAGES.get(run.get("stage"), INFRA) == INFRA
-
-
-FITNESSES = ("ladder", "loopback")
+FITNESSES = ("ladder", "loopback", "live")
+# The fitnesses that run the censor ladder.
+LADDERED = ("ladder", "live")
 
 
 @dataclass
@@ -145,6 +146,8 @@ class Settings:
     # OpenEvolve's evaluator timeout must exceed it (make_config.py).
     deadline_s: float = 0.0
     weights: gs.Weights = field(default_factory=gs.Weights)
+    # A live run's settings (live.LiveSettings), from scenario_config.live.
+    live: dict = field(default_factory=dict)
 
     def path(self, p: str) -> str:
         return p if os.path.isabs(p) else os.path.join(HERE, p)
@@ -174,9 +177,28 @@ def budget_s(s: Settings) -> float:
     """How long one evaluation may take at most: the loopback runs, and
     every enabled rung's batch with all its retries, with a margin."""
     total = s.loopback_runs * (s.run_timeout_s + 15) + BUDGET_MARGIN_S
-    if s.fitness == "ladder":
+    if s.fitness in LADDERED:
         total += sum((s.void_retries + 1) * batch_s(s, ladder.RUNGS[n]) for n in s.rungs)
+    if s.fitness == "live":
+        total += live_s(s)
     return float(total)
+
+
+# The longest onset a live run plans for: China's late exchange waits the
+# measured onset, which §4.7 puts at a short delay.
+LIVE_ONSET_PLAN_S = 10.0
+
+
+def live_s(s: Settings) -> float:
+    """The longest the in-country stage can take: a batch at each vantage
+    point, every retry with its wait, provisioning, and the port cooldown
+    a busy pool may make it wait, twice over for evaluations queued on the
+    same vantage point."""
+    ls = live.live_settings(s.live)
+    per_run = ls.run_timeout_s + LIVE_ONSET_PLAN_S + ls.late_margin_s + ls.late_timeout_s + coordinator.PROBE_S + 5
+    batch = 3 * (coordinator.SPEC_OVERHEAD_S + ls.runs * per_run)
+    per_vantage = (ls.void_retries + 1) * (batch + ls.void_wait_s) + ls.provision_timeout_s
+    return 2 * (2 * per_vantage + ls.cooldown(s.country))
 
 
 def deadline_s(s: Settings) -> float:
@@ -196,6 +218,8 @@ def settings_from_dict(sc: dict) -> Settings:
     for k, v in sc.items():
         if k == "weights":
             s.weights = gs.Weights(**v)
+        elif k == "live":
+            s.live = dict(v or {})
         elif hasattr(s, k):
             setattr(s, k, type(getattr(s, k))(v))
     if s.transfer_bytes < 50_000 or s.transfer_bytes > 100_000:
@@ -211,7 +235,10 @@ def settings_from_dict(sc: dict) -> Settings:
     if not (math.isfinite(s.deadline_s) and s.deadline_s >= 0):
         raise ValueError("deadline_s must be a finite number of seconds, or 0 for the derived budget")
     s.forbidden_domain, s.allowed_domain = normal_domain(s.forbidden_domain), normal_domain(s.allowed_domain)
-    if s.fitness == "ladder":
+    if s.fitness == "live":
+        live.live_settings(s.live)
+        live.check_country(s.country, s.rungs)
+    if s.fitness in LADDERED:
         ladder.check_rungs(s.rungs)
         middlebox.PortPool(s.port_low, s.port_high)
         need = len(s.rungs) * (s.void_retries + 1) * 3 * s.ladder_runs
@@ -230,9 +257,9 @@ def settings_from_dict(sc: dict) -> Settings:
             raise ValueError(f"{k} must be a DNS hostname, not {getattr(s, k)!r}")
     # Only a ladder run makes late exchanges, after its enabled rungs'
     # onsets.
-    onset = max((ladder.RUNGS[n].onset_s for n in s.rungs), default=0.0) if s.fitness == "ladder" else 0.0
+    onset = max((ladder.RUNGS[n].onset_s for n in s.rungs), default=0.0) if s.fitness in LADDERED else 0.0
     longest = onset + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
-    if s.fitness == "ladder" and longest >= MAX_CONNECTION_S:
+    if s.fitness in LADDERED and longest >= MAX_CONNECTION_S:
         raise ValueError(f"a run's transfer, late wait and late exchange ({longest:.0f}s) must end within "
                          f"{MAX_CONNECTION_S}s, before glamour-loop's server drops an idle connection")
     if s.allowed_domain == s.forbidden_domain or s.allowed_domain.endswith("." + s.forbidden_domain):
@@ -518,7 +545,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
     if unknown:
         info["unknown_vocab_entries"] = ", ".join(unknown)
 
-    hit = snap.cache().get(gs.cache_key(cr.content_hash, s.fitness))
+    hit = snap.cache().get(result_key(cr.content_hash, s.fitness))
     if hit:
         return EvaluationResult(metrics=hit["metrics"], artifacts={**hit["artifacts"], "cached": snap.run_dir})
 
@@ -555,6 +582,21 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
         extra = {f"rung {n}": json.dumps(r, sort_keys=True) for n, r in results.items()}
         extra["fitness"] = ("the mean success rate over the censor ladder's rungs in docker: offline, "
                             "not deployable")
+        if s.fitness == "live":
+            got = in_country(snap, data, cr.content_hash, results, deadline)
+            if got.get("void"):
+                return _void(got["void"], fam, **info, **extra, **got.get("artifacts", {}))
+            if got.get("stopped"):
+                metrics = _metrics(0.0, fam, rung_feature, **rates)
+                metrics.update({"loopback_ok": 1.0, "overhead_ratio": ratio, "level": float(cr.level),
+                                "compile_notes": float(len(notes)), "ladder_rate": rate})
+                return EvaluationResult(metrics=metrics, artifacts={
+                    "stage": "gate", "error": got["stopped"], "loopback": _summary(runs), **info, **extra,
+                    "gate": got["gate"]})
+            rates["ladder_rate"] = rate
+            rate = got["success_rate"]
+            stage = "live"
+            extra.update(got["artifacts"])
 
     combined = gs.score(rate, len(notes), ratio, s.weights)
     metrics = _metrics(rate, fam, rung_feature, **rates)
@@ -569,9 +611,50 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
     return EvaluationResult(metrics=metrics, artifacts=artifacts)
 
 
+def result_key(content_hash: str, fitness: str) -> str:
+    """A result's cache key: a live result holds only for the UTC day it
+    was made on (§19.3: censorship changes by the hour), and the cache is
+    per vantage point already."""
+    if fitness == "live":
+        fitness = f"live|{datetime.now(timezone.utc):%Y-%m-%d}"
+    return gs.cache_key(content_hash, fitness)
+
+
+def in_country(snap: snapshot.Snapshot, data: bytes, content_hash: str, results: dict, deadline: float) -> dict:
+    """The gate, then the coordinator. Returns {"void": why}, {"stopped":
+    why, "gate": ...} for a spec the gate stops and the sample skips, or
+    the in-country success rate with its artifacts."""
+    s = snap.settings
+    ls = live.live_settings(s.live)
+    d = live.gate(s.country, results, ls.sample_seed, content_hash, ls)
+    records = live.Records(snap.run_dir)
+    records.note_gate(content_hash, d)
+    gate_art = {"gate": d.why(), "sample_seed": str(ls.sample_seed)}
+    if not d.dispatch:
+        return {"stopped": f"the gate stopped it at rung {d.rung}: {d.why()}. Only specs that pass {d.rung}, "
+                           "the rung modelling this country, run in country, apart from a sample", "gate": d.why()}
+    wall = time.time() + (deadline - time.monotonic())
+    got = coordinator.Client(coordinator.socket_path(snap.run_dir)).evaluate(data, content_hash, wall)
+    if got.get("void"):
+        return {"void": got["void"], "artifacts": {**gate_art, "limit_reached": str(bool(got.get("limit_reached")))}}
+    dis = records.note_disagreement(content_hash, data.decode("utf-8", "replace"), d, got)
+    art = {
+        **gate_art,
+        "in_country": json.dumps({k: got.get(k) for k in ("primary", "confirm")}, sort_keys=True),
+        "confirmed": str(got.get("confirmed")),
+        "elite": str(got.get("elite")),
+        "evidence": live.EVIDENCE,
+        "fitness": "the in-country success rate, the lower of the two vantage points' when confirmed",
+    }
+    if dis:
+        art["disagreement"] = (f"{dis['direction']}: {d.rung} said {'pass' if d.passed else 'block'}, the censor "
+                               f"{'passed' if dis['censor_verdict']['passed'] else 'blocked'} it")
+    return {"success_rate": float(got["success_rate"]), "artifacts": art}
+
+
 # The stages whose result is the candidate's own, and is cached once
 # accepted: a compile error is cheap to find again.
-CACHED_STAGES = ("loopback", "mtu", "ladder")
+CACHED_STAGES = ("loopback", "mtu", "ladder", "gate", "live")
 
 
 def accept_result(metrics: dict, artifacts: dict, settings: Optional[Settings] = None) -> bool:
@@ -589,7 +672,7 @@ def accept_result(metrics: dict, artifacts: dict, settings: Optional[Settings] =
     if artifacts.get("stage") not in CACHED_STAGES or "cached" in artifacts or not artifacts.get("content_hash"):
         return False
     snap = snapshot.ensure(settings) if settings is not None else snapshot.open_run(launch_run())
-    key = gs.cache_key(artifacts["content_hash"], snap.settings.fitness)
+    key = result_key(artifacts["content_hash"], snap.settings.fitness)
     snap.cache().put(key, {"metrics": dict(metrics), "artifacts": dict(artifacts)})
     return True
 

@@ -87,6 +87,22 @@ scenario_config:
   # The scenario's own deadline per evaluation; make_config.py sets it from
   # the ladder's size.
   deadline_s: 0
+  # A live run (fitness live, §19.10): every stage, then in country behind
+  # the ladder's gate. Its limit isn't here: make_config.py records the
+  # first approval (--approve-runs, --approve-vps-hours, --approver), and
+  # only `coordinator.py approve` records a new one. live.py lists every
+  # setting and its default.
+  live:
+    hosts_file: live-hosts.yaml
+    runs: 3
+    void_retries: 2
+    sample_share: 0.1
+    approx_share: 0.5
+    # 0: make_config.py draws the seed and the run records it.
+    sample_seed: 0
+    positive_control: framing-salamander-compat
+    idle_release_s: 600
+    teardown_after_h: 12
   weights:
     note_penalty: 0.1
     overhead_weight: 0.05
