@@ -191,7 +191,10 @@ class SSHHost(RemoteHost):
 
     def spawn(self, argv: List[str], stdout_path: str) -> str:
         q = shlex.quote(stdout_path)
-        r = self._exec(f"mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} && "
+        # mkdir runs in the foreground; only nohup is backgrounded, with all
+        # its output redirected, so $! is the server's own PID and nothing
+        # holds SSH's pipes open.
+        r = self._exec(f"mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
                        f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", 30)
         pid = r.stdout.strip()
         if r.code != 0 or not pid.isdigit():
@@ -230,9 +233,9 @@ class ProvisionError(RemoteError):
     showed it gone. Anything less leaves the charge open: the coordinator
     keeps resolving it."""
 
-    def __init__(self, msg: str, instance_ids: List[str], deleted: bool):
+    def __init__(self, msg: str, instance_ids: List[str], deleted: bool, unbounded: bool = False):
         super().__init__(msg)
-        self.instance_ids, self.deleted = instance_ids, deleted
+        self.instance_ids, self.deleted, self.unbounded = instance_ids, deleted, unbounded
 
 
 class VantagePoint(ABC):
@@ -278,6 +281,11 @@ class VantagePoint(ABC):
 
     def server_now(self) -> Optional[float]:
         """The provider's clock now, or None when it can't be read."""
+        return None
+
+    def created_at(self, instance_id: str) -> Optional[float]:
+        """The instance's creation time by the provider's clock, from a
+        DescribeInstances by its ID, or None."""
         return None
 
     def recover(self, token: str, tags: Dict[str, str], release_by: datetime) -> str:
@@ -375,13 +383,28 @@ def error_code(e: Exception) -> Optional[str]:
     return code if isinstance(code, str) else None
 
 
-def parse_utc(s: str) -> Optional[float]:
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ"):
-        try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()
-        except (TypeError, ValueError):
-            continue
-    return None
+def parse_utc(s) -> Optional[float]:
+    """An ISO 8601 time in UTC, as Alibaba Cloud gives AutoReleaseTime and
+    CreationTime: with or without seconds or fractions of one, ending in Z
+    or +00:00. Anything else, a time without a zone or in another one
+    included, is None: callers treat that as unknown (fail closed)."""
+    if not isinstance(s, str) or not s.strip():
+        return None
+    t = s.strip()
+    if t.endswith(("Z", "z")):
+        t = t[:-1] + "+00:00"
+    try:
+        d = datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if d.tzinfo is None or d.utcoffset() != timedelta(0):
+        return None
+    return d.timestamp()
+
+
+class Unbounded(RemoteError):
+    """An instance that doesn't report the auto-release it asked for: its
+    cost isn't bounded by its window."""
 
 
 # Alibaba Cloud refuses an auto-release time sooner than half an hour
@@ -493,7 +516,8 @@ class AlibabaVantage(VantagePoint):
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
-            raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid)) from e
+            raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid),
+                                 unbounded=isinstance(e, Unbounded)) from e
 
     def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:
@@ -504,7 +528,7 @@ class AlibabaVantage(VantagePoint):
                 at = parse_utc(got[0].auto_release)
                 want = release_by.timestamp()
                 if at is None or at > want + AUTO_RELEASE_SLACK_S:
-                    raise RemoteError(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
+                    raise Unbounded(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
                                       f"{auto_release_str(release_by)}: its cost isn't bounded")
                 return got[0].public_ip
             if self.clock() >= until:
@@ -552,9 +576,18 @@ class AlibabaVantage(VantagePoint):
     def account(self) -> Optional[str]:
         try:
             return self.api.account()
+        except ImportError:
+            raise  # a missing SDK is a broken install, not an unknown account
         except Exception as e:
             logger.error("%s: reading the account: %s", self.name, e)
             return None
+
+    def created_at(self, instance_id: str) -> Optional[float]:
+        try:
+            got = [i for i in self.api.describe(self.region, ids=[instance_id]) if i.id == instance_id]
+        except Exception:
+            return None
+        return parse_utc(got[0].created) if got else None
 
     def server_now(self) -> Optional[float]:
         try:

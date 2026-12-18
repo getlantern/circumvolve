@@ -183,6 +183,10 @@ def freeze_prompts(out: str) -> str:
 
 
 def build(args) -> tuple:
+    if args.fitness == "live" and getattr(args, "score_seeds", False):
+        raise SystemExit("--score-seeds can't score a live run's seeds: they would run in country before "
+                         "run_search starts the coordinator, and come back void. Score them in a ladder run "
+                         "and pass --seed-results")
     out = getattr(args, "out", None)
     if out and os.path.exists(out) and os.listdir(out):
         raise SystemExit(f"{os.path.abspath(out)} isn't empty: a run is created once, in a new directory")
@@ -246,6 +250,7 @@ def build(args) -> tuple:
     elif args.score_seeds:
         if not out:
             raise SystemExit("--score-seeds needs a run: give --out")
+
         results = score_seeds(out, paths)
 
     cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))

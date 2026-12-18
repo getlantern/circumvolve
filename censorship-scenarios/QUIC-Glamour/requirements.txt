@@ -2,3 +2,10 @@ docker
 PyYAML
 pytest
 cryptography
+paramiko
+# Live runs (fitness live) on Alibaba Cloud: ECS for the vantage points,
+# STS for the account each charge is made under.
+alibabacloud_ecs20140526
+alibabacloud_sts20150401
+alibabacloud_tea_openapi
+alibabacloud_credentials

@@ -91,8 +91,11 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
     me = [sys.executable, os.path.join(out, "code", "coordinator.py")]
     client = coordinator.Client(coordinator.socket_path(out))
 
+    child = {}
+
     def start():
-        proc = popen(me + ["serve", out])
+        # Kept before polling, so cleanup finds a child that never answers.
+        proc = child["proc"] = popen(me + ["serve", out])
         until = time.monotonic() + wait_s
         while True:
             try:
@@ -107,12 +110,13 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
         raise SystemExit(128 + signum)
 
     old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    proc, search = None, None
+    search = None
     try:
-        proc = start()
+        start()
         search = start_search()
         restarts = 0
         while search.poll() is None:
+            proc = child["proc"]
             if proc.poll() is not None:
                 restarts += 1
                 if restarts > max_restarts:
@@ -121,7 +125,7 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
                     search.wait()
                     return 1
                 print(f"the live coordinator died (exit {proc.poll()}); restarting it", file=sys.stderr)
-                proc = start()
+                start()
             sleep(poll_s)
         return search.returncode
     finally:
@@ -129,12 +133,14 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
             if search is not None and search.poll() is None:
                 search.terminate()
                 search.wait()
+            proc = child.get("proc")
             if proc is not None:
                 try:
                     client.call({"op": "shutdown"}, 30)
                     proc.wait(timeout=600)
                 except Exception:
                     proc.kill()
+                    proc.wait(timeout=60)
             call(me + ["sweep", out])
             call(me + ["report", out])
         finally:
