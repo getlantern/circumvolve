@@ -100,10 +100,11 @@ class LiveSettings:
     remote_bin: str = "bin/glamour-loop-linux-amd64"
     # VPS lifetimes: an instance idle this long is released; every
     # instance is released this long after the coordinator starts; an
-    # instance is assumed to take release_estimate_s to release.
+    # instance's provider-side auto-release, its whole window charged up
+    # front, is at most instance_window_h ahead.
     idle_release_s: float = 600.0
     teardown_after_h: float = 12.0
-    release_estimate_s: float = 120.0
+    instance_window_h: float = 2.0
     provision_timeout_s: float = 600.0
 
     def cooldown(self, country: str) -> float:
@@ -123,11 +124,11 @@ def live_settings(d: Optional[dict]) -> LiveSettings:
             raise ValueError(f"live.{k} must be a share between 0 and 1")
     if ls.runs < 1 or ls.void_retries < 0:
         raise ValueError("live.runs must be at least 1 and live.void_retries 0 or more")
-    for k in ("void_wait_s", "late_margin_s", "onset_window_s", "cooldown_s", "cooldown_margin_s",
-              "release_estimate_s"):
+    for k in ("void_wait_s", "late_margin_s", "onset_window_s", "cooldown_s", "cooldown_margin_s"):
         if not (math.isfinite(getattr(ls, k)) and getattr(ls, k) >= 0):
             raise ValueError(f"live.{k} must be a finite number of seconds, 0 or more")
-    for k in ("late_timeout_s", "run_timeout_s", "idle_release_s", "teardown_after_h", "provision_timeout_s"):
+    for k in ("late_timeout_s", "run_timeout_s", "idle_release_s", "teardown_after_h", "provision_timeout_s",
+              "instance_window_h"):
         if not (math.isfinite(getattr(ls, k)) and getattr(ls, k) > 0):
             raise ValueError(f"live.{k} must be positive")
     if not 1024 <= ls.port_low < ls.port_high <= 32768:

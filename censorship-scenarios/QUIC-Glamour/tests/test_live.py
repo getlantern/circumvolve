@@ -193,7 +193,7 @@ class FakeEcs(vp.EcsApi):
 
 def ls(**kw):
     d = dict(runs=3, void_retries=1, void_wait_s=30, late_margin_s=2.0, idle_release_s=600, teardown_after_h=12,
-             release_estimate_s=60, provision_timeout_s=60)
+             provision_timeout_s=60)
     d.update(kw)
     return live.live_settings(d)
 
@@ -507,11 +507,10 @@ def test_the_budget_counts_controls_retries_and_confirmation(tmp_path):
 
 
 def test_the_budget_is_checked_in_vps_hours_too(tmp_path):
-    # Enough for the 31-minute floor, not for the worst case of two
-    # vantage points' batches, each try with a 30-minute provisioning.
-    t = make(tmp_path, approval=(1000, 2.0), settings=ls(provision_timeout_s=1800))
+    # Two vantage points need at least two 31-minute windows.
+    t = make(tmp_path, approval=(1000, 0.9))
     out = t.c.evaluate(CANDIDATE, "h")
-    assert out.get("limit_reached") and "more VPS-hours" in out["void"] and t.ecs.calls == []
+    assert out.get("limit_reached") and "at least" in out["void"] and t.ecs.calls == []
 
 
 def test_standing_hosts_cost_no_vps_hours(tmp_path):
@@ -606,22 +605,20 @@ def test_start_sweeps_what_a_crashed_coordinator_left(tmp_path):
     t = make(tmp_path, clock=clock, ecs=ecs)
     t.c.evaluate(CANDIDATE, "h")
     other = ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "other"}, "", "x", "t")
-    before = t.c.budget.vps_hours()
     # The coordinator dies holding two instances; a new one starts.
     clock.t += 300
     t2 = make(tmp_path, clock=clock, ecs=ecs, approval=None)
     assert set(ecs.instances) == {other}
-    assert t2.c.budget.open_instances() == []
-    # Both are charged at least up to the restart.
-    assert t2.c.budget.vps_hours() >= before + 2 * 300 / 3600 - 1e-9
+    assert t2.c.budget.open_keys() == []
+    for k, e in t2.c.budget.state["instances"].items():
+        assert 300 <= e["refunded_s"] <= e["window_s"]
     # An instance the ledger never saw is charged from its creation.
     iid = ecs.run_instance("cn-shanghai", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "t2")
     ecs.instances[iid]["created"] = datetime.fromtimestamp(clock.t - 7200, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     assert iid in t2.c.start()
-    key = t2.c.budget.key_for(iid)
-    assert t2.c.budget.charged_s(key) >= 7100
-    # --all-runs sweeps every run's instances.
-    assert other in t2.c.sweep(vp.sweep_tags(None))
+    assert t2.c.budget.charge_s(t2.c.budget.key_for(iid)) >= 7100
+    # --all-runs leaves a run it can't find a ledger for alone.
+    assert "other" in t2.c.sweep_all()["skipped"] and other in ecs.instances
 
 
 def test_shutdown_releases_everything(tmp_path):
@@ -1051,26 +1048,13 @@ def test_make_config_needs_an_approval_and_records_the_seed(tmp_path):
 def test_no_run_is_dispatched_past_its_reservation(tmp_path):
     co.approve(str(tmp_path), 100, 1.0, "tester")
     b = co.Budget(str(tmp_path))
-    r = b.reserve(6, 0.0, 0.0, 0, 0)
+    r = b.reserve(6)
     b.spend(r, 3)
     with pytest.raises(co.LimitReached, match="past the 3 reserved"):
         b.spend(r, 4)
     assert b.state["runs_used"] == 3 and b.reserved == 3
     b.free(r)
     assert b.reserved == 0
-
-
-def test_the_hard_stop_counts_the_time_live_instances_take_to_release(tmp_path):
-    t = make(tmp_path, approval=(1000, 3.0))
-    t.c.evaluate(CANDIDATE, "h")
-    for h in t.c.held.values():
-        h.busy = 1
-    used = t.c.budget.vps_hours()
-    # A limit above the lifetimes, but not above them plus two 60 s releases.
-    co.approve(t.run_dir, 1000, used + 100 / 3600, "operator")
-    assert t.c.budget.vps_hours() < t.c.budget.limit()["vps_hours"]
-    t.c.tick()
-    assert t.ecs.instances == {} and "VPS-hours" in t.c.stopped
 
 
 # One vantage point (Russia before G4c) and two.
@@ -1257,7 +1241,8 @@ def test_the_ledger_entry_is_written_before_runinstances(tmp_path):
 
     t.ecs.on_run = on_run
     t.c.evaluate(CANDIDATE, "h")
-    assert seen and all(e is not None and e["end"] is None for e in seen)
+    # Each charged its whole window before the call.
+    assert seen and all(e and e["refunded_s"] is None and e["window_s"] >= 31 * 60 for e in seen)
 
 
 def test_a_failed_provision_is_charged_until_its_deletion(tmp_path):
@@ -1265,10 +1250,10 @@ def test_a_failed_provision_is_charged_until_its_deletion(tmp_path):
     broken_ssh(t)
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and t.ecs.instances == {}
-    entries = list(t.c.budget.state["instances"].values())
-    assert len(entries) == 1 and entries[0]["end"] is not None and entries[0]["instance_id"] == "i-1"
-    # Charged for the whole provisioning attempt, not zero.
-    assert entries[0]["charged_s"] >= 60
+    (e,) = t.c.budget.state["instances"].values()
+    assert e["instance_id"] == "i-1" and e["delete_accepted"]
+    # Refunded down to its lifetime, the provisioning attempt, not below.
+    assert 60 <= e["refunded_s"] <= e["window_s"]
 
 
 def test_a_runinstances_error_is_found_by_token_deleted_and_charged(tmp_path):
@@ -1276,13 +1261,13 @@ def test_a_runinstances_error_is_found_by_token_deleted_and_charged(tmp_path):
 
     def timeout(iid):
         t.clock.t += 20
-        raise TimeoutError("read timed out")
+        raise TimeoutError("read timeout")
 
     t.ecs.on_run = timeout
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and t.ecs.instances == {} and ("delete", ("i-1",)) in t.ecs.calls
     (e,) = t.c.budget.state["instances"].values()
-    assert e["instance_id"] == "i-1" and e["end"] is not None and e["charged_s"] >= 20
+    assert e["instance_id"] == "i-1" and e["refunded_s"] >= 20
 
 
 def test_one_deadline_covers_both_provisioning_waits(tmp_path):
@@ -1317,43 +1302,42 @@ def test_broken_ssh_raises_the_ledger_until_the_limit_stops_it(tmp_path):
     assert t.ecs.n == provisions and t.ecs.instances == {}
 
 
-def test_the_reservation_counts_a_provision_per_try(tmp_path):
-    t = make(tmp_path, settings=ls(void_retries=2, provision_timeout_s=600))
-    c = t.c.cfg
-    batch = c.batch_s(t.c.onsets.largest("cn-primary") + c.ls.late_margin_s) + c.ls.void_wait_s
-    # Each of the three tries: its batch, and a provision with its release.
-    assert t.c._batch_hours(t.c.primary) == pytest.approx(3 * (batch + 600 + 60) / 3600)
-
-
 def test_auto_release_is_bounded_by_the_remaining_vps_hours(tmp_path):
     t = make(tmp_path, approval=(1000, 3.0))
     t.c.evaluate(CANDIDATE, "h")
-    now = t.clock()
-    autos = sorted(e["auto_release"] for e in t.c.budget.state["instances"].values())
-    assert len(autos) == 2 and all(a < t.c.teardown_at - 3600 for a in autos)
-    # Every instance at its own auto-release stays within the limit.
-    worst = t.c.budget.vps_hours() + t.c.budget.committed_s(now) / 3600
-    assert worst <= 3.0
-    for i in t.ecs.instances.values():
-        assert datetime.strptime(i["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() in autos
+    entries = list(t.c.budget.state["instances"].values())
+    assert len(entries) == 2
+    # Each window shares what the approval leaves, and all are charged.
+    assert [e["window_s"] for e in entries] == pytest.approx([1.5 * 3600, 1.5 * 3600], abs=1)
+    assert t.c.budget.vps_hours() == pytest.approx(3.0, abs=1e-3)
+    for e in entries:
+        i = t.ecs.instances[e["instance_id"]]
+        at = datetime.strptime(i["auto"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        assert at == pytest.approx(e["auto_release"], abs=1) and at <= t.c.teardown_at
+    # And no more than instance_window_h each, whatever is left.
+    t2 = make(tmp_path / "big", approval=(1000, 100.0))
+    t2.c.evaluate(CANDIDATE, "h")
+    assert all(e["window_s"] <= 2 * 3600 for e in t2.c.budget.state["instances"].values())
 
 
 def test_no_provision_when_31_minutes_would_exceed_whats_left(tmp_path):
-    t = make(tmp_path, approval=(1000, 0.9))  # under 31 minutes each for two vantage points
+    t = make(tmp_path, approval=(1000, 1.0))  # 30 minutes each for two vantage points
+    with pytest.raises(co.LimitReached, match="31-minute"):
+        t.c._release_by(t.c.primary)
     out = t.c.evaluate(CANDIDATE, "h")
-    assert out.get("limit_reached") and "31-minute" in out["void"] and t.ecs.calls == []
+    assert out.get("limit_reached") and t.ecs.calls == []
 
 
 def test_an_instance_is_let_go_before_its_auto_release(tmp_path):
     t = make(tmp_path, approval=(1000, 3.0))
     t.c.evaluate(CANDIDATE, "h")
-    first = min(h.auto_release for h in t.c.held.values())
-    # Within a minute of its auto-release, and recently used, so not idle.
-    t.clock.t = first - 30
+    now = t.clock()
+    t.c.held["cn-primary"].auto_release = now + 30
+    t.c.held["cn-confirm"].auto_release = now + 3600
     for h in t.c.held.values():
         h.last_used = t.clock()
     t.c.tick()
-    assert len(t.ecs.instances) == 1
+    assert len(t.ecs.instances) == 1 and set(t.c.held) == {"cn-confirm"}
 
 
 def test_sigterm_releases_every_instance(tmp_path):
@@ -1462,23 +1446,23 @@ def test_a_failed_release_is_retried_and_charged_until_gone(tmp_path):
     t.c.evaluate(CANDIDATE, "h")
     t.ecs.undeletable = set(t.ecs.instances)
     t.clock.t += 601
-    t.c.tick()  # idle: deletion attempted, not confirmed
-    assert t.c.held == {} and len(t.c.budget.releasing_keys()) == 2
-    led = json.load(open(os.path.join(t.run_dir, "live", "ledger.json")))
-    assert sum(1 for e in led["instances"].values() if e["releasing"] and e["end"] is None) == 2
-    before = t.c.budget.vps_hours()
+    t.c.tick()  # idle: deletion attempted, refused
+    assert t.c.held == {} and len(t.c.budget.open_keys()) == 2
+    charged = t.c.budget.vps_hours()
+    # An open entry keeps its full window: no more, no less.
     t.clock.t += 600
     t.c.tick()
-    assert t.c.budget.vps_hours() > before and len(t.c.budget.releasing_keys()) == 2
-    assert t.c.report()["instances_releasing"]
-    # At the limit, with these included, nothing new is provisioned.
-    co.approve(t.run_dir, 1000, t.c.budget.vps_hours() + 0.01, "operator")
+    assert t.c.budget.vps_hours() == charged
+    assert all(t.c.budget.charge_s(k) == t.c.budget.state["instances"][k]["window_s"] for k in t.c.budget.open_keys())
+    assert len(t.c.report()["charges_open"]) == 2
+    # With nothing left, nothing new is created.
     n = t.ecs.n
     assert t.c.evaluate(CANDIDATE, "h2").get("limit_reached") and t.ecs.n == n
-    # Once deletion goes through, the charges close.
+    # Once deletion goes through, the charges are refunded.
     t.ecs.undeletable = set()
+    t.clock.t += 700
     t.c.tick()
-    assert t.c.budget.releasing_keys() == [] and t.ecs.instances == {}
+    assert t.c.budget.open_keys() == [] and t.ecs.instances == {} and t.c.budget.vps_hours() < charged
 
 
 def test_one_coordinator_per_run_and_no_sweep_beside_it(tmp_path):
@@ -1504,18 +1488,15 @@ def test_lifetimes_run_on_the_monotonic_clock_and_never_shrink(tmp_path):
     c = TwoClocks()
     co.approve(str(tmp_path), 10, 10.0, "tester")
     b = co.Budget(str(tmp_path), clock=lambda: c.wall, mono=lambda: c.mono)
-    b.provisioning("k", "cn-primary", "r", c.wall + 3600)
+    b.charge("k", "cn-primary", "r", c.wall + 3600, {})
+    assert b.charge_s("k") == pytest.approx(3600)
     c.mono += 600
     c.wall -= 5000  # an NTP step backward
-    assert b.charged_s("k") == pytest.approx(600)
-    b.checkpoint()
-    # A restarted process, its monotonic clock reset, never charges less.
-    c2 = TwoClocks()
-    c2.wall = c.wall
-    b2 = co.Budget(str(tmp_path), clock=lambda: c2.wall, mono=lambda: c2.mono)
-    assert b2.charged_s("k") >= 600
-    b2.ended("k")
-    assert b2.state["instances"]["k"]["charged_s"] >= 600
+    assert b.charge_s("k") == pytest.approx(3600)  # unrefunded: the whole window, whatever the clocks say
+    b.refund("k")
+    assert b.charge_s("k") == pytest.approx(600)  # the monotonic lifetime, not the stepped wall clock
+    b.refund("k")
+    assert b.charge_s("k") == pytest.approx(600)
 
 
 def test_idle_time_runs_on_the_monotonic_clock(tmp_path):
@@ -1606,7 +1587,7 @@ def test_a_console_without_a_key_fails_the_provision_charged(tmp_path):
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and t.ecs.instances == {}
     (e,) = t.c.budget.state["instances"].values()
-    assert e["end"] is not None and e["delete_accepted"] and e["charged_s"] >= 60
+    assert e["delete_accepted"] and 60 <= e["refunded_s"] <= e["window_s"]
 
 
 def test_host_key_sources_are_reported(tmp_path):
@@ -1638,16 +1619,17 @@ def test_an_invisible_instance_after_a_runinstances_error_stays_charged(tmp_path
     assert "void" in out and hidden
     (key,) = t.c.budget.open_keys()
     e = t.c.budget.state["instances"][key]
-    # Recovered through the token: the same ID, still open.
-    assert e["instance_id"] == "i-1" and e["releasing"]
+    # Recovered through the token; NotFound of a never-seen instance
+    # proves nothing, so it keeps its full window.
+    assert e["instance_id"] == "i-1" and t.c.budget.charge_s(key) == e["window_s"]
     t.clock.t += 60
     t.c.tick()
     assert t.c.budget.open_keys() == [key]
-    # Once it shows, it is deleted, and only then does the charge end.
     t.ecs.instances.update(hidden)
+    t.clock.t += 700
     t.c.tick()
     assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
-    assert t.c.budget.state["instances"][key]["charged_s"] >= 60
+    assert t.c.budget.charge_s(key) >= 120
 
 
 def test_a_runinstances_that_never_answers_stays_open_until_it_does(tmp_path):
@@ -1666,27 +1648,14 @@ def test_a_runinstances_that_never_answers_stays_open_until_it_does(tmp_path):
     (key,) = t.c.budget.open_keys()
     e = t.c.budget.state["instances"][key]
     assert e["instance_id"] is None and e["tags"][vp.TAG_RUN] == "r1"
-    # Committed to its auto-release meanwhile.
-    assert t.c.budget.committed_s(t.clock()) >= e["auto_release"] - t.clock() - 1
+    assert t.c.budget.charge_s(key) == e["window_s"]  # its cap, and no more
+    t.clock.t += 6000
     t.c.tick()
-    assert t.c.budget.open_keys() == [key]
+    assert t.c.budget.open_keys() == [key] and t.c.budget.charge_s(key) == e["window_s"]
     down["on"] = False
+    t.clock.t += 700
     t.c.tick()  # asks again under the token, gets the ID, deletes, confirms
     assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
-
-
-def test_an_empty_lookup_never_ends_a_charge(tmp_path):
-    t = make(tmp_path)
-    t.c.evaluate(CANDIDATE, "h")
-    (iid, *_) = list(t.ecs.instances)
-    hidden = t.ecs.instances.pop(iid)  # the provider loses sight of it
-    t.clock.t += 601
-    t.c.tick()
-    key = t.c.budget.key_for(iid)
-    assert key in t.c.budget.open_keys()
-    t.ecs.instances[iid] = hidden
-    t.c.tick()
-    assert key not in t.c.budget.open_keys()
 
 
 def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_path):
@@ -1700,13 +1669,13 @@ def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_pat
                         mono=t.clock)
     c2.start()
     assert sorted(c2.budget.open_keys()) == sorted(open_before) and len(t.ecs.instances) == 2
-    # They stay committed, so the restarted coordinator doesn't provision
-    # past the limit because of them.
-    assert c2.budget.committed_s(t.clock()) > 0
+    # Their full windows stay charged, so nothing is created past the limit.
+    assert c2.budget.vps_hours() == pytest.approx(3.0, abs=1e-3)
     n = t.ecs.n
     out = c2.evaluate(CANDIDATE, "h1")
     assert out.get("limit_reached") and t.ecs.n == n
     t.ecs.describe = real
+    t.clock.t += 700
     c2.tick()
     assert c2.budget.open_keys() == [] and t.ecs.instances == {}
 
@@ -1761,7 +1730,8 @@ def test_shutdown_leaves_an_unresolved_provision_open_for_the_next_start(tmp_pat
     left = t.c.shutdown("signal", wait_s=0.2)
     assert len(left) == 1
     e = t.c.budget.state["instances"][left[0]]
-    assert e["end"] is None and e["tags"] and e["auto_release"]
+    assert e["refunded_s"] is None and e["tags"] and e["auto_release"]
+    assert t.c.budget.charge_s(left[0]) == e["window_s"]
     gate.set()
     th.join(10)
     # The next start resolves it.
@@ -1793,21 +1763,6 @@ def test_sweep_all_charges_each_run_and_skips_running_ones(tmp_path):
     assert co.Budget(str(other)).key_for(b) is not None and t.c.budget.key_for(b) is None
 
 
-def test_adopted_instances_are_committed_to_their_auto_release(tmp_path):
-    t = make(tmp_path)
-    now = t.clock()
-    t.ecs.undeletable = {"i-1", "i-2"}
-    a = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"},
-                           datetime.fromtimestamp(now + 7200, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "x", "ta")
-    u = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "tu")
-    t.c.start()
-    ka, ku = t.c.budget.key_for(a), t.c.budget.key_for(u)
-    assert t.c.budget.state["instances"][ka]["auto_release"] == pytest.approx(now + 7200)
-    assert t.c.budget.state["instances"][ku]["auto_release"] is None
-    # The unknown one counts up to the teardown deadline.
-    assert t.c.budget.committed_s(now) == pytest.approx(7200 + (t.c.teardown_at - now))
-
-
 def test_approvals_are_finite_and_bounded(tmp_path):
     for runs, hours in ((10, float("inf")), (10, float("nan")), (10, -1), (10, 1001), (0, 1), (10 ** 7, 1),
                         (1.5, 1), (float("inf"), 1)):
@@ -1835,6 +1790,7 @@ def test_an_accepted_deletion_isnt_gone_until_it_is(tmp_path):
     t.ecs.delete = real
     for iid in lingering:
         t.ecs.instances.pop(iid)
+    t.clock.t += 700
     t.c.tick()
     assert t.c.budget.open_keys() == []
 
@@ -1858,3 +1814,283 @@ def test_acquire_recovers_the_id_under_its_token(tmp_path):
     with pytest.raises(vp.ProvisionError) as e:
         v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc), token="tok", created=got.append)
     assert e.value.instance_ids == ["i-1"] and got == ["i-1"] and e.value.deleted and ecs.instances == {}
+
+
+def test_every_provision_is_charged_its_own_window(tmp_path):
+    t = make(tmp_path, approval=(10 ** 6, 3.0), settings=ls(void_retries=2))
+    broken_ssh(t)
+    t.ecs.undeletable = {f"i-{n}" for n in range(1, 50)}  # no refunds
+    t.c.evaluate(CANDIDATE, "h")
+    charges = [t.c.budget.charge_s(k) for k in t.c.budget.state["instances"]]
+    assert charges and all(c == e["window_s"] for c, e in zip(charges, t.c.budget.state["instances"].values()))
+    assert t.c.budget.vps_hours() <= 3.0 + 1e-9
+    n = t.ecs.n
+    for i in range(5):
+        t.c.evaluate(CANDIDATE, f"h{i}")
+    # Charged windows never exceed the approval, so creation stops.
+    assert t.c.budget.vps_hours() <= 3.0 + 1e-9 and t.ecs.n >= n
+
+
+def test_notfound_for_a_seen_instance_is_confirmation(tmp_path):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    (iid, *_) = list(t.ecs.instances)
+    t.ecs.instances.pop(iid)  # deleted behind our back
+    t.clock.t += 601
+    t.c.tick()
+    key = t.c.budget.key_for(iid)
+    e = t.c.budget.state["instances"][key]
+    assert key not in t.c.budget.open_keys() and e["not_found"] and e["seen"]
+
+
+def test_adopted_instances_are_charged_their_own_window(tmp_path):
+    t = make(tmp_path)
+    now = t.clock()
+    a = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"},
+                           datetime.fromtimestamp(now + 7200, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "x", "ta")
+    u = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "tu")
+    t.ecs.undeletable = {a, u}
+    t.c.start()
+    ka, ku = t.c.budget.key_for(a), t.c.budget.key_for(u)
+    assert t.c.budget.charge_s(ka) == pytest.approx(7200, abs=1)
+    # Unknown auto-release: up to the teardown deadline.
+    assert t.c.budget.charge_s(ku) == pytest.approx(t.c.teardown_at - now, abs=1)
+
+
+# Up-front charging: the third review's probes, under the new rules.
+
+def _crash_with_open(tmp_path):
+    """An instance charged and created, then the coordinator gone."""
+    m = make(tmp_path)
+    c, v = m.c, m.c.primary
+    rb = c._release_by(v)
+    key = "tok1"
+    tags = vp.run_tags("r1", v.name, c.deadline_utc())
+    c.budget.charge(key, v.name, v.region, rb, tags)
+    iid = m.ecs.run_instance(v.region, v.params(), {**tags, vp.TAG_TOKEN: key},
+                             vp.auto_release_str(datetime.fromtimestamp(rb, timezone.utc)), "n", key)
+    c.budget.created(key, iid)
+    return m, c, key, iid, rb
+
+
+def test_an_auto_released_instance_is_refunded_not_stuck(tmp_path):
+    m, c, key, iid, rb = _crash_with_open(tmp_path)
+    window = c.budget.charge_s(key)
+    m.ecs.instances.pop(iid)  # the provider auto-released it while the coordinator was down
+    m.clock.t = rb + 10
+    c2 = co.Coordinator(c.cfg, c.server, c.primary, c.confirm, c.ports, clock=m.clock, sleep=m.clock.sleep,
+                        mono=m.clock)
+    c2.start()
+    e = c2.budget.state["instances"][key]
+    # NotFound past its auto-release, then gone by ID: confirmed. Its
+    # charge never exceeded its window, and it lived the whole window.
+    assert e["refunded_s"] == pytest.approx(window) and c2.budget.charge_s(key) <= window
+
+
+def test_an_adoption_never_lowers_a_charge(tmp_path):
+    m, c, key, iid, rb = _crash_with_open(tmp_path)
+    m.clock.sleep(3600)
+    assert c._resolve(key)
+    before = c.budget.vps_hours()
+    # A lagging tag index still lists it.
+    ghost = vp.Instance(iid, "Running", "", c.primary.region, {vp.TAG_TOKEN: key}, "", "")
+    c.budget.adopt(key, c.primary.name, c.primary.region, iid, m.clock() - 3600, c.teardown_at)
+    assert c.budget.vps_hours() >= before
+    c._take(c.primary, [ghost], c.budget)
+    assert c.budget.vps_hours() >= before
+
+
+def test_a_second_instance_under_one_token_gets_its_own_charge(tmp_path):
+    m, c, key, iid, rb = _crash_with_open(tmp_path)
+    m.ecs.instances["i-x"] = {"region": "cn-hangzhou", "tags": {vp.TAG_TOKEN: key}, "polls": 0, "auto": "",
+                              "params": {}, "created": "", "token": key}
+    other = vp.Instance("i-x", "Running", "", c.primary.region, {vp.TAG_TOKEN: key}, "", "")
+    before = c.budget.charge_s(key)
+    c._take(c.primary, [other], c.budget)
+    k2 = c.budget.key_for("i-x")
+    assert k2 and k2 != key and "i-x" not in m.ecs.instances
+    assert c.budget.charge_s(key) == before  # the first keeps its own
+    e2 = c.budget.state["instances"][k2]
+    # Charged its own window, to the teardown deadline (no auto-release
+    # known), then refunded on its confirmed deletion.
+    assert e2["window_s"] == pytest.approx(c.teardown_at - e2["start"]) and e2["refunded_s"] is not None
+
+
+def test_resolve_uses_the_entrys_own_region(tmp_path):
+    m, c, key, iid, rb = _crash_with_open(tmp_path)
+    c.budget.set(key, region="cn-shanghai")  # the confirm vantage point's region
+    calls = []
+    real = m.ecs.describe
+    m.ecs.describe = lambda region, ids=None, tags=None: calls.append(region) or real(region, ids, tags)
+    c._resolve(key)
+    assert calls and set(calls) == {"cn-shanghai"}
+
+
+def test_tick_makes_no_api_call_under_the_lock(tmp_path):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    held = []
+    for name in ("describe", "delete", "run_instance"):
+        real = getattr(t.ecs, name)
+
+        def wrapped(*a, real=real, **k):
+            held.append(t.c._lock._is_owned())
+            return real(*a, **k)
+
+        setattr(t.ecs, name, wrapped)
+    t.ecs.undeletable = set(t.ecs.instances)
+    t.clock.t += 601
+    t.c.tick()  # releases, outside the lock; deletion refused
+    held.clear()
+    t.clock.t += 700
+    t.c.tick()  # resolves the open entries, outside the lock
+    assert held and not any(held)
+    t.c.shutdown(wait_s=0)
+    assert not any(held)
+
+
+class RealEcs(FakeEcs):
+    """A FakeEcs that keeps each instance's real lifetime and releases it at
+    its auto-release, invisible instances included."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.life = {}  # id -> [created, ended or None, auto]
+        self.hidden = {}
+
+    def run_instance(self, region, params, tags, auto_release, name, client_token):
+        fresh = client_token not in self.tokens
+        iid = super().run_instance(region, params, tags, auto_release, name, client_token)
+        if fresh and iid not in self.life:
+            auto = datetime.strptime(auto_release, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() \
+                if auto_release else float("inf")
+            self.life[iid] = [self.clock(), None, auto]
+        return iid
+
+    def delete(self, region, ids):
+        super().delete(region, ids)
+        for i in ids:
+            if self.life.get(i) and self.life[i][1] is None:
+                self.life[i][1] = self.clock()
+
+    def advance(self):
+        now = self.clock()
+        for iid, (created, ended, auto) in self.life.items():
+            if ended is None and now >= auto:
+                self.life[iid][1] = auto
+                self.instances.pop(iid, None)
+                self.hidden.pop(iid, None)
+
+    def lived(self, iid):
+        created, ended, auto = self.life[iid]
+        return min(ended if ended is not None else self.clock(), auto) - created
+
+
+stats = []
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_no_interleaving_spends_past_the_approval(tmp_path, seed):
+    import random
+
+    rng = random.Random(seed)
+    clock = Clock()
+    ecs = RealEcs(clock)
+    limit_h = 4.0
+    t = make(tmp_path, clock=clock, ecs=ecs, approval=(10 ** 6, limit_h), settings=ls(void_retries=1))
+    state = {"c": t.c, "down": False, "describe_down": False}
+    real_run, real_describe = ecs.run_instance, ecs.describe
+    ecs.run_instance = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("refused")) if state["down"] else real_run(*a, **k)
+    ecs.describe = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down")) if state["describe_down"] \
+        else real_describe(*a, **k)
+
+    def hide_next():
+        def on_run(iid):
+            ecs.hidden[iid] = ecs.instances.pop(iid)
+            ecs.on_run = None
+            raise TimeoutError("read timeout")
+        ecs.on_run = on_run
+
+    def restart():
+        c = state["c"]
+        state["c"] = co.Coordinator(c.cfg, t.server, c.primary, c.confirm, c.ports, clock=clock, sleep=clock.sleep,
+                                    mono=clock)
+        state["c"].start()
+
+    def check():
+        ecs.advance()
+        spent = sum(ecs.lived(i) for i in ecs.life)
+        assert spent <= limit_h * 3600 + 1e-6, f"spent {spent / 3600:.3f} h of {limit_h} h"
+        b = state["c"].budget
+        for iid in ecs.life:
+            key = b.key_for(iid) or ecs.instances.get(iid, ecs.hidden.get(iid, {})).get("token")
+            key = key or next((tok for tok, i in ecs.tokens.items() if i == iid), None)
+            assert key in b.state["instances"], f"{iid} has no charge"
+            assert b.charge_s(key) >= ecs.lived(iid) - 1e-6, f"{iid}: charge below its real cost"
+
+    for step in range(40):
+        ev = rng.choice(["evaluate", "evaluate", "ssh", "hide", "refuse", "describe", "reveal", "advance",
+                         "advance", "restart", "sweep", "tick"])
+        if ev == "evaluate":
+            state["c"].evaluate(CANDIDATE, f"h{step}")
+        elif ev == "ssh":
+            broken_ssh(t)
+            for v in state["c"].vps.values():
+                v.host_factory = lambda ip, key, tofu: DeadSSH(ip, None, "v")
+            state["c"].evaluate(CANDIDATE, f"s{step}")
+            for v in state["c"].vps.values():
+                v.host_factory = lambda ip, key, tofu: FakeHost(ip, t.world, "vantage")
+        elif ev == "hide":
+            hide_next()
+            state["c"].evaluate(CANDIDATE, f"x{step}")
+        elif ev == "refuse":
+            state["down"] = not state["down"]
+        elif ev == "describe":
+            state["describe_down"] = True
+            state["c"].tick()
+            state["describe_down"] = False
+        elif ev == "reveal":
+            ecs.instances.update(ecs.hidden)
+            ecs.hidden.clear()
+        elif ev == "advance":
+            clock.t += rng.uniform(0, 2400)
+            ecs.advance()
+            state["c"].tick()
+        elif ev == "restart":
+            restart()
+        elif ev == "sweep":
+            state["c"].sweep(vp.sweep_tags("r1"))
+        else:
+            state["c"].tick()
+        check()
+    stats.append((len(ecs.life), sum(1 for i in ecs.life if ecs.life[i][1] is None),
+                  len(state["c"].budget.open_keys()), state["c"].budget.vps_hours()))
+    assert state["c"].budget.state["instances"], "nothing was ever charged"
+
+
+def test_charge_refuses_a_window_that_doesnt_fit(tmp_path):
+    co.approve(str(tmp_path), 10, 1.0, "tester")
+    c = TwoClocks()
+    b = co.Budget(str(tmp_path), clock=lambda: c.wall, mono=lambda: c.mono)
+    b.charge("a", "v", "r", c.wall + 3000, {})
+    with pytest.raises(co.LimitReached, match="don't fit"):
+        b.charge("b", "v", "r", c.wall + 601, {})
+    assert "b" not in b.state["instances"] and b.vps_hours() == pytest.approx(3000 / 3600)
+
+
+def test_adoption_takes_the_larger_charge_and_reopens_a_refund(tmp_path):
+    co.approve(str(tmp_path), 10, 10.0, "tester")
+    c = TwoClocks()
+    b = co.Budget(str(tmp_path), clock=lambda: c.wall, mono=lambda: c.mono)
+    b.charge("k", "v", "r", c.wall + 5400, {})
+    # A provider window shorter than the charge doesn't lower it.
+    b.adopt("k", "v", "r", "i-1", c.wall, c.wall + 600)
+    assert b.charge_s("k") == pytest.approx(5400)
+    # A refunded entry the provider still lists is open again, at the
+    # larger of its refund and the new window.
+    c.mono += 100
+    c.wall += 100
+    b.refund("k")
+    assert b.charge_s("k") == pytest.approx(100)
+    b.adopt("k", "v", "r", "i-1", c.wall - 100, c.wall + 1000)
+    assert "k" in b.open_keys() and b.charge_s("k") == pytest.approx(1100)

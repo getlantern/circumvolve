@@ -33,21 +33,19 @@ socket (Client). It owns:
   second ISP) scores such a spec on that one, marks it unconfirmed, and
   never calls it an elite.
 - **The budget** (Budget): an approved limit in in-country runs and
-  VPS-hours. Before an evaluation dispatches anything, it reserves the
-  worst case: each vantage point's batches with every retry, controls
-  included, and a provision per try. A spec whose reservation doesn't fit
-  isn't dispatched and is void. VPS-hours are instance lifetimes, charged
-  from just before RunInstances (the ledger entry is written first, keyed
-  by the call's idempotency token) until deletion is confirmed, failed
-  provisions included. A charge ends only when the provider accepted the
-  instance's deletion and DescribeInstances by its ID then shows it gone;
-  an instance a lookup doesn't find may only be invisible yet, and an
-  entry with no ID gets it by asking RunInstances again under its token.
-  Anything unresolved stays open, charged, and committed to its
-  auto-release, and is resolved again on every tick and every start. Each instance's provider-side auto-release is
-  set so that every open instance, at its own, stays within the limit,
-  and no instance is provisioned when that leaves under Alibaba Cloud's
-  31 minutes. tick() releases an instance idle for idle_release_s (on the
+  VPS-hours, both charged up front. Before an evaluation dispatches
+  anything, it reserves its worst case in runs: each vantage point's
+  batches with every retry, controls included; a spec whose reservation
+  doesn't fit isn't dispatched and is void. VPS-hours are charged per
+  instance before it exists: Alibaba Cloud releases an instance at its
+  AutoReleaseTime, so before RunInstances the instance's whole window,
+  now to that time, is charged against the approval, keyed by the call's
+  ClientToken, and no instance is created whose window doesn't fit, or
+  would be under Alibaba's 31 minutes. A charge is refunded down to the
+  instance's lifetime only once its deletion is confirmed by ID; an entry
+  that can't be resolved (no ID, a refused retry, a lagging lookup) keeps
+  its full window, which bounds it. However state is lost, a run spends
+  at most the sum of its windows. tick() releases an instance idle for idle_release_s (on the
   monotonic clock) or near its auto-release, releases everything at the
   limit or the teardown deadline, and provisions nothing after. On start,
   a sweep by tag adopts what a crashed coordinator of the run left.
@@ -234,14 +232,18 @@ class Budget:
     """The run's live work against its approved limit, in in-country runs
     and VPS-hours, persisted in <run_dir>/live/ledger.json.
 
-    An instance is charged from just before its RunInstances call (its
-    entry, keyed by the call's idempotency token, is written first) until
-    its deletion is confirmed, failed provisions included. One whose
-    deletion isn't confirmed stays open, marked releasing, and keeps
-    costing. Within a process a lifetime runs on the monotonic clock; a
-    persisted charge never shrinks; an open entry another process left is
-    charged at least to the wall clock. Only the coordinator holding the
-    run's instance lock writes the ledger (instance_lock)."""
+    VPS-hours are charged up front. Alibaba Cloud releases every instance
+    at its AutoReleaseTime, so an instance's most cost is known before it
+    exists: before RunInstances, charge() records the full window from now
+    to that auto-release, keyed by the call's ClientToken, and refuses
+    unless it fits within what the approval leaves. A charge never shrinks
+    except by refund(), which lowers it to the instance's actual lifetime
+    once its deletion is confirmed by ID; an entry that can't be resolved
+    keeps its full window, which bounds it. However state is lost or
+    stuck, a run spends at most the sum of its windows, each checked
+    against the approval before its instance was created. Only the
+    coordinator holding the run's instance lock writes the ledger
+    (instance_lock)."""
 
     def __init__(self, run_dir: str, clock: Callable[[], float] = time.time,
                  mono: Callable[[], float] = time.monotonic):
@@ -251,9 +253,9 @@ class Budget:
         self.state = _read(self.path, None) or {
             "runs_used": 0, "instances": {}, "limit_reached": [], "teardown_at": None, "stops": []}
         self.reserved = 0  # never persisted: a restart holds no reservation
-        self.reserved_hours = 0.0
-        # Entries this process measures: key -> (charge then, monotonic then).
-        self._mono: Dict[str, tuple] = {}
+        # Monotonic time each entry this process charged was opened at, for
+        # a refund that a wall-clock step can't shrink.
+        self._mono: Dict[str, float] = {}
 
     def _save(self) -> None:
         with _flock(self.path):
@@ -263,52 +265,34 @@ class Budget:
         a = current_approval(self.run_dir)
         return {"runs": 0, "vps_hours": 0.0} if a is None else a
 
-    def charged_s(self, key: str) -> float:
+    def charge_s(self, key: str) -> float:
         e = self.state["instances"][key]
-        if e["end"] is not None:
-            return e["charged_s"]
-        if key in self._mono:
-            base, m0 = self._mono[key]
-            return max(e["charged_s"], base + (self.mono() - m0))
-        return max(e["charged_s"], self.clock() - e["start"])
+        return e["window_s"] if e.get("refunded_s") is None else e["refunded_s"]
 
     def vps_hours(self, now: Optional[float] = None) -> float:
-        return sum(self.charged_s(k) for k in self.state["instances"]) / 3600
+        """The VPS-hours charged: every window, refunds applied."""
+        return sum(self.charge_s(k) for k in self.state["instances"]) / 3600
+
+    def left_s(self) -> float:
+        return self.limit()["vps_hours"] * 3600 - self.vps_hours() * 3600
 
     def open_keys(self) -> List[str]:
-        return [k for k, e in self.state["instances"].items() if e["end"] is None]
+        """Entries not refunded: their instance's deletion isn't confirmed."""
+        return [k for k, e in self.state["instances"].items() if e.get("refunded_s") is None]
 
     open_instances = open_keys
 
-    def releasing_keys(self) -> List[str]:
-        return [k for k in self.open_keys() if self.state["instances"][k].get("releasing")]
-
-    def committed_s(self, now: float) -> float:
-        """What the open instances can still cost before the provider's
-        auto-release takes them, at most: up to the run's teardown deadline
-        for one whose auto-release isn't known."""
-        out = 0.0
-        for k in self.open_keys():
-            at = self.state["instances"][k].get("auto_release") or self.state.get("teardown_at") or now
-            out += max(0.0, at - now)
-        return out
-
-    def reserve(self, runs: int, hours: float, now: float, live_instances: int, release_s: float) -> "Reservation":
-        """Reserves runs and VPS-hours for a spec's worst case; LimitReached
-        when either doesn't fit beside the other reservations."""
+    def reserve(self, runs: int) -> "Reservation":
+        """Reserves runs for a spec's worst case; LimitReached when they
+        don't fit beside the other reservations."""
         with self._lock:
             lim = self.limit()
             left = lim["runs"] - self.state["runs_used"] - self.reserved
             if runs > left:
                 raise LimitReached(f"a spec needs up to {runs} in-country runs, controls, retries and confirmation "
                                    f"included, and {max(left, 0)} of the {lim['runs']} approved are left")
-            have = lim["vps_hours"] - self.vps_hours() - live_instances * release_s / 3600 - self.reserved_hours
-            if hours > have:
-                raise LimitReached(f"a spec needs up to {hours:.2f} more VPS-hours and {max(have, 0):.2f} of the "
-                                   f"{lim['vps_hours']:g} approved are left")
             self.reserved += runs
-            self.reserved_hours += hours
-            return Reservation(runs, hours)
+            return Reservation(runs)
 
     def spend(self, r: "Reservation", runs: int) -> None:
         with self._lock:
@@ -322,66 +306,66 @@ class Budget:
     def free(self, r: "Reservation") -> None:
         with self._lock:
             self.reserved -= r.runs
-            self.reserved_hours -= r.hours
-            r.runs, r.hours = 0, 0.0
+            r.runs = 0
 
-    def provisioning(self, key: str, vantage: str, region: str, auto_release: float,
-                     tags: Optional[Dict[str, str]] = None) -> None:
-        """Opens an instance's charge: called, and persisted, before its
-        RunInstances call, with what it takes to ask the same call again
-        under its token (its tags and auto-release)."""
+    def charge(self, key: str, vantage: str, region: str, auto_release: float, tags: Dict[str, str]) -> None:
+        """Charges an instance's full window, now to auto_release, before
+        its RunInstances call, persisted with what it takes to ask the same
+        call again under its token. LimitReached when it doesn't fit."""
         with self._lock:
-            self.state["instances"][key] = {"vantage": vantage, "region": region, "instance_id": None,
-                                            "start": self.clock(), "end": None, "charged_s": 0.0,
-                                            "auto_release": auto_release, "releasing": False,
-                                            "tags": dict(tags or {}), "delete_accepted": False}
-            self._mono[key] = (0.0, self.mono())
+            now = self.clock()
+            window = auto_release - now
+            if window > self.left_s():
+                raise LimitReached(f"an instance's {window / 3600:.2f} VPS-hours to its auto-release don't fit in the "
+                                   f"{max(self.left_s(), 0) / 3600:.2f} the approval leaves")
+            self.state["instances"][key] = {
+                "vantage": vantage, "region": region, "instance_id": None, "start": now, "window_s": window,
+                "refunded_s": None, "auto_release": auto_release, "tags": dict(tags), "delete_accepted": False,
+                "not_found": False, "seen": False}
+            self._mono[key] = self.mono()
             self._save()
 
-    def adopt(self, key: str, vantage: str, region: str, instance_id: str, start: float,
-              auto_release: Optional[float] = None) -> None:
-        """An instance the ledger never saw (a sweep found it): charged from
-        start, the provider's creation time when it gives one, and
-        committed to its auto-release as the provider reports it."""
+    def adopt(self, key: str, vantage: str, region: str, instance_id: str, created: float, window_end: float) -> None:
+        """An instance a sweep found: charged its own full window, from its
+        creation to its auto-release (window_end). An existing entry's
+        charge becomes the larger of the two, so an adoption never lowers
+        one; a refunded entry the provider still lists is open again."""
         with self._lock:
-            self.state["instances"][key] = {"vantage": vantage, "region": region, "instance_id": instance_id,
-                                            "start": start, "end": None, "charged_s": 0.0,
-                                            "auto_release": auto_release, "releasing": True, "tags": {},
-                                            "delete_accepted": False}
+            e = self.state["instances"].get(key)
+            if e is None:
+                self.state["instances"][key] = {
+                    "vantage": vantage, "region": region, "instance_id": instance_id, "start": created,
+                    "window_s": max(0.0, window_end - created), "refunded_s": None, "auto_release": window_end,
+                    "tags": {}, "delete_accepted": False, "not_found": False, "seen": True}
+            else:
+                e["window_s"] = max(self.charge_s(key), window_end - e["start"])
+                e["refunded_s"] = None
+                e["auto_release"] = max(e.get("auto_release") or 0.0, window_end)
+                e["instance_id"] = e.get("instance_id") or instance_id
+                e["delete_accepted"], e["not_found"], e["seen"] = False, False, True
             self._save()
+
+    def created(self, key: str, instance_id: str) -> None:
+        self.set(key, instance_id=instance_id)
 
     def set(self, key: str, **fields) -> None:
         with self._lock:
             self.state["instances"][key].update(fields)
             self._save()
 
-    def created(self, key: str, instance_id: str) -> None:
-        with self._lock:
-            self.state["instances"][key]["instance_id"] = instance_id
-            self._save()
-
-    def releasing(self, key: str) -> None:
+    def refund(self, key: str) -> None:
+        """Lowers a charge to the instance's lifetime: only once its
+        deletion is confirmed by ID (Coordinator._resolve). The lifetime is
+        the longer of the wall and monotonic clocks' measures, and never
+        more than the window."""
         with self._lock:
             e = self.state["instances"][key]
-            e["charged_s"], e["releasing"] = self.charged_s(key), True
-            self._save()
-
-    def ended(self, key: str, at_least_s: float = 0.0) -> None:
-        """Closes a charge once the instance is confirmed gone, never
-        below what it already was."""
-        with self._lock:
-            e = self.state["instances"].get(key)
-            if e is None or e["end"] is not None:
+            if e.get("refunded_s") is not None:
                 return
-            e["charged_s"] = max(self.charged_s(key), at_least_s)
-            e["end"], e["releasing"] = self.clock(), False
-            self._mono.pop(key, None)
-            self._save()
-
-    def checkpoint(self) -> None:
-        with self._lock:
-            for k in self.open_keys():
-                self.state["instances"][k]["charged_s"] = self.charged_s(k)
+            lived = self.clock() - e["start"]
+            if key in self._mono:
+                lived = max(lived, self.mono() - self._mono.pop(key))
+            e["refunded_s"] = min(e["window_s"], max(0.0, lived))
             self._save()
 
     def key_for(self, instance_id: str) -> Optional[str]:
@@ -401,7 +385,6 @@ class Budget:
 @dataclass
 class Reservation:
     runs: int
-    hours: float = 0.0
 
 
 # Onset.
@@ -538,6 +521,8 @@ class _Held:
 # How close to its provider-side auto-release an idle instance is let go,
 # rather than be cut off mid-batch.
 AUTO_RELEASE_MARGIN_S = 60.0
+# Backoff between attempts to resolve an open entry.
+RESOLVE_BACKOFF_S = (5.0, 600.0)
 
 
 class Coordinator:
@@ -563,6 +548,8 @@ class Coordinator:
         # Provisions in flight, by ledger key: shutdown waits for them.
         self._inflight: set = set()
         self._inflight_cv = threading.Condition()
+        # When each open entry may next be resolved: key -> (monotonic, wait).
+        self._backoff: Dict[str, tuple] = {}
         # Every live run's directory, by run ID, for sweep_all.
         self.registry = registry or os.path.join(os.path.dirname(ports.path), "runs.json")
 
@@ -574,22 +561,20 @@ class Coordinator:
 
     def start(self) -> List[str]:
         """Fixes the run's teardown deadline (once, across restarts),
-        registers the run for other runs' sweeps, resolves every charge a
-        crashed coordinator of the run left open, and sweeps the run's tag
-        for instances the ledger never saw. A charge ends only on a
-        confirmed deletion (_resolve); anything unresolved stays open and
-        committed. Returns the IDs the sweep found."""
+        registers the run for other runs' sweeps, tries to resolve every
+        entry a crashed coordinator left open (a refund, if it can), and
+        sweeps the run's tag for instances the ledger never saw. Returns
+        the IDs the sweep found."""
         if self.budget.state["teardown_at"] is None:
             self.budget.state["teardown_at"] = self.clock() + self.cfg.ls.teardown_after_h * 3600
             self.budget._save()
         register_run(self.registry, self.cfg.run_id, self.cfg.run_dir)
         for k in self.budget.open_keys():
-            self.budget.set(k, releasing=True)
             self._resolve(k)
         return self.sweep(vp.sweep_tags(self.cfg.run_id))
 
     def sweep(self, tags: Dict[str, str]) -> List[str]:
-        """Finds the instances carrying tags at each vantage point, adopts
+        """Finds the instances carrying tags at each vantage point, charges
         any the ledger never saw, and resolves them. The ledger is this
         run's: for every run's instances, use sweep_all."""
         found = []
@@ -604,15 +589,18 @@ class Coordinator:
         return found
 
     def _take(self, v: vp.VantagePoint, found: List[vp.Instance], budget: "Budget") -> None:
+        """Charges and resolves instances a sweep found. Each gets a charge
+        of its own: an instance under a token whose entry holds another ID
+        gets a second entry."""
         now = self.clock()
         for inst in found:
-            key = inst.tags.get(vp.TAG_TOKEN) or budget.key_for(inst.id) or inst.id
-            if key not in budget.state["instances"] or budget.state["instances"][key]["end"] is not None:
-                created = _parse_time(inst.created)
-                budget.adopt(key, v.name, inst.region, inst.id, created or now, _parse_time(inst.auto_release))
-            elif not budget.state["instances"][key].get("instance_id"):
-                budget.created(key, inst.id)
-            budget.set(key, releasing=True)
+            key = budget.key_for(inst.id) or inst.tags.get(vp.TAG_TOKEN) or inst.id
+            e = budget.state["instances"].get(key)
+            if e is not None and e.get("instance_id") and e["instance_id"] != inst.id:
+                key = f"{key}/{inst.id}"
+            end = _parse_time(inst.auto_release) or budget.state.get("teardown_at") or now
+            budget.adopt(key, v.name, inst.region or getattr(v, "region", ""), inst.id,
+                         _parse_time(inst.created) or now, end)
             self._resolve(key, budget)
 
     def sweep_all(self) -> dict:
@@ -651,19 +639,30 @@ class Coordinator:
             out["swept"] += [i.id for _, i in items]
         return out
 
+    def _vantage_for(self, e: dict) -> Optional[vp.VantagePoint]:
+        """The vantage point that can see an entry's instance: one in the
+        entry's own region."""
+        for v in self.vps.values():
+            if v.provisioned and getattr(v, "region", None) == e.get("region"):
+                return v
+        return None
+
     def _resolve(self, key: str, budget: Optional["Budget"] = None) -> bool:
-        """Tries to end an open charge, and returns whether it did. It ends
-        only when the provider accepted a deletion of the instance and then
-        DescribeInstances by its ID shows it gone: an instance not found by
-        a lookup may only be invisible yet. An entry with no ID gets it by
-        asking RunInstances again under its token. Anything else leaves it
-        open, still charged and committed to its auto-release."""
+        """Tries to delete an open entry's instance and refund its charge
+        down to its lifetime. The refund is only an optimization: an entry
+        left open keeps its full window, which already bounds its cost.
+        It refunds only when DescribeInstances by the ID shows the instance
+        gone after DeleteInstances was accepted, or after NotFound for an
+        instance seen before or past its auto-release (a new instance can
+        be invisible, and NotFound of it proves nothing). An entry with no
+        ID gets it by asking RunInstances again under its token. Network
+        calls only: never called with the coordinator's lock held."""
         budget = budget or self.budget
         e = budget.state["instances"].get(key)
-        if e is None or e["end"] is not None:
+        if e is None or e.get("refunded_s") is not None:
             return True
-        v = self.vps.get(e["vantage"])
-        if v is None or not v.provisioned:
+        v = self._vantage_for(e)
+        if v is None:
             return False
         iid = e.get("instance_id")
         if not iid:
@@ -675,67 +674,84 @@ class Coordinator:
                 logger.error("recovering token %s: %s", key, ex)
                 return False
             budget.created(key, iid)
-        state = v.confirm_gone(iid)
-        if state is True and e.get("delete_accepted"):
-            budget.ended(key)
-            return True
-        if state is None:
+        gone = v.confirm_gone(iid)
+        if gone is None:
             return False
-        # Present, or absent before any accepted deletion (perhaps not
-        # visible yet): ask for its deletion, then look again.
-        if v.delete(iid):
-            budget.set(key, delete_accepted=True)
-            if v.confirm_gone(iid) is True:
-                budget.ended(key)
-                return True
+        if gone is False:
+            budget.set(key, seen=True)
+        if not budget.state["instances"][key].get("delete_accepted"):
+            d = v.delete(iid)
+            if d == "accepted":
+                budget.set(key, delete_accepted=True)
+            elif d == "not_found":
+                budget.set(key, not_found=True)
+            else:
+                return False
+            gone = v.confirm_gone(iid)
+        e = budget.state["instances"][key]
+        trusted = e.get("delete_accepted") or (e.get("not_found") and (e.get("seen")
+                                                                     or self.clock() >= e["auto_release"]))
+        if gone is True and trusted:
+            budget.refund(key)
+            return True
         return False
 
     def deadline_utc(self) -> datetime:
         return datetime.fromtimestamp(self.teardown_at, timezone.utc)
 
     def tick(self) -> None:
-        """Enforces VPS lifetimes on the coordinator's own clocks: resolves
-        open charges no batch holds, then the teardown deadline, the
-        VPS-hour limit, the providers' auto-release, and idle release."""
+        """Enforces VPS lifetimes on the coordinator's own clocks: the
+        teardown deadline, an approval cut below what is charged, the
+        providers' auto-release and idle release; then, outside the lock
+        and with backoff, the deletions and refunds."""
         now, mono = self.clock(), self.mono()
         with self._lock:
-            self.budget.checkpoint()
-            self._resolve_unheld()
             if self.teardown_at is not None and now >= self.teardown_at:
-                self._stop("the run's teardown deadline passed")
-                return
-            lim = self.budget.limit()["vps_hours"]
-            open_n = len(self.budget.open_keys())
-            if self.budget.vps_hours() + open_n * self.cfg.ls.release_estimate_s / 3600 >= lim:
-                self._stop(f"the run reached its limit of {lim:g} VPS-hours")
-                return
-            for name, h in list(self.held.items()):
-                if h.released:
-                    continue
-                if now >= h.auto_release or (h.busy == 0 and now >= h.auto_release - AUTO_RELEASE_MARGIN_S):
-                    self._release(name, "its provider-side auto-release is due")
-                elif h.busy == 0 and mono - h.last_used >= self.cfg.ls.idle_release_s:
-                    self._release(name, "idle")
+                detached = self._stop("the run's teardown deadline passed")
+            elif self.budget.vps_hours() > self.budget.limit()["vps_hours"]:
+                detached = self._stop(f"the run's charges exceed its limit of {self.budget.limit()['vps_hours']:g} "
+                                      "VPS-hours")
+            else:
+                detached = []
+                for name, h in list(self.held.items()):
+                    if h.released:
+                        continue
+                    if now >= h.auto_release or (h.busy == 0 and now >= h.auto_release - AUTO_RELEASE_MARGIN_S):
+                        detached.append(self._detach(name))
+                    elif h.busy == 0 and mono - h.last_used >= self.cfg.ls.idle_release_s:
+                        detached.append(self._detach(name))
+        self._finish(detached)
+        self._resolve_unheld()
 
-    def _resolve_unheld(self) -> None:
-        held = {h.key for h in self.held.values() if not h.released}
-        for k in self.budget.open_keys():
-            if k not in held and k not in self._inflight:
-                self._resolve(k)
+    def _resolve_unheld(self, force: bool = False) -> None:
+        with self._lock:
+            held = {h.key for h in self.held.values() if not h.released}
+            keys = [k for k in self.budget.open_keys() if k not in held and k not in self._inflight]
+        mono = self.mono()
+        for k in keys:
+            at, wait = self._backoff.get(k, (0.0, 0.0))
+            if not force and mono < at:
+                continue
+            if self._resolve(k):
+                self._backoff.pop(k, None)
+            else:
+                wait = min(RESOLVE_BACKOFF_S[1], max(RESOLVE_BACKOFF_S[0], 2 * wait))
+                self._backoff[k] = (mono + wait, wait)
 
-    def _stop(self, why: str) -> None:
+    def _stop(self, why: str) -> List[_Held]:
+        """Stops provisioning and detaches every held instance; called with
+        the lock, the caller releases what it returns (_finish) after."""
         if self.stopped is None:
             self.stopped = why
             self.budget.note_stop(why)
-        for name in list(self.held):
-            self._release(name, why)
+        return [self._detach(n) for n in list(self.held)]
 
     def shutdown(self, why: str = "the run ended", wait_s: Optional[float] = None) -> List[str]:
         """Stops provisioning, waits up to wait_s (the provisioning deadline
         plus a margin, by default) for provisions in flight to finish, then
-        releases every held instance and resolves every open charge. Returns
-        the charges still open: each stays in the ledger, keyed by its
-        RunInstances token, for the next start to resolve."""
+        releases every held instance and tries to resolve every open
+        entry. Returns the entries still open: each keeps its full charge,
+        keyed by its RunInstances token, for the next start to resolve."""
         wait_s = self.cfg.ls.provision_timeout_s + 30 if wait_s is None else wait_s
         with self._lock:
             if self.stopped is None:
@@ -744,46 +760,56 @@ class Coordinator:
         with self._inflight_cv:
             self._inflight_cv.wait_for(lambda: not self._inflight, timeout=wait_s)
         with self._lock:
-            self._stop(why)
-            self._resolve_unheld()
-            left = self.budget.open_keys()
+            detached = self._stop(why)
+        self._finish(detached)
+        self._resolve_unheld(force=True)
+        left = self.budget.open_keys()
         if left:
-            logger.error("shutdown leaves %d charges open, for the next start to resolve: %s", len(left), left)
+            logger.error("shutdown leaves %d entries open at their full charge, for the next start: %s",
+                         len(left), left)
         return left
 
-    def _release(self, name: str, why: str) -> None:
+    def _detach(self, name: str) -> Optional[_Held]:
         h = self.held.pop(name, None)
         if h is None or h.released:
-            return
+            return None
         h.released = True
-        if not h.key:
+        return h
+
+    def _finish(self, detached: List[Optional[_Held]]) -> None:
+        """Releases detached holders: network calls, outside the lock."""
+        for h in detached:
+            if h is None:
+                continue
+            if not h.key:
+                try:
+                    self.vps[h.lease.vantage].release(h.lease)
+                except Exception as e:
+                    logger.error("releasing %s: %s", h.lease.vantage, e)
+                continue
             try:
-                self.vps[name].release(h.lease)
-            except Exception as e:
-                logger.error("releasing %s (%s): %s", name, why, e)
-            return
-        try:
-            h.lease.host.close()
-        except Exception:
-            pass
-        self.budget.set(h.key, releasing=True)
-        if not self._resolve(h.key):
-            logger.error("releasing %s (%s): not confirmed deleted; resolved on every tick", name, why)
+                h.lease.host.close()
+            except Exception:
+                pass
+            if not self._resolve(h.key):
+                logger.warning("%s: %s isn't confirmed deleted yet; it keeps its full charge", h.lease.vantage,
+                               h.lease.instance_id)
+
+    def _release(self, name: str) -> None:
+        with self._lock:
+            h = self._detach(name)
+        self._finish([h])
 
     def _release_by(self, v: vp.VantagePoint) -> float:
         """When a new instance at v must be auto-released by the provider:
-        the run's teardown deadline, or sooner, so that it and every open
-        instance, at their own auto-release, stay within the run's
-        VPS-hours. The vantage points still to provision share what's
-        left. LimitReached when that is under Alibaba's 31-minute floor."""
+        at most instance_window_h ahead and never past the teardown
+        deadline, within what the approval leaves, shared by the vantage
+        points still to provision. Its whole window is charged up front.
+        LimitReached when that is under Alibaba's 31-minute floor."""
         now = self.clock()
-        lim_s = self.budget.limit()["vps_hours"] * 3600
-        open_n = len(self.budget.open_keys())
-        left = (lim_s - self.budget.vps_hours() * 3600 - self.budget.committed_s(now)
-                - (open_n + 1) * self.cfg.ls.release_estimate_s)
         held = {n for n, h in self.held.items() if not h.released}
         slots = max(1, sum(1 for n, x in self.vps.items() if x.provisioned and n not in held))
-        auto_s = min(self.teardown_at - now, left / slots)
+        auto_s = min(self.teardown_at - now, self.budget.left_s() / slots, self.cfg.ls.instance_window_h * 3600)
         floor = vp.MIN_AUTO_RELEASE.total_seconds()
         if auto_s < floor:
             raise LimitReached(f"{v.name} could run only {max(auto_s, 0) / 60:.0f} more minutes within the run's "
@@ -802,16 +828,23 @@ class Coordinator:
                 if h.auto_release - self.clock() >= self.cfg.batch_s(self.onsets.largest(v.name)) + AUTO_RELEASE_MARGIN_S:
                     h.busy += 1
                     return h
-                self._release(v.name, "too near its auto-release for a batch")
-            if v.provisioned and self.teardown_at is not None and self.clock() >= self.teardown_at:
-                self._stop("the run's teardown deadline passed")
+                stale = self._detach(v.name)
+            else:
+                stale = None
+        self._finish([stale])
+        with self._lock:
+            past = v.provisioned and self.teardown_at is not None and self.clock() >= self.teardown_at
+            detached = self._stop("the run's teardown deadline passed") if past else []
+        self._finish(detached)
+        with self._lock:
             if v.provisioned and self.stopped:
                 raise LimitReached(self.stopped)
             tags = vp.run_tags(self.cfg.run_id, v.name, self.deadline_utc())
             if v.provisioned:
                 release_by = self._release_by(v)
                 key = uuid.uuid4().hex
-                self.budget.provisioning(key, v.name, getattr(v, "region", ""), release_by, tags)
+                # Charged in full, and persisted, before RunInstances.
+                self.budget.charge(key, v.name, getattr(v, "region", ""), release_by, tags)
                 with self._inflight_cv:
                     self._inflight.add(key)
         when = datetime.fromtimestamp(release_by, timezone.utc) if release_by else self.deadline_utc()
@@ -820,15 +853,8 @@ class Coordinator:
         except vp.ProvisionError as e:
             if key:
                 if e.deleted:
-                    self.budget.set(key, delete_accepted=True)
-                    self.budget.ended(key)
-                else:
-                    self.budget.set(key, releasing=True)
-                    self._resolve(key)
-            raise
-        except BaseException:
-            if key:
-                self.budget.set(key, releasing=True)
+                    self.budget.set(key, delete_accepted=True, seen=True)
+                self._resolve(key)
             raise
         finally:
             if key:
@@ -836,15 +862,16 @@ class Coordinator:
                     self._inflight.discard(key)
                     self._inflight_cv.notify_all()
         if key:
-            self.budget.set(key, host_key_source=lease.host_key_source)
+            self.budget.set(key, host_key_source=lease.host_key_source, seen=True)
         now = self.mono()
         with self._lock:
             h = _Held(lease, now, now, key=key, auto_release=release_by or float("inf"), busy=1)
             self.held[v.name] = h
-            if v.provisioned and self.stopped:
-                # Stopped while it was being provisioned.
-                self._release(v.name, self.stopped)
-                raise LimitReached(self.stopped)
+            stopped = v.provisioned and self.stopped
+        if stopped:
+            # Stopped while it was being provisioned.
+            self._release(v.name)
+            raise LimitReached(self.stopped)
         return h
 
     def _done_with(self, h: _Held) -> None:
@@ -859,14 +886,21 @@ class Coordinator:
         scored, else its success rate, its batches and whether it
         confirmed."""
         c = self.cfg
-        now = self.clock()
-        hours = sum(self._batch_hours(v) for v in self.vps.values())
         try:
             with self._lock:
                 if self.stopped and any(v.provisioned for v in self.vps.values()):
                     raise LimitReached(self.stopped)
-                res = self.budget.reserve(c.worst_runs(len(self.vps)), hours, now, len(self.budget.open_keys()),
-                                          c.ls.release_estimate_s)
+                # Each instance's window is charged when it is created; this
+                # only spares a spec batches it couldn't finish: every
+                # provisioned vantage point without an instance needs at
+                # least Alibaba's 31-minute window.
+                held = {n for n, h in self.held.items() if not h.released}
+                need = sum(vp.MIN_AUTO_RELEASE.total_seconds() for n, v in self.vps.items()
+                           if v.provisioned and n not in held)
+                if need > self.budget.left_s():
+                    raise LimitReached(f"a spec needs at least {need / 3600:.2f} more VPS-hours for its instances, "
+                                       f"and {max(self.budget.left_s(), 0) / 3600:.2f} are left")
+                res = self.budget.reserve(c.worst_runs(len(self.vps)))
         except LimitReached as e:
             self.budget.note_limit(str(e))
             return {"void": f"the run's approved live work is used up: {e}", "limit_reached": True}
@@ -893,16 +927,6 @@ class Coordinator:
             return out
         finally:
             self.budget.free(res)
-
-    def _batch_hours(self, v: vp.VantagePoint) -> float:
-        if not v.provisioned:
-            return 0.0
-        c = self.cfg
-        late = self.onsets.largest(v.name) + c.ls.late_margin_s
-        # Every try may provision afresh: a failed provision is charged
-        # too, up to the provisioning deadline and the release.
-        per_try = c.batch_s(late) + c.ls.void_wait_s + c.ls.provision_timeout_s + c.ls.release_estimate_s
-        return (c.ls.void_retries + 1) * per_try / 3600
 
     def _confirmed_batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation,
                          deadline: Optional[float]) -> dict:
@@ -1044,9 +1068,8 @@ class Coordinator:
             "instances_live": [h.lease.instance_id for h in self.held.values()
                                if not h.released and h.lease.provisioned],
             # Deletions not yet confirmed: still charged, retried each tick.
-            "instances_releasing": [self.budget.state["instances"][k].get("instance_id") or k
-                                    for k in self.budget.releasing_keys()],
-            # Open charges no batch holds: unresolved, still committed.
+            # Entries no batch holds whose deletion isn't confirmed: each
+            # keeps its full window's charge.
             "charges_open": [k for k in self.budget.open_keys()
                              if k not in {h.key for h in self.held.values() if not h.released}],
             "host_key_sources": _count(e.get("host_key_source") for e in self.budget.state["instances"].values()

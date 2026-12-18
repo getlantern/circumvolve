@@ -259,8 +259,10 @@ class VantagePoint(ABC):
     # The primitives the coordinator resolves an open charge with. Only a
     # provisioned vantage point has instances.
 
-    def delete(self, instance_id: str) -> bool:
-        """Asks the provider to delete the instance; whether it accepted."""
+    def delete(self, instance_id: str) -> Optional[str]:
+        """Asks the provider to delete the instance: "accepted", or
+        "not_found" when the provider says it has no such instance, or None
+        when the call failed otherwise."""
         raise NotImplementedError
 
     def confirm_gone(self, instance_id: str) -> Optional[bool]:
@@ -482,13 +484,15 @@ class AlibabaVantage(VantagePoint):
                 raise RemoteError(f"{ip} took no SSH command within {self.timeout:.0f}s")
             self.sleep(min(self.poll_s, max(0.0, until - self.clock())))
 
-    def delete(self, instance_id: str) -> bool:
+    def delete(self, instance_id: str) -> Optional[str]:
         try:
             self.api.delete(self.region, [instance_id])
-            return True
+            return "accepted"
         except Exception as e:
+            if "NotFound" in str(e):
+                return "not_found"
             logger.error("%s: deleting %s: %s", self.name, instance_id, e)
-            return False
+            return None
 
     def confirm_gone(self, instance_id: str) -> Optional[bool]:
         try:
@@ -498,13 +502,15 @@ class AlibabaVantage(VantagePoint):
             return None
         return not any(i.id == instance_id and i.status not in GONE_STATUSES for i in got)
 
-    def delete_confirmed(self, instance_id: str) -> bool:
-        """A deletion accepted, then the instance's absence by its ID."""
-        return self.delete(instance_id) and self.confirm_gone(instance_id) is True
+    def delete_confirmed(self, instance_id: str, seen: bool = False) -> bool:
+        """A deletion accepted (or, for an instance seen before, NotFound),
+        then the instance's absence by its ID."""
+        d = self.delete(instance_id)
+        return (d == "accepted" or (seen and d == "not_found")) and self.confirm_gone(instance_id) is True
 
     def release(self, lease: Lease) -> None:
         lease.host.close()
-        if not self.delete_confirmed(lease.instance_id):
+        if not self.delete_confirmed(lease.instance_id, seen=True):
             raise RemoteError(f"{self.name}: {lease.instance_id} isn't confirmed deleted")
 
     def find(self, tags: Dict[str, str]) -> List["Instance"]:
