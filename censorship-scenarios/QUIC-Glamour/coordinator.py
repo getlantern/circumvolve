@@ -54,9 +54,11 @@ socket (Client). It owns:
   leaves anything still unresolved open in the ledger for the next start. The limit
   comes from the run's approvals file, which only `coordinator.py
   approve` writes: nothing the run does raises it. An approval lowered
-  below what is charged stops the run, and the stop, saved with the
-  lowered baseline, holds across restarts until a new approval. A stopped
-  or shutting-down coordinator never resends RunInstances.
+  below what is charged stops the run (one lowered while the coordinator
+  was down is judged at startup, before any refund), and the stop, saved
+  with the lowered baseline, holds across restarts until a new approval.
+  A stopped run dispatches nothing, from standing hosts either, and a
+  stopped or shutting-down coordinator never resends RunInstances.
 - **One per run**: `serve` holds the run's instance lock, and `sweep`
   refuses while it is held. The socket is 0600, in the run's directory or
   a 0700 directory of the user's, and refuses a peer of another UID.
@@ -766,6 +768,7 @@ class Coordinator:
         # The next periodic sweep: (monotonic time, the wait before it).
         self._next_sweep = (0.0, 0.0)
         self._sweep_ok = True
+        self.sweep_errors: List[str] = []
         # Why provisioning is blocked, while charges exceed the limit, and
         # the highest approval seen: one below it is a cut, which stops.
         self.blocked: Optional[str] = None
@@ -795,6 +798,16 @@ class Coordinator:
         if self.budget.state["teardown_at"] is None:
             self.budget.state["teardown_at"] = self.clock() + self.cfg.ls.teardown_after_h * 3600
             self.budget._save()
+        # A cut made while the coordinator was down is judged against the
+        # charges as they were left, before any resolution refunds them
+        # under the lowered limit.
+        with self._lock:
+            approval = self.budget.limit()
+            lim = approval["vps_hours"]
+            if self._approval_seen is not None and lim < self._approval_seen and self.budget.vps_hours() > lim:
+                why = self._cut_why(lim)
+                self._stop(why, cut={"why": why, "approval": approval}, approval_seen=lim)
+                self._approval_seen = lim
         register_run(self.registry, self.cfg.run_id, self.cfg.run_dir)
         try:
             stopped = self.kill_survivors()
@@ -812,16 +825,37 @@ class Coordinator:
         run's: for every run's instances, use sweep_all."""
         found = []
         self._sweep_ok = True
+        self.sweep_errors = []
         for v in self.vps.values():
             try:
                 got = v.find(tags)
             except Exception as e:
                 logger.error("sweeping %s: %s", v.name, e)
                 self._sweep_ok = False
+                self.sweep_errors.append(f"{v.name}: {e}")
                 continue
             found += [i.id for i in got]
             self._take(v, got, self.budget)
         return found
+
+    @staticmethod
+    def _settled(budget: "Budget", ids: List[str]) -> tuple:
+        """The found instances whose deletion is confirmed (their entry is
+        closed), and those still unresolved."""
+        deleted, unresolved = [], []
+        for iid in dict.fromkeys(ids):
+            k = budget.key_for(iid)
+            closed = k is not None and budget.state["instances"][k].get("refunded_s") is not None
+            (deleted if closed else unresolved).append(iid)
+        return deleted, unresolved
+
+    def sweep_run(self) -> dict:
+        """`coordinator.py sweep`: the run's tag swept once, with what was
+        found, which deletions are confirmed, which aren't, and which
+        vantage points couldn't be searched."""
+        found = self.sweep(vp.sweep_tags(self.cfg.run_id))
+        deleted, unresolved = self._settled(self.budget, found)
+        return {"swept": found, "deleted": deleted, "unresolved": unresolved, "errors": list(self.sweep_errors)}
 
     def _account(self, v: vp.VantagePoint, tries: int = 3) -> Optional[str]:
         for i in range(tries):
@@ -903,7 +937,7 @@ class Coordinator:
         coordinator holds its lock is skipped (its coordinator sweeps its
         own); a run not in the registry is reported and left alone."""
         runs = _read(self.registry, {})
-        out = {"swept": [], "skipped": {}}
+        out = {"swept": [], "deleted": [], "unresolved": [], "errors": [], "skipped": {}}
         by_run: Dict[str, list] = {}
         for v in self.vps.values():
             try:
@@ -911,11 +945,20 @@ class Coordinator:
                     by_run.setdefault(inst.tags.get(vp.TAG_RUN, ""), []).append((v, inst))
             except Exception as e:
                 logger.error("sweeping %s: %s", v.name, e)
+                out["errors"].append(f"{v.name}: {e}")
+
+        def settle(budget, items):
+            ids = [i.id for _, i in items]
+            deleted, unresolved = self._settled(budget, ids)
+            out["swept"] += ids
+            out["deleted"] += deleted
+            out["unresolved"] += unresolved
+
         for run_id, items in by_run.items():
             if run_id == self.cfg.run_id:
                 for v, inst in items:
                     self._take(v, [inst], self.budget)
-                out["swept"] += [i.id for _, i in items]
+                settle(self.budget, items)
                 continue
             run_dir = runs.get(run_id)
             if not run_dir:
@@ -930,7 +973,7 @@ class Coordinator:
                 budget = Budget(run_dir, self.clock, self.mono)
                 for v, inst in items:
                     self._take(v, [inst], budget)
-            out["swept"] += [i.id for _, i in items]
+                settle(budget, items)
         return out
 
     def _vantage_for(self, e: dict) -> Optional[vp.VantagePoint]:
@@ -1134,7 +1177,7 @@ class Coordinator:
             if self.teardown_at is not None and now >= self.teardown_at:
                 detached = self._stop("the run's teardown deadline passed", **seen)
             elif over and lowered:
-                why = f"the approval was lowered to {lim:g} VPS-hours, below what is charged"
+                why = self._cut_why(lim)
                 detached = self._stop(why, cut={"why": why, "approval": approval}, **seen)
             elif over:
                 if seen:
@@ -1158,6 +1201,10 @@ class Coordinator:
         with self._lock:
             if self.blocked and self.budget.vps_hours() <= self.budget.limit()["vps_hours"]:
                 self.blocked = None
+
+    @staticmethod
+    def _cut_why(lim: float) -> str:
+        return f"the approval was lowered to {lim:g} VPS-hours, below what is charged"
 
     def _resolve_unheld(self, force: bool = False) -> None:
         with self._lock:
@@ -1282,7 +1329,7 @@ class Coordinator:
                 stale = None
         self._finish([stale])
         with self._lock:
-            past = v.provisioned and self.teardown_at is not None and self.clock() >= self.teardown_at
+            past = self.teardown_at is not None and self.clock() >= self.teardown_at
             detached = self._stop("the run's teardown deadline passed") if past else []
         self._finish(detached)
         # Read before taking the lock: both are API calls.
@@ -1297,7 +1344,7 @@ class Coordinator:
             # could outlast the window charged.
             raise vp.RemoteError(f"{v.name}: the provider's clock can't be read; nothing is charged without it")
         with self._lock:
-            if v.provisioned and self.stopped:
+            if self.stopped:
                 raise LimitReached(self.stopped)
             tags = vp.run_tags(self.cfg.run_id, v.name, self.deadline_utc())
             if v.provisioned:
@@ -1345,7 +1392,7 @@ class Coordinator:
             h = _Held(lease, now, now, key=key, auto_release=release_by or float("inf"), busy=1)
             self.held[v.name] = h
             self._not_inflight(key)
-            stopped = v.provisioned and self.stopped
+            stopped = self.stopped
         if key:
             self.budget.set(key, host_key_source=lease.host_key_source, seen=True)
         if stopped:
@@ -1375,7 +1422,8 @@ class Coordinator:
         c = self.cfg
         try:
             with self._lock:
-                if self.stopped and any(v.provisioned for v in self.vps.values()):
+                # Standing hosts too: a stopped run dispatches nothing.
+                if self.stopped:
                     raise LimitReached(self.stopped)
                 # Each instance's window is charged when it is created; this
                 # only spares a spec batches it couldn't finish: every
@@ -1948,7 +1996,15 @@ def main(argv=None):
     with lock:
         coord = from_snapshot(run_dir)
         if a.cmd == "sweep":
-            print(json.dumps(coord.sweep_all() if a.all_runs else {"swept": coord.sweep(vp.sweep_tags(coord.cfg.run_id))}))
+            # Nonzero while a vantage point couldn't be searched or a found
+            # instance's deletion isn't confirmed: a cleanup that left
+            # instances running isn't reported as done.
+            out = coord.sweep_all() if a.all_runs else coord.sweep_run()
+            print(json.dumps(out))
+            if out["errors"] or out["unresolved"]:
+                print(f"the sweep left {len(out['unresolved'])} instances unresolved and "
+                      f"{len(out['errors'])} vantage points unsearched", file=sys.stderr)
+                return 1
             return 0
         swept = coord.start()
         if swept:

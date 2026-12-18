@@ -806,6 +806,9 @@ class FakeChannel:
     def shutdown_write(self):
         pass
 
+    def settimeout(self, t):
+        self.timeout = t
+
     def send(self, b):
         self.sent = getattr(self, "sent", b"") + b
         return len(b)
@@ -3900,3 +3903,188 @@ def test_a_later_release_time_reported_while_pending_is_unbounded(tmp_path):
     with pytest.raises(vp.ProvisionError) as e:
         v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
     assert e.value.unbounded
+
+
+def test_a_cut_made_during_downtime_holds_though_startup_refunds_under_it(tmp_path):  # 4981595268
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    t.c.tick()  # sees 3.0
+    # The coordinator dies holding both instances, their whole windows
+    # charged; the operator cuts the approval below that meanwhile.
+    assert t.c.budget.vps_hours() > 2.5
+    co.approve(t.run_dir, 1000, 2.5, "operator", "cut")
+    t.clock.t += 300
+
+    def restart():
+        c = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock,
+                           sleep=t.clock.sleep, mono=t.clock)
+        c.start()
+        return c
+
+    c2 = restart()
+    # Startup's resolution deleted both and refunded them to their
+    # lifetimes, well under the new limit: still a cut, and a stop.
+    assert c2.budget.open_keys() == [] and t.ecs.instances == {}
+    assert c2.budget.left_s() > 2 * vp.MIN_AUTO_RELEASE.total_seconds()
+    assert c2.stopped and "lowered" in c2.stopped
+    c2.tick()
+    n = t.ecs.n
+    assert c2.evaluate(CANDIDATE, "h2").get("limit_reached") and t.ecs.n == n
+    assert restart().stopped and "lowered" in restart().stopped
+
+
+def test_a_stopped_standing_only_run_dispatches_nothing(tmp_path):  # 4981595393
+    # Stopped at the teardown deadline by a tick: refused at admission.
+    t = make(tmp_path / "a", country="ru", one_vantage=True, settings=ls(teardown_after_h=1))
+    t.c.evaluate(CANDIDATE, "h")
+    n = len(t.world.clients)
+    assert n > 0
+    t.clock.t = t.c.teardown_at
+    t.c.tick()
+    assert "teardown" in t.c.stopped
+    out = t.c.evaluate(CANDIDATE, "h2")
+    assert out.get("limit_reached") and "used up" in out["void"] and len(t.world.clients) == n
+    # Past the deadline with no tick yet: the standing host isn't acquired.
+    t = make(tmp_path / "b", country="ru", one_vantage=True, settings=ls(teardown_after_h=1))
+    t.clock.t = t.c.teardown_at + 1
+    assert t.c.evaluate(CANDIDATE, "h").get("limit_reached") and t.world.clients == []
+    assert "teardown" in t.c.stopped
+    # Stopped mid-evaluation: the confirmation's standing host isn't used.
+    t = make(tmp_path / "c", country="ru", settings=ls(void_retries=0))
+    policy = t.world.policy
+
+    def stop_during_the_candidate(spec):
+        if spec == CANDIDATE and t.c.stopped is None:
+            t.c.shutdown("stopped by its operator")
+        return policy(spec)
+
+    t.world.policy = stop_during_the_candidate
+    confirm_cmds = []
+    real_confirm = t.c.confirm.host.run
+    t.c.confirm.host.run = lambda argv, timeout: confirm_cmds.append(argv) or real_confirm(argv, timeout)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and "confirmation" in out["void"]
+    assert confirm_cmds == []  # never even acquired
+    # Stopped while the standing host was being acquired: given back unused.
+    t = make(tmp_path / "d", country="ru", one_vantage=True)
+    real = t.c.primary.host.run
+
+    def stop_on_acquire(argv, timeout):
+        if argv == ["true"]:
+            t.c.shutdown("stopped by its operator")
+        return real(argv, timeout)
+
+    t.c.primary.host.run = stop_on_acquire
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and t.world.clients == [] and t.c.held == {}
+
+
+def _leftover(t, token, run="r1"):
+    at = datetime.fromtimestamp(t.clock() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: run}, at, "x", token)
+
+
+@pytest.mark.parametrize("all_runs", [False, True])
+def test_the_sweep_command_fails_while_anything_is_unresolved(tmp_path, capsys, all_runs):  # 4981595468
+    t = make(tmp_path)
+    argv = ["sweep", t.run_dir] + (["--all-runs"] if all_runs else [])
+    scoped = t.ecs.describe  # DescribeInstances answers for its own region only
+    t.ecs.describe = lambda region, ids=None, tags=None: [
+        i for i in scoped(region, ids, tags) if t.ecs.instances[i.id]["region"] == region]
+
+    def sweep():
+        with mock.patch.object(co, "from_snapshot", lambda run_dir: t.c):
+            code = co.main(argv)
+        return code, json.loads(capsys.readouterr().out)
+
+    # Found and deleted: success.
+    ok = _leftover(t, "a")
+    code, out = sweep()
+    assert code == 0 and out["deleted"] == [ok] and out["unresolved"] == [] and out["errors"] == []
+    # Found, and its deletion refused: unresolved, apart from the deleted.
+    stuck, gone = _leftover(t, "b"), _leftover(t, "c")
+    t.ecs.undeletable = {stuck}
+    code, out = sweep()
+    assert code == 1 and out["unresolved"] == [stuck] and out["deleted"] == [gone]
+    t.ecs.undeletable = set()
+    assert sweep()[0] == 0
+    # A vantage point that can't be searched.
+    real = t.ecs.describe
+    t.ecs.describe = lambda region, ids=None, tags=None: (_ for _ in ()).throw(RuntimeError("API down")) \
+        if tags else real(region, ids, tags)
+    code, out = sweep()
+    assert code == 1 and len(out["errors"]) == 2 and out["unresolved"] == []
+
+
+def test_run_search_reports_a_failed_sweep(tmp_path):  # 4981595468
+    t = make(tmp_path)
+
+    def run(undeletable):
+        _leftover(t, f"t-{undeletable}")
+        t.ecs.undeletable = set(t.ecs.instances) if undeletable else set()
+        calls = []
+
+        def call(argv):
+            calls.append(argv[-2])
+            return co.main(argv[-2:]) if argv[-2] == "sweep" else 0
+
+        with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}), \
+                mock.patch.object(co, "from_snapshot", lambda run_dir: t.c):
+            code = run_search.with_coordinator(t.run_dir, lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
+                                               call=call, sleep=lambda s: None)
+        return code, calls
+
+    assert run(False) == (0, ["sweep", "report"])
+    assert run(True) == (1, ["sweep", "report"])
+
+
+def test_ssh_deadline_bounds_connect_and_sends():  # 4981595543
+    import socket
+
+    clock = Clock(0.0)
+
+    class Stalls(FakeChannel):
+        """Its first send takes 15 s; the next stalls until the channel's
+        timeout."""
+
+        def send(self, b):
+            self.sends = getattr(self, "sends", 0) + 1
+            if self.sends == 1:
+                clock.t += 15
+                return len(b)
+            clock.t += self.timeout
+            raise socket.timeout("the window never opened")
+
+    def host(connect_s, ch, seen):
+        class Client:
+            def connect(self, addr, **kw):
+                seen.update(kw)
+                clock.t += connect_s
+
+            def get_transport(self):
+                return SimpleNamespace(get_remote_server_key=lambda: _Key("ssh-ed25519 AAAAPinned"))
+
+            def exec_command(self, cmd, timeout):
+                seen.setdefault("exec", []).append(cmd)
+                ch.settimeout(timeout)  # as paramiko does
+                s = SimpleNamespace(channel=ch)
+                return s, s, s
+
+            def close(self):
+                pass
+
+        return vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned", client_factory=Client,
+                          clock=clock)
+
+    # A slow connect: bounded by the budget, and nothing starts after it.
+    seen = {}
+    with pytest.raises(vp.RemoteError, match="not started"):
+        host(12, FakeChannel(), seen).run(["true"], 10)
+    assert seen["timeout"] <= 10 and seen["banner_timeout"] <= 10 and seen["auth_timeout"] <= 10
+    assert "exec" not in seen
+    # A slow send: each blocking send gets what is left of the budget.
+    seen, start = {}, clock()
+    data = b"x" * 40000
+    with pytest.raises(vp.RemoteError):
+        host(100, Stalls(), seen).put("/tmp/qg/x", data)
+    assert clock() - start <= vp.put_timeout(len(data)) + 1e-6

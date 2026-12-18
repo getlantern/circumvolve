@@ -129,8 +129,10 @@ class SSHHost(RemoteHost):
 
     def __init__(self, address: str, user: str, key_file: str, port: int = 22,
                  host_key: Optional[str] = None, tofu: bool = False, connect_timeout: float = 15.0,
-                 client_factory: Optional[Callable[[], object]] = None):
+                 client_factory: Optional[Callable[[], object]] = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.address, self.user, self.port = address, user, port
+        self.clock = clock
         self.key_file = os.path.expanduser(key_file)
         self.host_key = norm_key(host_key) if host_key else None
         self.tofu, self.connect_timeout = tofu, connect_timeout
@@ -151,15 +153,20 @@ class SSHHost(RemoteHost):
             c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         return c
 
-    def _connect(self):
+    def _connect(self, budget_s: Optional[float] = None):
+        """The connected client. budget_s, what is left of the caller's
+        deadline, bounds the TCP connect, the banner and the
+        authentication."""
         if self._client is not None:
             return self._client
         if not self.host_key and not self.tofu:
             raise RemoteError(f"ssh {self.address}: no pinned host key; the hosts file must give host_key")
         c = self._factory() if self._factory else self._paramiko_client()
+        t = self.connect_timeout if budget_s is None else min(self.connect_timeout, budget_s)
+        limits = {} if budget_s is None else {"banner_timeout": budget_s, "auth_timeout": budget_s}
         try:
             c.connect(self.address, port=self.port, username=self.user, key_filename=self.key_file,
-                      timeout=self.connect_timeout, allow_agent=False, look_for_keys=False)
+                      timeout=t, allow_agent=False, look_for_keys=False, **limits)
             k = c.get_transport().get_remote_server_key()
             got = f"{k.get_name()} {k.get_base64()}"
         except Exception as e:
@@ -177,18 +184,30 @@ class SSHHost(RemoteHost):
     def _exec(self, command: str, timeout: float, stdin: Optional[bytes] = None) -> CommandResult:
         """Runs command, finishing or raising RemoteError within timeout in
         all: paramiko's own timeout bounds each channel read, not the
-        command, so one that keeps writing would outlast it."""
-        deadline = time.monotonic() + timeout
-        c = self._connect()
+        command, so one that keeps writing would outlast it. The connection
+        and every blocking send get only what is left of timeout."""
+        deadline = self.clock() + timeout
+
+        def left(what: str) -> float:
+            got = deadline - self.clock()
+            if got <= 0:
+                raise RemoteError(f"ssh {self.address}: {command[:80]}: {what} within {timeout:.0f}s")
+            return got
+
+        c = self._connect(left("not connected"))
         try:
-            i, o, e = c.exec_command(command, timeout=timeout)
+            # Connecting may have used the whole budget: nothing starts then.
+            i, o, e = c.exec_command(command, timeout=left("not started"))
             ch = o.channel
             if stdin is not None:
                 data = memoryview(stdin)
                 while data:
-                    if time.monotonic() >= deadline:
+                    try:
+                        budget = left("input not sent")
+                    except RemoteError:
                         ch.close()
-                        raise RemoteError(f"ssh {self.address}: {command[:80]}: input not sent within {timeout:.0f}s")
+                        raise
+                    ch.settimeout(budget)
                     n = ch.send(bytes(data[:32768]))
                     if n == 0:
                         raise RemoteError(f"ssh {self.address}: {command[:80]}: the channel closed during the upload")
@@ -196,7 +215,7 @@ class SSHHost(RemoteHost):
                 ch.shutdown_write()
             out, err = bytearray(), bytearray()
             while True:
-                if time.monotonic() >= deadline:
+                if self.clock() >= deadline:
                     ch.close()
                     raise RemoteError(f"ssh {self.address}: {command[:80]}: no exit within {timeout:.0f}s")
                 drained = False
