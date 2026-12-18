@@ -17,7 +17,8 @@ import evaluator  # noqa: E402
 import families  # noqa: E402
 import glamour_spec as gs  # noqa: E402
 import make_config  # noqa: E402
-import opengfw  # noqa: E402
+import ladder  # noqa: E402
+import middlebox  # noqa: E402
 import snapshot  # noqa: E402
 
 GLAMOUR = os.path.join(HERE, "bin", "glamour")
@@ -140,10 +141,49 @@ def test_config_bins_family_by_its_index():
     in_fork_openevolve(
         "from openevolve.config import load_config\n"
         f"cfg = load_config({os.path.join(HERE, 'config.yaml')!r})\n"
-        "assert cfg.database.feature_dimensions == ['success_rate', 'family'], cfg.database.feature_dimensions\n"
+        "assert cfg.database.feature_dimensions == ['success_rate', 'family', 'ladder_rung'], "
+        "cfg.database.feature_dimensions\n"
         f"assert cfg.database.feature_bins['family'] == {families.NUM_FAMILIES}\n"
         f"assert cfg.database.feature_bounds['family'] == [0, {families.NUM_FAMILIES}]\n"
+        f"assert cfg.database.feature_bins['ladder_rung'] == {ladder.LADDER_BINS}\n"
+        f"assert cfg.database.feature_bounds['ladder_rung'] == [0, {ladder.LADDER_BINS}]\n"
         "assert cfg.database.feature_bounds['success_rate'] == [0, 1]\n")
+
+
+def test_ladder_feature_bins_each_position_alone():
+    # In the fork, with the config's fixed bounds: passing none, and each
+    # rung's position, each its own cell whatever values came before.
+    in_fork_openevolve(
+        "from openevolve.config import load_config\n"
+        "from openevolve.database import Program, ProgramDatabase\n"
+        f"cfg = load_config({os.path.join(HERE, 'config.yaml')!r})\n"
+        "cfg.database.in_memory = True\n"
+        "db = ProgramDatabase(cfg.database)\n"
+        "def coords(i, rung):\n"
+        "    p = Program(id=f'p{i}', code=str(i), language='json',\n"
+        "                metrics={'combined_score': 0.5, 'success_rate': 0.5, 'family': 3.0, 'ladder_rung': float(rung)})\n"
+        "    return db._calculate_feature_coords(p)[2]\n"
+        f"for i, rung in enumerate([4, 0, 2, 1, 3, 0, 4]):\n"
+        "    assert coords(i, rung) == rung, (rung, coords(i, rung))\n")
+
+
+def test_ladder_positions():
+    # The feature is the highest position passed, whether or not the rungs
+    # below were, 0 for none; opengfw counts toward the mean only.
+    assert ladder.LADDER_BINS == 5
+    assert [ladder.RUNGS[n].position for n in ("gfw-2025", "tspu-2026", "next-sni", "next-shape")] == [1, 2, 3, 4]
+    assert ladder.RUNGS["opengfw"].position is None
+    assert ladder.highest_passed({"gfw-2025": {"passed": False}, "tspu-2026": {"passed": True}}) == 2
+    assert ladder.highest_passed({"gfw-2025": {"passed": True}, "tspu-2026": {"passed": False}}) == 1
+    assert ladder.highest_passed({"gfw-2025": {"passed": False}, "opengfw": {"passed": True}}) == 0
+    assert ladder.highest_passed({}) == 0
+
+
+@pytest.mark.parametrize("rate, passed", [(0.0, False), (1 / 3, False), (0.5, True), (2 / 3, True), (1.0, True)])
+def test_a_rung_is_passed_by_half_its_runs(rate, passed):
+    k = 6 if rate == 0.5 else 3
+    got = ladder.judge(ladder.RUNGS["tspu-2026"], og_result(rate, k=k), [], k, 1500, [])
+    assert got["passed"] is passed and got["success_rate"] == pytest.approx(rate)
 
 
 @built
@@ -157,20 +197,21 @@ def test_family_table_covers_vocab():
     assert sorted(set(families.FAMILY_OF) - names) == []
 
 
-IMAGES = {"quic-glamour-opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb"}
+IMAGES = {"quic-glamour-opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb",
+          "quic-glamour-censorlab:latest": "sha256:ccc"}
 
 
 @pytest.fixture(autouse=True)
 def fake_images(request, tmp_path_factory):
     """Image IDs without docker, and a linux glamour-loop to freeze, except
     where those themselves are tested."""
-    if request.node.name in ("test_opengfw_in_docker",) or request.node.name.startswith("test_image_ids"):
+    if request.node.name.startswith(("test_ladder_in_docker", "test_image_ids")):
         yield
         return
     linux = tmp_path_factory.mktemp("harness") / "glamour-loop"
     linux.write_bytes(b"glamour-loop for linux")
-    with mock.patch.object(opengfw, "image_ids", return_value=dict(IMAGES)) as m, \
-            mock.patch.object(opengfw, "HARNESS_BINARY", str(linux)):
+    with mock.patch.object(middlebox, "image_ids", return_value=dict(IMAGES)) as m, \
+            mock.patch.object(middlebox, "HARNESS_BINARY", str(linux)):
         yield m
 
 
@@ -200,16 +241,26 @@ def test_snapshot_freezes_the_run(tmp_path, fake_images):
         assert f.read() == b"loop"
     assert os.access(snap.glamour, os.X_OK) and os.access(snap.harness, os.X_OK)
     assert snap.base == {"shaping": 1, "transport": {"tls": {"sni": "punycode_hex"}}}
-    assert json.loads(snap.positive)["framing"] and gs.MARKER_START.encode() not in snap.positive
     with open(os.path.join(snap.opengfw_config, "rules.yaml")) as f:
         assert '"blocked.example"' in f.read()
     assert os.path.exists(os.path.join(snap.opengfw_config, "config.toml"))
     m = snap.manifest()
     assert m["images"] == IMAGES
-    for rel in ("bin/glamour", "bin/glamour-loop", "scenario.json", "positive_control.json",
+    for rel in ("bin/glamour", "bin/glamour-loop", "scenario.json", "rungs/gfw-2025.py", "rungs/tspu-2026.py",
                 "opengfw/rules.yaml", "opengfw/config.toml", "settings.json"):
         with open(os.path.join(snap.dir, rel), "rb") as f:
             assert m["files"][rel] == hashlib.sha256(f.read()).hexdigest(), rel
+    # The run fixes its rungs, pins each script by hash, and names the
+    # CensorLab build its image must carry.
+    assert snap.rungs() == ["gfw-2025", "tspu-2026", "opengfw"]
+    assert m["rungs"]["scripts"] == {n: m["files"][f"rungs/{n}.py"] for n in ("gfw-2025", "tspu-2026")}
+    assert m["rungs"]["censorlab"] == middlebox.CENSORLAB_SOURCE
+    sources = fake_images.call_args.args[0]
+    assert sources[middlebox.CENSORLAB_IMAGE] == middlebox.CENSORLAB_SOURCE
+    assert set(sources) == set(IMAGES)
+    with open(os.path.join(snap.rungs_dir, "gfw-2025.py")) as f:
+        script = f.read()
+    assert 'BLOCKED = "blocked.example"' in script and "ONSET_S = 1.0" in script and "{{" not in script
     assert snap.settings.scenario == "punycode-hex" and snap.settings.run_dir == str(tmp_path / "run")
     # A missing harness image would be built from the snapshot's own copies:
     # its build context, assembled before the snapshot's rename, holds them.
@@ -222,43 +273,56 @@ def test_snapshot_freezes_the_run(tmp_path, fake_images):
 
 
 def test_checkout_changes_dont_reach_a_running_run(tmp_path, fake_images):
-    """A changed rule file, binary, control, scenario or setting, or a
+    """A changed rule file, rung script, binary, scenario or setting, or a
     retagged image, in the checkout during a run: the run still evaluates
     from its snapshot."""
-    pc = tmp_path / "pc.json"
-    with open(os.path.join(HERE, evaluator.Settings().positive_control)) as f:
-        pc.write_text(f.read())
+    import shutil
+
+    rungs_dir = tmp_path / "rungs"
+    shutil.copytree(ladder.RUNGS_DIR, rungs_dir)
     rules_dir = tmp_path / "opengfw"
     (rules_dir / "config").mkdir(parents=True)
     for n in ("rules.yaml", "config.toml"):
-        with open(os.path.join(opengfw.OPENGFW_SETUP, "config", n)) as f:
+        with open(os.path.join(middlebox.OPENGFW_SETUP, "config", n)) as f:
             (rules_dir / "config" / n).write_text(f.read())
-    with mock.patch.object(opengfw, "OPENGFW_SETUP", str(rules_dir)):
-        first = snapshot.ensure(settings(tmp_path, positive_control=str(pc)))
+    with mock.patch.object(middlebox, "OPENGFW_SETUP", str(rules_dir)), \
+            mock.patch.object(ladder, "RUNGS_DIR", str(rungs_dir)):
+        first = snapshot.ensure(settings(tmp_path))
         before = {rel: h for rel, h in first.manifest()["files"].items()}
         first_images = first.images()
 
         (rules_dir / "config" / "rules.yaml").write_text("- name: changed\n  action: allow\n  expr: true\n")
-        pc.write_text(pc.read_text().replace('"shaping": 1', '"shaping": 1, "outer": "opaque"', 1))
+        (rungs_dir / "gfw-2025.py").write_text("def process(packet):\n    return 'drop'\n")
         (tmp_path / "glamour").write_bytes(b"glamour v2")
         (tmp_path / "loop").write_bytes(b"loop v2")
         fake_images.return_value = {**IMAGES, "quic-glamour-opengfw:latest": "sha256:retagged"}
-        again = snapshot.ensure(settings(tmp_path, positive_control=str(pc), fitness="loopback", opengfw_runs=9))
+        again = snapshot.ensure(settings(tmp_path, fitness="loopback", ladder_runs=9, rungs=["opengfw"]))
 
     assert again.manifest()["files"] == before
     assert again.images() == first_images == IMAGES
-    assert again.settings.fitness == "opengfw" and again.settings.opengfw_runs == 3
+    assert again.settings.fitness == "ladder" and again.settings.ladder_runs == 3
+    assert again.rungs() == ["gfw-2025", "tspu-2026", "opengfw"]
     with open(os.path.join(again.opengfw_config, "rules.yaml")) as f:
         assert "blocked.example" in f.read()
 
-    # And evaluations use the snapshot's binaries, control, config and images.
+    # And evaluations use the snapshot's binaries, scripts, configs and
+    # images.
     fake, batch = Fake(), FakeBatch()
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert {a[0] for a in fake.calls} == {again.glamour, again.harness}
-    (specs,) = batch.batches
-    assert specs[1][1] == again.positive and "outer" not in json.loads(specs[1][1])
-    assert batch.images == [IMAGES] and batch.config_dirs == [again.opengfw_config]
+    assert [c.rung for c in batch.calls] == ["gfw-2025", "tspu-2026", "opengfw"]
+    assert all(c.images == IMAGES for c in batch.calls)
+    assert [c.config_dir for c in batch.calls] == [again.rungs_dir, again.rungs_dir, again.opengfw_config]
+
+
+def test_a_rung_script_changed_in_the_snapshot_is_refused(tmp_path):
+    snap = snapshot.ensure(settings(tmp_path))
+    with open(os.path.join(snap.rungs_dir, "tspu-2026.py"), "a") as f:
+        f.write("# edited\n")
+    with pytest.raises(middlebox.StageError, match="differs"):
+        snap.backend("tspu-2026")
+    assert snap.backend("gfw-2025")[1] == snap.rungs_dir
 
 
 def test_scenario_base_is_the_snapshots(tmp_path):
@@ -266,13 +330,12 @@ def test_scenario_base_is_the_snapshots(tmp_path):
 
     co = tmp_path / "checkout"
     shutil.copytree(os.path.join(HERE, "scenarios"), co / "scenarios")
-    pc = os.path.join(HERE, evaluator.Settings().positive_control)
     with mock.patch.object(snapshot, "HERE", str(co)), mock.patch.object(evaluator, "HERE", str(co)):
-        snapshot.ensure(settings(tmp_path, positive_control=pc))
+        snapshot.ensure(settings(tmp_path))
         (co / "scenarios" / "rules-only.json").write_text('{"shaping": 1, "transport": {"tls": {"sni": "none"}}}')
-        with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
-            r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, positive_control=pc))
-    assert r.artifacts["stage"] == "opengfw", r.artifacts
+        with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+            r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "ladder", r.artifacts
 
 
 def _ensure_in_process(args):
@@ -300,12 +363,13 @@ def test_parallel_evaluations_create_one_snapshot(tmp_path):
 
 def test_a_new_run_scores_again(tmp_path):
     fake, batch = Fake(), FakeBatch()
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         r1 = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="one"))
+        assert evaluator.accept_result(r1.metrics, r1.artifacts, settings(tmp_path, run="one"))
         r1b = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="one"))
         r2 = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="two"))
     assert "cached" not in r1.artifacts and "cached" in r1b.artifacts and "cached" not in r2.artifacts
-    assert len(batch.batches) == 2
+    assert len(batch.calls) == 2 * 3
 
 
 def test_interrupted_creation_publishes_nothing(tmp_path, fake_images):
@@ -322,14 +386,14 @@ def test_interrupted_creation_publishes_nothing(tmp_path, fake_images):
     assert snap.manifest()["images"] == IMAGES == snap.images()
     assert not os.path.exists(os.path.join(snap.dir, "images.json"))
     # And the run, once made, never asks docker again.
-    fake_images.side_effect = opengfw.StageError("no daemon")
+    fake_images.side_effect = middlebox.StageError("no daemon")
     assert snapshot.open_run(snap.run_dir).images() == IMAGES
 
 
 def test_a_loopback_run_freezes_no_images(tmp_path, fake_images):
     snap = snapshot.ensure(settings(tmp_path, fitness="loopback"))
     assert snap.manifest()["images"] is None and not fake_images.called
-    with pytest.raises(opengfw.StageError, match="froze no docker images"):
+    with pytest.raises(middlebox.StageError, match="froze no docker images"):
         snap.images()
 
 
@@ -368,7 +432,7 @@ def test_concurrent_first_evaluations_share_one_baseline(tmp_path):
 
 def test_baseline_is_measured_once_per_run(tmp_path):
     fake = Fake()
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
         evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
     empties = fake.empties
@@ -400,10 +464,10 @@ def test_evaluator_reads_only_the_runs_settings(tmp_path, monkeypatch):
     snapshot.ensure(settings(tmp_path, fitness="loopback"))
     # The live YAML says something else, or is gone: it doesn't matter.
     bad = tmp_path / "live.yaml"
-    bad.write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n  transfer_bytes: 1\n")
+    bad.write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: ladder\n  transfer_bytes: 1\n")
     monkeypatch.setenv("QUIC_GLAMOUR_CONFIG", str(bad))
     monkeypatch.setenv(evaluator.RUN_ENV, str(tmp_path / "run"))
-    with mock.patch("subprocess.run", Fake(cand_wire=100_000)), mock.patch.object(opengfw, "run_batch") as og:
+    with mock.patch("subprocess.run", Fake(cand_wire=100_000)), mock.patch.object(middlebox, "run_batch") as og:
         r = evaluator.evaluate(candidate(tmp_path))
     assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 1.0 and not og.called
     bad.unlink()
@@ -415,9 +479,9 @@ def test_evaluator_reads_only_the_runs_settings(tmp_path, monkeypatch):
 # The cache.
 
 def test_cache_key():
-    assert gs.cache_key("h" * 64, "opengfw") == gs.cache_key("h" * 64, "opengfw")
-    assert gs.cache_key("h" * 64, "opengfw") != gs.cache_key("h" * 64, "loopback")
-    assert gs.cache_key("h" * 64, "opengfw") != gs.cache_key("i" * 64, "opengfw")
+    assert gs.cache_key("h" * 64, "ladder") == gs.cache_key("h" * 64, "ladder")
+    assert gs.cache_key("h" * 64, "ladder") != gs.cache_key("h" * 64, "loopback")
+    assert gs.cache_key("h" * 64, "ladder") != gs.cache_key("i" * 64, "ladder")
 
 
 def test_cache_scope_names_are_injective(tmp_path):
@@ -439,7 +503,7 @@ def test_cache_scope_names_are_injective(tmp_path):
 
 
 def test_cache_is_per_vantage(tmp_path):
-    a = gs.ResultCache(str(tmp_path), "docker-opengfw")
+    a = gs.ResultCache(str(tmp_path), "docker-ladder")
     a.put("k", {"metrics": {"combined_score": 1}})
     assert a.get("k") == {"metrics": {"combined_score": 1}}
     assert gs.ResultCache(str(tmp_path), "cn-vps-1").get("k") is None
@@ -517,110 +581,197 @@ class Fake:
 
 
 CUT = {"stage": "handshake", "byte_exact": False, "wire_bytes": 11088, "wire_bytes_out": 11088, "wire_bytes_in": 0,
-       "error": "timeout: no recent network activity"}
-DONE = {"stage": "done", "byte_exact": True, "wire_bytes": 140000, "wire_bytes_out": 71000, "wire_bytes_in": 69000}
+       "datagrams_attempted": 9, "max_datagram": 1232, "error": "timeout: no recent network activity"}
+LATE_CUT = {"stage": "late", "byte_exact": True, "wire_bytes": 140000, "wire_bytes_out": 71000, "wire_bytes_in": 69000,
+            "max_datagram": 1232, "error": "late exchange: deadline exceeded"}
+DONE = {"stage": "done", "byte_exact": True, "wire_bytes": 140000, "wire_bytes_out": 71000, "wire_bytes_in": 69000,
+        "max_datagram": 1232, "late_bytes": 1024}
+RUNGS = ["gfw-2025", "tspu-2026", "opengfw"]
 
 
 def og_result(rate, k=3, fail=CUT):
     ok = round(rate * k)
-    return {"runs": [DONE] * ok + [fail] * (k - ok), "success_rate": rate, "stderr": ""}
+    return {"runs": [dict(DONE) for _ in range(ok)] + [dict(fail) for _ in range(k - ok)]}
+
+
+def rung_of(backend):
+    if backend.name == "opengfw":
+        return "opengfw"
+    import re
+
+    return re.search(r"/cfg/(\S+)\.py", backend.start).group(1)
 
 
 class FakeBatch:
-    """Stands in for opengfw.run_batch: the controls' and candidate's
-    results by label, honoring proceed as the real one does."""
+    """Stands in for middlebox.run_batch: each spec's runs by label, or by
+    (rung, label), with flows on the ports the batch took; the rung logs a
+    block on every run of the blocked control and every failed candidate
+    run, unless logged is False. Honors proceed as the real one does."""
 
-    def __init__(self, candidate=2 / 3, negative=None, positive=None):
+    def __init__(self, candidate=2 / 3, negative=None, positive=None, logged=True):
         self.candidate = candidate
         self.results = {evaluator.NEGATIVE: negative or og_result(0.0), evaluator.POSITIVE: positive or og_result(1.0)}
-        self.batches, self.executed, self.images, self.config_dirs = [], [], [], []
+        self.logged = logged
+        self.extra_verdicts = []
+        self.calls, self.executed, self.ports = [], [], []
 
-    def __call__(self, specs, images, config_dir, domain, runs, nbytes, timeout, proceed=None, client=None):
-        self.images.append(images)
-        self.config_dirs.append(config_dir)
-        self.batches.append(specs)
-        out = {}
-        for label, _ in specs:
-            self.executed.append(label)
-            out[label] = self.results.get(label) or getattr(self, "candidate_result", None) or og_result(self.candidate)
-            if proceed is not None and not proceed(label, out[label]):
+    def result(self, rung, label):
+        r = self.results.get((rung, label)) or self.results.get(label)
+        if r is None:
+            c = self.candidate.get(rung, 0.0) if isinstance(self.candidate, dict) else self.candidate
+            r = c if isinstance(c, dict) else og_result(c)
+        return {"runs": [dict(x) for x in r["runs"]]}
+
+    def __call__(self, backend, specs, images, config_dir, ports, runs, nbytes, timeout, late_after_s=0.0,
+                 late_timeout_s=5.0, proceed=None, client=None, deadline=None):
+        rung = rung_of(backend)
+        self.calls.append(SimpleNamespace(rung=rung, specs=specs, images=images, config_dir=config_dir,
+                                          late_after_s=late_after_s, deadline=deadline, runs=runs))
+        out, verdicts = {}, []
+        for spec in specs:
+            self.executed.append((rung, spec.label))
+            res = self.result(rung, spec.label)
+            mine = ports.take(runs)
+            self.ports += mine
+            for i, r in enumerate(res["runs"]):
+                r["local_addr"] = f"10.0.0.9:{40000 + len(self.ports) * 10 + i}"
+                r["server_addr"] = f"10.0.0.8:{mine[i] if i < len(mine) else 1}"
+                if self.logged and (spec.label == evaluator.NEGATIVE or
+                                    (spec.label == evaluator.CANDIDATE and r.get("stage") != "done")):
+                    kind = middlebox.TRIGGER if self.logged == "trigger" else middlebox.BLOCK
+                    verdicts.append(middlebox.Verdict(kind, r["local_addr"], r["server_addr"],
+                                                      middlebox.MEASURED, "x"))
+                for (vr, vl, kind, basis) in self.extra_verdicts:
+                    if vr == rung and vl == spec.label:
+                        verdicts.append(middlebox.Verdict(kind, r["local_addr"], r["server_addr"], basis, "x"))
+            out[spec.label] = {"runs": res["runs"], "ports": mine, "sni": spec.sni}
+            if proceed is not None and not proceed(spec.label, out[spec.label], list(verdicts)):
                 break
-        return out
+        return middlebox.Batch(out, verdicts)
 
-    def ran(self, label):
-        return [l for l in self.executed if l == label]
+    def ran(self, label, rung=None):
+        return [l for r, l in self.executed if l == label and rung in (None, r)]
 
 
-def test_evaluate_scores_opengfw(tmp_path):
-    fake, batch = Fake(), FakeBatch()
+def test_evaluate_scores_the_ladder(tmp_path):
+    fake, batch = Fake(), FakeBatch(candidate={"gfw-2025": 1.0, "tspu-2026": 1 / 3, "opengfw": 2 / 3})
     path = candidate(tmp_path)
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         r = evaluator.evaluate(path, settings(tmp_path))
-        assert r.artifacts["stage"] == "opengfw"
+        assert r.artifacts["stage"] == "ladder"
+        # The mean over the rungs.
         assert r.metrics["success_rate"] == pytest.approx(2 / 3)
+        assert r.metrics["rate_gfw_2025"] == 1.0 and r.metrics["rate_tspu_2026"] == pytest.approx(1 / 3)
         assert r.metrics["overhead_ratio"] == pytest.approx(0.1)
         assert r.metrics["combined_score"] == pytest.approx(2 / 3 - 0.05 * 0.09)
         assert r.metrics["family"] == families.FAMILY_OF["tamper"]
-        assert r.artifacts["family"] == "engine_tamper"
-        # One path for the controls and the candidate, controls first.
-        (specs,) = batch.batches
-        assert [l for l, _ in specs] == [evaluator.NEGATIVE, evaluator.POSITIVE, evaluator.CANDIDATE]
-        assert specs[0][1] == evaluator.EMPTY_SPEC
-        assert json.loads(specs[1][1])["framing"]
-        with open(path) as f:
-            assert specs[2][1] == gs.strip_markers(f.read()).encode()
+        # gfw-2025 passed (position 1), tspu-2026 didn't; opengfw passed,
+        # and counts for no position.
+        assert r.metrics["ladder_rung"] == 1.0
+        assert evaluator.VOID not in r.metrics
+        assert json.loads(r.artifacts["rung tspu-2026"])["passed"] is False
+        # Each rung its own batch, in the run's order, controls first, each
+        # control the empty spec, with its own SNI.
+        assert [c.rung for c in batch.calls] == RUNGS
+        for c in batch.calls:
+            assert [sp.label for sp in c.specs] == [evaluator.NEGATIVE, evaluator.POSITIVE, evaluator.CANDIDATE]
+            assert c.specs[0].data == c.specs[1].data == evaluator.EMPTY_SPEC
+            assert [sp.sni for sp in c.specs] == ["blocked.example", "allowed.example", "blocked.example"]
+            with open(path) as f:
+                assert c.specs[2].data == gs.strip_markers(f.read()).encode()
+        # The late exchange waits each rung's onset plus the margin.
+        assert [c.late_after_s for c in batch.calls] == [ladder.GFW_ONSET_S + 1.0, 1.0, 1.0]
+        # Every run of the evaluation had a server port of its own, below
+        # the client's source ports.
+        assert len(batch.ports) == len(set(batch.ports)) == 3 * 3 * 3
+        assert all(20000 <= p < 32000 for p in batch.ports)
 
-        # The same content again, under another name: cached, nothing runs.
+        # Accepted, then the same content under another name: cached,
+        # nothing runs.
+        evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
         calls = len(fake.calls)
         p = tmp_path / "renamed.json"
         p.write_text(gs.format_candidate({"shaping": 1}, RULES, name="other"))
         r2 = evaluator.evaluate(str(p), settings(tmp_path))
         assert r2.metrics == r.metrics and "cached" in r2.artifacts
-        assert len(batch.batches) == 1 and fake.count("loopback") == 3 + 3 and len(fake.calls) == calls + 1
+        assert len(batch.calls) == 3 and fake.count("loopback") == 3 + 3 and len(fake.calls) == calls + 1
 
 
-def test_controls_run_with_every_candidate(tmp_path):
+def test_the_evaluation_never_writes_the_cache(tmp_path):
+    # Only accept_result does, as OpenEvolve's fork calls it.
+    batch = FakeBatch()
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+        again = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert "cached" not in again.artifacts and len(batch.calls) == 6
+    assert not os.path.exists(tmp_path / "run" / "cache")
+    assert evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+
+
+@pytest.mark.parametrize("metrics, artifacts", [
+    ({evaluator.VOID: True}, {"stage": "void"}),
+    # The mark alone keeps a result out, whatever stage it names.
+    ({evaluator.VOID: True}, {"stage": "ladder"}),
+    ({"timeout": True}, {"stage": "ladder"}),
+    ({"evaluation_failed": True}, {"stage": "ladder"}),
+    ({}, {"stage": "compile"}),
+    ({}, {"stage": "ladder", "cached": "/run"}),
+    ({}, {"stage": "ladder", "content_hash": ""}),
+    # OpenEvolve mixed LLM feedback into it: a hit would mix it in again.
+    ({"llm_average": 0.24, "llm_quality": 0.24}, {"stage": "ladder"}),
+])
+def test_accept_result_writes_only_a_scored_result(tmp_path, metrics, artifacts):
+    snapshot.ensure(settings(tmp_path))
+    artifacts = {"content_hash": "c" * 64, **artifacts}
+    assert not evaluator.accept_result({"combined_score": 0.5, **metrics}, artifacts, settings(tmp_path))
+    assert not os.path.exists(tmp_path / "run" / "cache")
+
+
+def test_controls_run_with_every_candidate_on_every_rung(tmp_path):
     fake, batch = Fake(), FakeBatch()
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
         evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
-    assert len(batch.batches) == 2
-    for specs in batch.batches:
-        assert [l for l, _ in specs] == [evaluator.NEGATIVE, evaluator.POSITIVE, evaluator.CANDIDATE]
+    assert [c.rung for c in batch.calls] == RUNGS * 2
+    for c in batch.calls:
+        assert [sp.label for sp in c.specs] == [evaluator.NEGATIVE, evaluator.POSITIVE, evaluator.CANDIDATE]
 
 
-def test_loopback_fitness_never_stands_in_for_opengfw(tmp_path):
+def test_loopback_fitness_never_stands_in_for_the_ladder(tmp_path):
     import shutil
 
     fake, batch = Fake(cand_wire=100_000), FakeBatch(candidate=0.0)
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         smoke = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke", fitness="loopback"))
-        assert smoke.metrics["combined_score"] == 1.0 and not batch.batches
-        # The smoke run's settings are frozen: a config now saying opengfw
+        assert smoke.metrics["combined_score"] == 1.0 and not batch.calls
+        assert evaluator.accept_result(smoke.metrics, smoke.artifacts, settings(tmp_path, run="smoke"))
+        # The smoke run's settings are frozen: a config now saying ladder
         # doesn't change the run.
         again = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke"))
-        assert "cached" in again.artifacts and not batch.batches
-        # Its results, copied into an OpenGFW run's cache, aren't that run's.
+        assert "cached" in again.artifacts and not batch.calls
+        # Its results, copied into a ladder run's cache, aren't that run's.
         snapshot.ensure(settings(tmp_path, run="real"))
         shutil.copytree(tmp_path / "smoke" / "cache", tmp_path / "real" / "cache")
         real = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="real"))
     assert "cached" not in real.artifacts and real.metrics["combined_score"] == 0.0
-    assert len(batch.batches) == 1
+    assert len(batch.calls) == 3
 
 
 @pytest.mark.parametrize("stage, whose", [
     ("args", "infra"), ("compile", "infra"), ("listen", "infra"), ("dial", "infra"), ("none", "infra"),
-    ("serve", "spec"), ("handshake", "spec"), ("transfer", "spec"),
+    ("serve", "spec"), ("handshake", "spec"), ("transfer", "spec"), ("late", "spec"),
 ])
 def test_harness_stages_are_classified(tmp_path, stage, whose):
-    with mock.patch("subprocess.run", Fake(cand_stage=stage)), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+    with mock.patch("subprocess.run", Fake(cand_stage=stage)), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     if whose == "infra":
-        assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"]
+        assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"] and r.metrics[evaluator.VOID]
     else:
         assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0
-    # Only the candidate's own failures are cached.
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+        assert evaluator.VOID not in r.metrics
+    # Only the candidate's own failures are cached, once accepted.
+    assert evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path)) == (whose == "spec")
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert ("cached" in r.artifacts) == (whose == "spec")
 
@@ -634,33 +785,33 @@ def test_every_harness_stage_is_classified():
     assert stages and stages == set(evaluator.STAGES)
 
 
-@pytest.mark.parametrize("label", ["negative control", "positive control", "candidate"])
+@pytest.mark.parametrize("label", ["blocked control", "allowed control", "candidate"])
 @pytest.mark.parametrize("stage", ["dial", "args", "listen"])
 def test_infra_stage_in_a_batch_is_void(tmp_path, label, stage):
     bad = og_result(0.0, fail={"stage": stage, "error": "socket: too many open files"})
     batch = FakeBatch()
-    if label == evaluator.CANDIDATE:
-        batch.candidate_result = bad
-    else:
-        batch.results[label] = bad
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", batch):
+    batch.results[("tspu-2026", label)] = bad
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-        assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"] and r.metrics["combined_score"] == 0
-        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert "cached" not in r.artifacts
+    assert r.artifacts["stage"] == "void" and stage in r.artifacts["error"] and r.metrics["combined_score"] == 0
+    assert r.metrics[evaluator.VOID] is True
+    # The rung's batch ran again, void_retries times, then the candidate
+    # was void; the rung after it never ran.
+    assert [c.rung for c in batch.calls] == ["gfw-2025"] + ["tspu-2026"] * 3
+    assert not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
 
 
 def test_loopback_needs_no_docker(tmp_path, fake_images):
     snapshot.ensure(settings(tmp_path))
     # Docker goes down after the run froze its images.
-    fake_images.side_effect = opengfw.StageError("no daemon")
-    down = mock.Mock(side_effect=opengfw.StageError("docker: no daemon"))
-    with mock.patch("subprocess.run", Fake(cand_stage="handshake")), mock.patch.object(opengfw, "run_batch", down):
+    fake_images.side_effect = middlebox.StageError("no daemon")
+    down = mock.Mock(side_effect=middlebox.StageError("docker: no daemon"))
+    with mock.patch("subprocess.run", Fake(cand_stage="handshake")), mock.patch.object(middlebox, "run_batch", down):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0 and not down.called
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", down):
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", down):
         r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
-    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"]
+    assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"] and r.metrics[evaluator.VOID]
     # A loopback run needs docker at no point, creation included.
     with mock.patch("subprocess.run", Fake(cand_wire=100_000)):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="smoke", fitness="loopback"))
@@ -668,48 +819,110 @@ def test_loopback_needs_no_docker(tmp_path, fake_images):
     assert snapshot.open_run(str(tmp_path / "smoke")).manifest()["images"] is None
 
 
-@pytest.mark.parametrize("negative, why", [
-    (og_result(1 / 3), "censor"),
-    (og_result(0.0, fail={**CUT, "wire_bytes_out": 0, "wire_bytes": 0}), "censor"),
-    (og_result(0.0, fail={**CUT, "error": "read udp: connection refused"}), "censor"),
-    (og_result(0.0, fail={**CUT, "wire_bytes_in": 120}), "censor"),
-    (og_result(0.0, fail={"stage": "none", "error": "exit 1"}), "failed at none"),
-    ({"runs": [CUT, CUT], "success_rate": 0.0, "stderr": ""}, "censor"),
+@pytest.mark.parametrize("negative, logged, why", [
+    # A run that got through.
+    (og_result(1 / 3), True, "didn't fail as a drop"),
+    # One that sent nothing.
+    (og_result(0.0, fail={**CUT, "wire_bytes_out": 0, "wire_bytes": 0}), True, "didn't fail as a drop"),
+    # A refusal, not a drop.
+    (og_result(0.0, fail={**CUT, "error": "read udp: connection refused"}), True, "didn't fail as a drop"),
+    # A harness error, not a timeout.
+    (og_result(0.0, fail={**CUT, "error": "tls: handshake failure"}), True, "didn't fail as a drop"),
+    (og_result(0.0, fail={"stage": "none", "error": "exit 1"}), True, "failed at none"),
+    ({"runs": [CUT, CUT]}, True, "2 of 3 runs"),
+    # Timeouts the rung's own log doesn't account for.
+    (og_result(0.0), False, "records no drop"),
+    # A trigger alone: gfw-2025 schedules its block and drops nothing then.
+    (og_result(0.0), "trigger", "records no drop"),
 ])
-def test_negative_control_must_be_cut_by_the_censor(tmp_path, negative, why):
-    fake, batch = Fake(), FakeBatch(negative=negative)
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+def test_blocked_control_must_be_blocked_by_the_rung(tmp_path, negative, logged, why):
+    fake, batch = Fake(), FakeBatch(logged=logged)
+    batch.results[("gfw-2025", evaluator.NEGATIVE)] = negative
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-        assert r.artifacts["stage"] == "void" and why in r.artifacts["error"]
-        assert r.metrics["combined_score"] == 0
+        assert r.artifacts["stage"] == "void" and why in r.artifacts["error"], r.artifacts
+        assert r.metrics["combined_score"] == 0 and r.metrics[evaluator.VOID]
         assert not batch.ran(evaluator.POSITIVE) and not batch.ran(evaluator.CANDIDATE)
-        # Not cached: the next evaluation runs a batch again.
-        batch.results[evaluator.NEGATIVE] = og_result(0.0)
+        assert len(batch.calls) == 3
+        # Never cached: with the rung behaving, the next evaluation runs.
+        assert not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+        del batch.results[("gfw-2025", evaluator.NEGATIVE)]
+        batch.logged = True
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert r.artifacts["stage"] == "opengfw" and len(batch.batches) == 2
+    assert r.artifacts["stage"] == "ladder" and len(batch.calls) == 6
 
 
-def test_positive_control_must_pass(tmp_path):
+def test_a_blocked_control_cut_late_counts(tmp_path):
+    # Under gfw-2025 the block starts after the Initial: the control can
+    # finish its transfer and fail only its late exchange.
+    batch = FakeBatch()
+    batch.results[("gfw-2025", evaluator.NEGATIVE)] = og_result(0.0, fail=LATE_CUT)
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "ladder", r.artifacts
+
+
+def test_a_void_rung_runs_again_and_then_scores(tmp_path):
+    batch = FakeBatch()
+    flaky = iter([og_result(1.0), og_result(0.0)])
+    real = batch.result
+
+    def result(rung, label):
+        if rung == "tspu-2026" and label == evaluator.NEGATIVE:
+            return next(flaky)
+        return real(rung, label)
+
+    batch.result = result
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "ladder" and evaluator.VOID not in r.metrics
+    assert [c.rung for c in batch.calls] == ["gfw-2025", "tspu-2026", "tspu-2026", "opengfw"]
+
+
+def test_void_retries_are_bounded(tmp_path):
+    batch = FakeBatch(positive=og_result(2 / 3))
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, void_retries=1))
+    assert r.metrics[evaluator.VOID] and "stayed void after 2 batches" in r.artifacts["error"]
+    assert "allowed control failed" in r.artifacts["error"]
+    assert [c.rung for c in batch.calls] == ["gfw-2025"] * 2 and not batch.ran(evaluator.CANDIDATE)
+
+
+def test_allowed_control_must_pass(tmp_path):
     fake, batch = Fake(), FakeBatch(positive=og_result(2 / 3))
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", batch):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert r.artifacts["stage"] == "void" and "known-good" in r.artifacts["error"]
+    assert r.artifacts["stage"] == "void" and "allowed control failed" in r.artifacts["error"]
     assert r.metrics["combined_score"] == 0 and not batch.ran(evaluator.CANDIDATE)
 
 
-def test_censored():
-    assert evaluator.censored(CUT)
-    assert evaluator.censored({**CUT, "error": "context deadline exceeded"})
-    assert not evaluator.censored({**CUT, "stage": "transfer"})
-    assert not evaluator.censored({**CUT, "wire_bytes_out": 0})
-    assert not evaluator.censored({**CUT, "wire_bytes_in": 1})
-    assert not evaluator.censored({**CUT, "error": "connection refused"})
-    assert not evaluator.censored({**CUT, "error": ""})
+def test_drop_failure():
+    assert ladder.drop_failure(CUT)
+    assert ladder.drop_failure({**CUT, "error": "context deadline exceeded"})
+    assert ladder.drop_failure({**CUT, "stage": "transfer"})
+    assert ladder.drop_failure(LATE_CUT)
+    assert not ladder.drop_failure({**CUT, "stage": "dial"})
+    assert not ladder.drop_failure({**CUT, "stage": "done"})
+    assert not ladder.drop_failure({**CUT, "wire_bytes_out": 0})
+    assert not ladder.drop_failure({**CUT, "error": "connection refused"})
+    assert not ladder.drop_failure({**CUT, "error": "timeout: port unreachable"})
+    assert not ladder.drop_failure({**CUT, "error": ""})
+
+
+def test_blocked_by_needs_the_rungs_own_block_on_the_flow():
+    run = {**CUT, "local_addr": "10.0.0.9:40001", "server_addr": "10.0.0.8:20001"}
+    block = middlebox.Verdict(middlebox.BLOCK, "10.0.0.9:40001", "10.0.0.8:20001", middlebox.MEASURED, "trigger")
+    assert ladder.blocked_by(run, ladder.by_flow([block]))
+    # Another flow's block, or a pass on this one, isn't this run's block.
+    other = block._replace(dst="10.0.0.8:20002")
+    assert not ladder.blocked_by(run, ladder.by_flow([other]))
+    assert not ladder.blocked_by(run, ladder.by_flow([block._replace(kind=middlebox.PASS)]))
+    assert not ladder.blocked_by({**run, "error": "connection refused"}, ladder.by_flow([block]))
 
 
 def test_evaluate_compile_error_scores_zero(tmp_path):
     fake = Fake(check={"spec": "s", "ok": False, "error": "s: level 5 is above --max-level 4"})
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch") as og:
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as og:
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.metrics["combined_score"] == 0 and r.artifacts["stage"] == "compile"
     assert "above --max-level" in r.artifacts["error"]
@@ -753,14 +966,14 @@ def test_compiles_the_candidates_own_bytes(tmp_path):
     p = tmp_path / "c.json"
     p.write_text(text)
     fake = Fake()
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         evaluator.evaluate(str(p), settings(tmp_path))
     assert fake.checked == gs.strip_markers(text).encode()
 
 
 def test_evaluate_loopback_failure(tmp_path):
     fake = Fake(cand_stage="handshake")
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch") as og:
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as og:
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0
     assert r.metrics["family"] == families.FAMILY_OF["tamper"]
@@ -769,7 +982,7 @@ def test_evaluate_loopback_failure(tmp_path):
 
 def test_evaluate_every_loopback_run_must_pass(tmp_path):
     fake = Fake(cand_stage=["done", "transfer", "done"])
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch") as og:
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as og:
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] == 0
     assert "transfer (not byte-exact)" in r.artifacts["loopback"]
@@ -778,7 +991,7 @@ def test_evaluate_every_loopback_run_must_pass(tmp_path):
 
 def test_evaluate_notes_count_against(tmp_path):
     fake = Fake(check={**CHECK_OK, "notes": ["rules[1] never fires"], "warnings": ["w"]}, cand_wire=100_000)
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch(candidate=1.0)):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", FakeBatch(candidate=1.0)):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.metrics["combined_score"] == pytest.approx(0.81)
     assert "never fires" in r.artifacts["compile_notes"]
@@ -788,20 +1001,21 @@ def test_evaluate_docker_failure_isnt_cached(tmp_path):
     fake = Fake()
 
     def broken(*a, **k):
-        raise opengfw.StageError("docker: no daemon")
+        raise middlebox.StageError("docker: no daemon")
 
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", broken):
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", broken):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "void" and "no daemon" in r.artifacts["error"]
-    assert r.metrics["combined_score"] == 0
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+    assert r.metrics["combined_score"] == 0 and r.metrics[evaluator.VOID]
+    assert not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert "cached" not in r.artifacts and r.artifacts["stage"] == "opengfw"
+    assert "cached" not in r.artifacts and r.artifacts["stage"] == "ladder"
 
 
 def test_evaluate_loopback_fitness(tmp_path):
     fake = Fake(cand_wire=100_000)
-    with mock.patch("subprocess.run", fake), mock.patch.object(opengfw, "run_batch") as og:
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as og:
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, fitness="loopback"))
     assert r.metrics["combined_score"] == 1.0 and not og.called
 
@@ -843,30 +1057,32 @@ def broken_tool(cmd, how):
 @pytest.mark.parametrize("how", ["hang", "missing", "crash", "usage", "killed after a result"])
 def test_infrastructure_failures_are_void_and_uncached(tmp_path, cmd, how):
     fake, call = broken_tool(cmd, how)
-    with mock.patch("subprocess.run", call), mock.patch.object(opengfw, "run_batch", FakeBatch()) as batch:
+    with mock.patch("subprocess.run", call), mock.patch.object(middlebox, "run_batch") as batch:
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "void" and "isn't scored or cached" in r.artifacts["error"], r.artifacts
-    assert r.metrics["combined_score"] == 0 and not batch.batches
+    assert r.metrics["combined_score"] == 0 and not batch.called and r.metrics[evaluator.VOID]
+    assert not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
     # A retry with the tool working runs the candidate again and scores it.
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", FakeBatch()):
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
-    assert "cached" not in r.artifacts and r.artifacts["stage"] == "opengfw"
+    assert "cached" not in r.artifacts and r.artifacts["stage"] == "ladder"
 
 
 def test_candidate_failure_reported_by_the_harness_is_cached(tmp_path):
     with mock.patch("subprocess.run", Fake(cand_stage="handshake")):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "loopback"
+    assert evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
     with mock.patch("subprocess.run", Fake()):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert "cached" in r.artifacts and r.artifacts["stage"] == "loopback"
 
 
-def test_opengfw_infrastructure_failure_is_void(tmp_path):
+def test_middlebox_infrastructure_failure_is_void(tmp_path):
     def broken(*a, **k):
-        raise opengfw.StageError("candidate: the client exited 137 after 1 of 3 runs")
+        raise middlebox.StageError("candidate: the client exited 137 after 1 of 3 runs")
 
-    with mock.patch("subprocess.run", Fake()), mock.patch.object(opengfw, "run_batch", broken):
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", broken):
         r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
     assert r.artifacts["stage"] == "void" and "137" in r.artifacts["error"] and r.metrics["combined_score"] == 0
 
@@ -977,12 +1193,12 @@ def test_a_run_is_its_directory(tmp_path):
         "assert 'RUN-COPY-MARKER' in t\n")
 
     # The checkout changes mid-run: its config, its seeds, its evaluator.
-    (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: opengfw\n")
+    (co / "config.yaml").write_text("scenario_config:\n  scenario: punycode-hex\n  fitness: ladder\n")
     (co / "seeds" / "rules-only" / "04-builtin-initial-decoy.json").write_text("not json")
     (co / "evaluator.py").write_text("def evaluate(p):\n    raise SystemExit('the checkout evaluator ran')\n")
 
     # A second make_config doesn't reuse the run.
-    again = subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "opengfw"],
+    again = subprocess.run([py, str(co / "make_config.py"), "--out", str(out), "--fitness", "ladder"],
                            capture_output=True, text=True, env=env)
     assert again.returncode != 0 and "isn't empty" in again.stderr
     assert (out / "snapshot" / "manifest.json").read_text() == manifest
@@ -1011,18 +1227,21 @@ def test_load_settings(tmp_path):
         evaluator.load_settings(str(p))
 
 
-# The OpenGFW stage, with docker mocked.
+# The middlebox stage, with docker mocked.
 
 def test_parse_runs_and_success_rate():
     out = 'listening\n{"stage":"done","byte_exact":true}\n{"stage":"done","byte_exact":false}\n{"x":1}\n{"stage":"handshake"}\n'
     runs = gs.parse_runs(out)
     assert len(runs) == 3
-    assert opengfw.success_rate(runs, 3) == pytest.approx(1 / 3)
-    assert opengfw.success_rate(runs[:1], 4) == 0.25
+    assert ladder.success_rate(runs, 3, 1500) == pytest.approx(1 / 3)
+    assert ladder.success_rate(runs[:1], 4, 1500) == 0.25
+    # A run that sent a datagram the path can't carry whole doesn't count.
+    assert ladder.success_rate([{**runs[0], "max_datagram": 1473}], 1, 1500) == 0
+    assert ladder.success_rate([{**runs[0], "max_datagram": 1472}], 1, 1500) == 1
 
 
 def test_render_config_has_the_domain(tmp_path):
-    opengfw.render_config(str(tmp_path / "cfg"), "blocked.example")
+    middlebox.render_config(str(tmp_path / "cfg"), "blocked.example")
     with open(tmp_path / "cfg" / "rules.yaml") as f:
         assert '"blocked.example"' in f.read()
     assert (tmp_path / "cfg" / "config.toml").exists()
@@ -1073,8 +1292,11 @@ def docker_client(client_logs, ips, exit_code=1, stopped=(), ready=True, dies=()
     return client, made
 
 
-def batch(client, specs, runs, config_dir="/snap/opengfw", **kw):
-    return opengfw.run_batch(specs, IMAGES, config_dir, "blocked.example", runs, 65536, 5, client=client, **kw)
+def batch(client, specs, runs, config_dir="/snap/opengfw", backend=None, ports=None, **kw):
+    specs = [middlebox.Spec(l, d, "blocked.example") for l, d in specs]
+    b = middlebox.run_batch(backend or middlebox.opengfw_backend(), specs, IMAGES, config_dir,
+                            ports or middlebox.PortPool(20000, 32000), runs, 65536, 5, client=client, **kw)
+    return b.results
 
 
 def test_opengfw_batch_shares_one_middlebox(tmp_path):
@@ -1083,20 +1305,28 @@ def test_opengfw_batch_shares_one_middlebox(tmp_path):
     client, made = docker_client(logs, ["10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6"])
     seen = []
     cfg = tmp_path / "cfg"
-    opengfw.render_config(str(cfg), "blocked.example")
+    middlebox.render_config(str(cfg), "blocked.example")
     r = batch(client, [("a", b'{"shaping":1}'), ("b", b'{"shaping":1,"rules":[]}')], 2, config_dir=str(cfg),
-              proceed=lambda l, res: seen.append(l) or True)
-    assert seen == ["a", "b"] and r["a"]["success_rate"] == 0 and r["b"]["success_rate"] == 0.5
+              proceed=lambda l, res, v: seen.append(l) or True, late_after_s=2.0, late_timeout_s=4.0)
+    assert seen == ["a", "b"] and ladder.success_rate(r["a"]["runs"], 2, 1500) == 0
+    assert ladder.success_rate(r["b"]["runs"], 2, 1500) == 0.5
     assert client.containers.run.call_count == 1
     mb = client.containers.run.call_args
     # By image ID, never by tag, with the snapshot's config, left in place.
-    assert mb.args[0] == IMAGES[opengfw.OPENGFW_IMAGE]
-    assert all(c.args[0] == IMAGES[opengfw.HARNESS_IMAGE] for c in client.containers.create.call_args_list)
+    assert mb.args[0] == IMAGES[middlebox.OPENGFW_IMAGE]
+    assert all(c.args[0] == IMAGES[middlebox.HARNESS_IMAGE] for c in client.containers.create.call_args_list)
     assert mb.kwargs["volumes"] == {str(cfg): {"bind": "/etc/opengfw", "mode": "ro"}}
     assert (cfg / "rules.yaml").exists()
     assert mb.kwargs["sysctls"]["net.ipv4.ip_forward"] == "1"
     cmds = [c.kwargs["command"] for c in client.containers.create.call_args_list]
-    assert "ip route add 10.0.0.3/32 via 10.0.0.2" in cmds[1][2] and "--server 10.0.0.3:4433" in cmds[1][2] and "--runs 2" in cmds[1][2]
+    # Every run its own server port: the server listens on its spec's
+    # ports, and the client makes one run to each, then its late exchange.
+    pa, pb = r["a"]["ports"], r["b"]["ports"]
+    assert len(set(pa + pb)) == 4 and all(20000 <= p < 32000 for p in pa + pb)
+    assert cmds[0][cmds[0].index("--ports") + 1] == f"{pa[0]},{pa[1]}"
+    assert "ip route add 10.0.0.3/32 via 10.0.0.2" in cmds[1][2]
+    assert f"--server 10.0.0.3:{pa[0]} --ports {pa[0]},{pa[1]}" in cmds[1][2]
+    assert "--late-after 2000ms --late-timeout 4000ms" in cmds[1][2] and "--sni blocked.example" in cmds[1][2]
     assert "ip route add 10.0.0.5/32 via 10.0.0.2" in cmds[3][2]
     for c in made:
         c.remove.assert_called_once_with(force=True)
@@ -1105,7 +1335,7 @@ def test_opengfw_batch_shares_one_middlebox(tmp_path):
 def test_opengfw_batch_stops_when_told():
     logs = [b'{"stage":"done","byte_exact":true}\n']
     client, made = docker_client(logs, ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
-    r = batch(client, [("a", b"{}"), ("b", b"{}")], 1, proceed=lambda l, res: False)
+    r = batch(client, [("a", b"{}"), ("b", b"{}")], 1, proceed=lambda l, res, v: False)
     assert list(r) == ["a"] and client.containers.create.call_count == 2
     for c in made:
         c.remove.assert_called_once_with(force=True)
@@ -1128,7 +1358,7 @@ ONE = b'{"stage":"done","byte_exact":true}\n'
 ])
 def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
     client, made = docker_client([logs], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], **kw)
-    with pytest.raises(opengfw.StageError, match=why):
+    with pytest.raises(middlebox.StageError, match=why):
         batch(client, [("a", b"{}")], 2)
     for c in made:
         c.remove.assert_called_once_with(force=True)
@@ -1137,7 +1367,7 @@ def test_opengfw_batch_needs_every_trial_and_container(logs, kw, why):
 def test_opengfw_batch_accepts_normal_exits():
     for code in (0, 1):
         client, _ = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], exit_code=code)
-        assert batch(client, [("a", b"{}")], 2)["a"]["success_rate"] == 0.5
+        assert ladder.success_rate(batch(client, [("a", b"{}")], 2)["a"]["runs"], 2, 1500) == 0.5
 
 
 def test_clients_wait_for_their_server():
@@ -1175,8 +1405,8 @@ def test_a_server_that_never_gets_ready_is_the_stage_failing(stopped):
     # A server that exited fails at once; one still starting, at the bound.
     bound = 30 if stopped else 0.3
     start = time.monotonic()
-    with mock.patch.object(opengfw, "READY_TIMEOUT_S", bound), \
-            pytest.raises(opengfw.StageError, match="server never got ready.*address in use"):
+    with mock.patch.object(middlebox, "READY_TIMEOUT_S", bound), \
+            pytest.raises(middlebox.StageError, match="server never got ready.*address in use"):
         batch(client, [("a", b"{}")], 2)
     assert time.monotonic() - start < 5
     assert [c.kind for c in made] == ["middlebox", "server"], "no client starts"
@@ -1184,35 +1414,36 @@ def test_a_server_that_never_gets_ready_is_the_stage_failing(stopped):
         c.remove.assert_called_once_with(force=True)
 
 
-SOURCES = {opengfw.OPENGFW_IMAGE: "f" * 64, opengfw.HARNESS_IMAGE: "h" * 64}
+SOURCES = {middlebox.OPENGFW_IMAGE: "f" * 64, middlebox.HARNESS_IMAGE: "h" * 64,
+           middlebox.CENSORLAB_IMAGE: middlebox.CENSORLAB_SOURCE}
 
 
 def labeled_client(labels):
     client = mock.MagicMock()
-    client.images.get.side_effect = lambda tag: SimpleNamespace(id="id-" + tag, labels={opengfw.SOURCE_LABEL: labels[tag]})
+    client.images.get.side_effect = lambda tag: SimpleNamespace(id="id-" + tag, labels={middlebox.SOURCE_LABEL: labels[tag]})
     return client
 
 
 def test_image_ids():
     client = labeled_client(SOURCES)
-    with mock.patch.object(opengfw, "ensure_images") as ensure:
-        ids = opengfw.image_ids(SOURCES, client, harness_context="/snap/harness-build")
+    with mock.patch.object(middlebox, "ensure_images") as ensure:
+        ids = middlebox.image_ids(SOURCES, client, harness_context="/snap/harness-build")
     ensure.assert_called_once_with(client, SOURCES, "/snap/harness-build")
-    assert ids == {opengfw.OPENGFW_IMAGE: "id-" + opengfw.OPENGFW_IMAGE, opengfw.HARNESS_IMAGE: "id-" + opengfw.HARNESS_IMAGE}
+    assert ids == {tag: "id-" + tag for tag in SOURCES}
     client.images.get.side_effect = RuntimeError("gone")
-    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="gone"):
-        opengfw.image_ids(SOURCES, client)
+    with mock.patch.object(middlebox, "ensure_images"), pytest.raises(middlebox.StageError, match="gone"):
+        middlebox.image_ids(SOURCES, client)
 
 
-@pytest.mark.parametrize("tag", [opengfw.HARNESS_IMAGE, opengfw.OPENGFW_IMAGE])
+@pytest.mark.parametrize("tag", [middlebox.HARNESS_IMAGE, middlebox.OPENGFW_IMAGE, middlebox.CENSORLAB_IMAGE])
 def test_image_ids_refuses_an_image_built_from_other_sources(tag):
     client = labeled_client({**SOURCES, tag: "0" * 64})
-    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match=f"{tag}.*run build.sh"):
-        opengfw.image_ids(SOURCES, client)
+    with mock.patch.object(middlebox, "ensure_images"), pytest.raises(middlebox.StageError, match=f"{tag}.*run build.sh"):
+        middlebox.image_ids(SOURCES, client)
     unlabeled = mock.MagicMock()
     unlabeled.images.get.side_effect = lambda t: SimpleNamespace(id="x", labels=None)
-    with mock.patch.object(opengfw, "ensure_images"), pytest.raises(opengfw.StageError, match="run build.sh"):
-        opengfw.image_ids(SOURCES, unlabeled)
+    with mock.patch.object(middlebox, "ensure_images"), pytest.raises(middlebox.StageError, match="run build.sh"):
+        middlebox.image_ids(SOURCES, unlabeled)
 
 
 def test_image_ids_builds_missing_images_labeled():
@@ -1220,9 +1451,14 @@ def test_image_ids_builds_missing_images_labeled():
 
     client = mock.MagicMock()
     client.images.get.side_effect = docker.errors.ImageNotFound("no")
-    opengfw.ensure_images(client, SOURCES)
-    labels = {c.kwargs["tag"]: c.kwargs["labels"][opengfw.SOURCE_LABEL] for c in client.images.build.call_args_list}
-    assert labels == SOURCES
+    buildable = {t: v for t, v in SOURCES.items() if t != middlebox.CENSORLAB_IMAGE}
+    middlebox.ensure_images(client, buildable)
+    labels = {c.kwargs["tag"]: c.kwargs["labels"][middlebox.SOURCE_LABEL] for c in client.images.build.call_args_list}
+    assert labels == buildable
+    # CensorLab's takes minutes to build from its flake: only build.sh does.
+    client.images.build.reset_mock()
+    with pytest.raises(middlebox.StageError, match="run build.sh.*" + middlebox.CENSORLAB_COMMIT):
+        middlebox.ensure_images(client, SOURCES)
 
 
 def test_image_ids_the_snapshot_wants(tmp_path):
@@ -1231,25 +1467,26 @@ def test_image_ids_the_snapshot_wants(tmp_path):
     linux = tmp_path / "glamour-loop-linux"
     linux.write_bytes(b"linux build")
     got = {}
-    with mock.patch.object(opengfw, "HARNESS_BINARY", str(linux)), \
-            mock.patch.object(opengfw, "image_ids", side_effect=lambda s, harness_context=None: got.update(s) or dict(IMAGES)):
+    with mock.patch.object(middlebox, "HARNESS_BINARY", str(linux)), \
+            mock.patch.object(middlebox, "image_ids", side_effect=lambda s, harness_context=None: got.update(s) or dict(IMAGES)):
         snap = snapshot.ensure(settings(tmp_path))
     with open(snap.dir + "/bin/glamour-loop-linux", "rb") as f:
         assert f.read() == b"linux build"
     # The harness label covers its Dockerfile too, as kept in the snapshot.
-    dockerfile_sha = opengfw.sha256_file(opengfw.HARNESS_DOCKERFILE)
+    dockerfile_sha = middlebox.sha256_file(middlebox.HARNESS_DOCKERFILE)
     binary_sha = hashlib.sha256(b"linux build").hexdigest()
-    assert got == {opengfw.HARNESS_IMAGE: hashlib.sha256(f"{dockerfile_sha} {binary_sha}".encode()).hexdigest(),
-                   opengfw.OPENGFW_IMAGE: opengfw.sha256_file(opengfw.OPENGFW_DOCKERFILE)}
+    assert got == {middlebox.HARNESS_IMAGE: hashlib.sha256(f"{dockerfile_sha} {binary_sha}".encode()).hexdigest(),
+                   middlebox.OPENGFW_IMAGE: middlebox.sha256_file(middlebox.OPENGFW_DOCKERFILE),
+                   middlebox.CENSORLAB_IMAGE: middlebox.CENSORLAB_SOURCE}
     files = snap.manifest()["files"]
     assert files["bin/glamour-loop-linux"] == binary_sha and files["Dockerfile.harness"] == dockerfile_sha
     # With no linux build at all, an OpenGFW run isn't created.
-    with mock.patch.object(opengfw, "HARNESS_BINARY", str(tmp_path / "none")), \
-            pytest.raises(opengfw.StageError, match="run build.sh"):
+    with mock.patch.object(middlebox, "HARNESS_BINARY", str(tmp_path / "none")), \
+            pytest.raises(middlebox.StageError, match="run build.sh"):
         snapshot.ensure(settings(tmp_path, run="other"))
 
 
-def _run_build_sh(tmp_path, daemon_arch, platform=None):
+def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
     """Runs a copy of build.sh in a scratch tree, with fake go and docker
     that record what they were asked: returns the docker builds' argument
     lists, the GOARCH of the linux build and the tree."""
@@ -1261,10 +1498,10 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None):
     (co / "harness").mkdir(parents=True)
     (co / "evaluator_setup" / "harness").mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "build.sh"), co / "build.sh")
-    shutil.copy2(opengfw.HARNESS_DOCKERFILE, co / "evaluator_setup" / "harness" / "Dockerfile.harness")
+    shutil.copy2(middlebox.HARNESS_DOCKERFILE, co / "evaluator_setup" / "harness" / "Dockerfile.harness")
     og = root / "QUIC-SNI-Blocking" / "evaluator_setup" / "opengfw"
     og.mkdir(parents=True)
-    shutil.copy2(opengfw.OPENGFW_DOCKERFILE, og / "Dockerfile.opengfw")
+    shutil.copy2(middlebox.OPENGFW_DOCKERFILE, og / "Dockerfile.opengfw")
     fake = tmp_path / "fakebin"
     fake.mkdir()
     log = tmp_path / "log"
@@ -1275,13 +1512,22 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None):
                              'printf "binary for %s" "${GOARCH:-host}" > "$out"\n')
     (fake / "docker").write_text('#!/bin/sh\n'
                                  f'if [ "$1" = version ]; then echo {daemon_arch}; exit 0; fi\n'
+                                 'if [ "$1" = image ]; then [ -n "${FAKE_CENSORLAB_LABEL:-}" ] || exit 1; '
+                                 'echo "$FAKE_CENSORLAB_LABEL"; exit 0; fi\n'
                                  'printf "docker" >> ' f'{qlog}\n'
                                  f'for a in "$@"; do printf " [%s]" "$a" >> {qlog}; done\n'
-                                 f'echo >> {qlog}\n')
-    for f in ("go", "docker"):
+                                 f'echo >> {qlog}\n'
+                                 'for last; do :; done\n'
+                                 'if [ "$1" = build ] && [ "$last" = - ]; then cat > '
+                                 + shlex.quote(str(tmp_path / "stdin")) + '; fi\n'
+                                 'if [ "$1" = load ]; then echo "Loaded image: censorlab-live:built"; fi\n')
+    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\nexit 1\n')
+    for f in ("go", "docker", "git"):
         (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
-    env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER")}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE")}
     env["PATH"] = f"{fake}:{env['PATH']}"
+    env.update(env_extra if env_extra is not None else {"SKIP_CENSORLAB": "1"})
     if platform:
         env["DOCKER_DEFAULT_PLATFORM"] = platform
     p = subprocess.run(["sh", str(co / "build.sh")], capture_output=True, text=True, env=env)
@@ -1318,20 +1564,45 @@ def test_build_sh_labels_the_images_as_the_snapshot_checks(tmp_path):
     for b in builds:
         tag = b[b.index("-t") + 1]
         key, value = b[b.index("--label") + 1].split("=", 1)
-        assert key == opengfw.SOURCE_LABEL
+        assert key == middlebox.SOURCE_LABEL
         labels[tag] = value
     harness_dir = co / "evaluator_setup" / "harness"
     assert labels == {
-        opengfw.HARNESS_IMAGE: opengfw.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")),
-        opengfw.OPENGFW_IMAGE: opengfw.sha256_file(str(og / "Dockerfile.opengfw")),
+        middlebox.HARNESS_IMAGE: middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")),
+        middlebox.OPENGFW_IMAGE: middlebox.sha256_file(str(og / "Dockerfile.opengfw")),
     }
     # A Dockerfile change alone changes the harness label.
     with open(harness_dir / "Dockerfile.harness", "a") as f:
         f.write("# changed\n")
-    assert opengfw.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")) != labels[opengfw.HARNESS_IMAGE]
+    assert middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")) != labels[middlebox.HARNESS_IMAGE]
 
 
 @built
+def test_build_sh_pins_the_censorlab_the_snapshot_checks():
+    with open(os.path.join(HERE, "build.sh")) as f:
+        src = f.read()
+    assert f"censorlab_commit={middlebox.CENSORLAB_COMMIT}" in src
+    assert f"censorlab_repo={middlebox.CENSORLAB_REPO}" in src
+    assert "censorlab_source=$censorlab_repo@$censorlab_commit#docker-live" in src
+    assert middlebox.CENSORLAB_SOURCE == f"{middlebox.CENSORLAB_REPO}@{middlebox.CENSORLAB_COMMIT}#docker-live"
+    assert f"censorlab_tag={middlebox.CENSORLAB_IMAGE}" in src
+
+
+def test_build_sh_relabels_a_loaded_censorlab(tmp_path):
+    p, builds, _, _, _ = _run_build_sh(tmp_path, "arm64", env_extra={"CENSORLAB_IMAGE": "censorlab-live:latest"})
+    assert p.returncode == 0, p.stderr
+    (cl,) = [b for b in builds if middlebox.CENSORLAB_IMAGE in b]
+    assert cl[:2] == ["build", "-q"] and cl[-1] == "-"
+    assert f"{middlebox.SOURCE_LABEL}={middlebox.CENSORLAB_SOURCE}" in cl
+    assert not any(b[:1] == ["run"] or b[:1] == ["load"] for b in builds), "no nix build for a loaded image"
+
+
+def test_build_sh_keeps_a_censorlab_labeled_from_the_pinned_commit(tmp_path):
+    p, builds, _, _, _ = _run_build_sh(tmp_path, "arm64", env_extra={"FAKE_CENSORLAB_LABEL": middlebox.CENSORLAB_SOURCE})
+    assert p.returncode == 0, p.stderr
+    assert not [b for b in builds if middlebox.CENSORLAB_IMAGE in b]
+
+
 def test_fake_harness_exits_as_the_real_one(tmp_path):
     spec = tmp_path / "drop.json"
     spec.write_text('{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"drop":{}}]}]}')
@@ -1360,7 +1631,7 @@ def test_make_seeds_keeps_outputs_when_loading_fails(tmp_path):
 def test_opengfw_docker_errors_are_stage_errors():
     client = mock.MagicMock()
     client.containers.run.side_effect = RuntimeError("boom")
-    with pytest.raises(opengfw.StageError, match="boom"):
+    with pytest.raises(middlebox.StageError, match="boom"):
         batch(client, [("a", b"{}")], 1)
 
 
@@ -1369,12 +1640,15 @@ def test_opengfw_docker_errors_are_stage_errors():
 def test_system_message(tmp_path):
     vocab = '{"$schema": "https://json-schema.org/draft/2020-12/schema", "title": "{vocab}"}'
     with mock.patch.object(make_config, "vocab", return_value=vocab):
-        args = SimpleNamespace(scenario="dual-client-hello", country="ru", max_level=5, fitness="opengfw",
+        args = SimpleNamespace(scenario="dual-client-hello", country="ru", max_level=5, fitness="ladder",
                                run_id=None, score_seeds=False, seed_results=None)
         cfg, initial, _ = make_config.build(args)
     msg = cfg["prompt"]["system_message"]
     assert vocab in msg and "TSPU" in msg and "client level 5" in msg
-    assert '"sni": "none"' in msg and "OpenGFW" in msg
+    assert '"sni": "none"' in msg
+    for n in ("gfw-2025", "tspu-2026", "opengfw"):
+        assert f"`{n}`: {ladder.RUNGS[n].models}" in msg
+    assert "next-sni" not in msg and "1,500-byte" in msg
     assert "fuzzer" not in msg and "{" + "censor}" not in msg
     sc = cfg["scenario_config"]
     assert sc["scenario"] == "dual-client-hello" and sc["max_level"] == 5 and sc["run_id"] != "dev"
@@ -1386,7 +1660,7 @@ def test_seed_results_in_prompt(tmp_path):
     res.write_text(json.dumps([{"seed": "05-cv-reserved-bits", "score": 0, "success_rate": 0, "family": "engine_tamper",
                                 "stage": "opengfw", "error": ""}]))
     with mock.patch.object(make_config, "vocab", return_value="{}"):
-        args = SimpleNamespace(scenario="rules-only", country="cn", max_level=6, fitness="opengfw",
+        args = SimpleNamespace(scenario="rules-only", country="cn", max_level=6, fitness="ladder",
                                run_id="r", score_seeds=False, seed_results=str(res))
         cfg, _, _ = make_config.build(args)
     assert "| 05-cv-reserved-bits | 0.000 | 0.00 | engine_tamper | opengfw |" in cfg["prompt"]["system_message"]
@@ -1412,19 +1686,92 @@ def test_vocab_is_compact():
     assert "\n" not in v and " " not in v.split('"')[0] and json.loads(v)["$schema"]
 
 
-# OpenGFW in docker, opt in with QUIC_GLAMOUR_DOCKER=1 after build.sh: it
-# blocks the unshaped control and the CRYPTO split and passes §4.8's high
-# decoy, as in the paper's OpenGFW column.
+# The ladder in docker, opt in with QUIC_GLAMOUR_DOCKER=1 after build.sh:
+# real CensorLab and OpenGFW, each rung with its controls. The censors
+# disagree, which is what the ladder is for (§19.9): §4.8's high decoy
+# passes OpenGFW, as in the paper's OpenGFW column, but CensorLab's parser
+# sees through it, so gfw-2025 blocks it (labeled an approximation) and so
+# does tspu-2026; the reserved-bits seed is the other way round, blocked by
+# OpenGFW and passed by both scripts, assumed on both: §4.8 measured only
+# the bits set to 11 against the GFW, which header protection hides from
+# the script, and nothing against the TSPU.
+
+def _per_rung(r):
+    return {k.split(" ", 1)[1]: json.loads(v) for k, v in r.artifacts.items() if k.startswith("rung ")}
+
 
 @built
 @pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
-def test_opengfw_in_docker(tmp_path):
+def test_ladder_in_docker(tmp_path):
     s = evaluator.Settings(run_dir=str(tmp_path / "run"), run_id="docker")
     seeds = os.path.join(HERE, "seeds", "rules-only")
+
     decoy = evaluator.evaluate(os.path.join(seeds, "08-cv-decoy-high-offset.json"), s)
-    assert decoy.artifacts["stage"] == "opengfw" and decoy.metrics["success_rate"] == 1.0, decoy.artifacts
-    split = evaluator.evaluate(os.path.join(seeds, "06-cv-crypto-split.json"), s)
-    assert split.artifacts["stage"] == "opengfw" and split.metrics["success_rate"] == 0.0, split.artifacts
+    assert decoy.artifacts["stage"] == "ladder", decoy.artifacts
+    rungs = _per_rung(decoy)
+    assert rungs["opengfw"]["success_rate"] == 1.0 and rungs["opengfw"]["passed"], rungs
+    assert rungs["gfw-2025"]["success_rate"] == 0.0 and "approximation" in rungs["gfw-2025"], rungs
+    assert rungs["tspu-2026"]["success_rate"] == 0.0, rungs
+    assert decoy.metrics["success_rate"] == pytest.approx(1 / 3) and decoy.metrics["ladder_rung"] == 0.0
+
+    reserved = evaluator.evaluate(os.path.join(seeds, "05-cv-reserved-bits.json"), s)
+    assert reserved.artifacts["stage"] == "ladder", reserved.artifacts
+    rungs = _per_rung(reserved)
+    assert rungs["opengfw"]["success_rate"] == 0.0, rungs
+    assert rungs["gfw-2025"]["success_rate"] == 1.0 and "reserved bits" in rungs["gfw-2025"]["assumed"], rungs
+    assert rungs["tspu-2026"]["success_rate"] == 1.0 and "assumed" in rungs["tspu-2026"], rungs
+    assert reserved.metrics["ladder_rung"] == 2.0
+
+    empty = evaluator.evaluate(os.path.join(seeds, "00-empty.json"), s)
+    assert empty.artifacts["stage"] == "ladder" and empty.metrics["success_rate"] == 0.0, empty.artifacts
+
+    # An allowed domain that merely ends in the blocked one's letters isn't
+    # blocked by OpenGFW, whose controls then hold.
+    near = evaluator.Settings(run_dir=str(tmp_path / "near"), run_id="near", rungs=["opengfw"],
+                              allowed_domain="notblocked.example")
+    r = evaluator.evaluate(os.path.join(seeds, "00-empty.json"), near)
+    assert r.artifacts["stage"] == "ladder" and evaluator.VOID not in r.metrics, r.artifacts
+
+
+# The scripts against CensorLab's real parser, in its pcap mode: a
+# ClientHello split across two datagrams, which the pinned parser reports
+# as a success with no ClientHello, and a whole one beside it.
+
+@pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
+def test_scripts_on_censorlabs_real_parser(tmp_path):
+    import docker
+
+    sys.path.insert(0, os.path.join(HERE, "tests"))
+    import quic_initials as qi
+
+    sni = "blocked.example"
+    ch = qi.client_hello(sni)
+    cut = ch.find(sni.encode()) + 5
+    d1, d2 = os.urandom(8), os.urandom(8)
+    client, server = "10.9.0.2", "10.9.0.3"
+    qi.write_pcap(str(tmp_path / "x.pcap"), [
+        (client, server, 50001, 20001, qi.initial(d1, 0, qi.crypto(0, ch[:cut]))),
+        (client, server, 50001, 20001, qi.initial(d1, 1, qi.crypto(cut, ch[cut:]))),
+        (client, server, 50002, 20002, qi.initial(d2, 0, qi.crypto(0, ch))),
+    ])
+    for name in ("gfw-2025", "tspu-2026"):
+        (tmp_path / f"{name}.py").write_text(ladder.render_script(ladder.RUNGS[name], sni))
+    image = docker.from_env().images.get(middlebox.CENSORLAB_IMAGE).id
+    got = {}
+    for name in ("gfw-2025", "tspu-2026"):
+        # Its client address is elsewhere, so the datagrams have no
+        # direction, as forwarded traffic doesn't in NFQ mode.
+        out = docker.from_env().containers.run(
+            image, ["bash", "-c", f"censorlab -p /cfg/{name}.py pcap /cfg/x.pcap 10.9.9.9"],
+            volumes={str(tmp_path): {"bind": "/cfg", "mode": "ro"}}, remove=True, stdout=True, stderr=True)
+        got[name] = ladder.by_flow(middlebox.censorlab_verdicts(out.decode("utf-8", "replace")))
+    split, plain = f"{client}:50001>{server}:20001", f"{client}:50002>{server}:20002"
+    gfw, tspu = got["gfw-2025"], got["tspu-2026"]
+    assert [(v.kind, v.basis) for v in gfw[split]] == [(middlebox.PASS, middlebox.MEASURED)], gfw
+    assert "not whole" in gfw[split][0].reason
+    assert [v.kind for v in gfw[plain]] == [middlebox.TRIGGER], gfw
+    assert tspu[split] and all(v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED for v in tspu[split]), tspu
+    assert [v.kind for v in tspu[plain]] == [middlebox.BLOCK], tspu
 
 
 @pytest.mark.parametrize("stopped", [(), ("middlebox",)])
@@ -1435,8 +1782,8 @@ def test_controls_wait_for_the_middlebox_to_filter(stopped):
 
     client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"], filtering=False, stopped=stopped)
     start = time.monotonic()
-    with mock.patch.object(opengfw, "READY_TIMEOUT_S", 0.3), \
-            pytest.raises(opengfw.StageError, match="middlebox"):
+    with mock.patch.object(middlebox, "READY_TIMEOUT_S", 0.3), \
+            pytest.raises(middlebox.StageError, match="middlebox"):
         batch(client, [("a", b"{}")], 2)
     assert time.monotonic() - start < 5
     assert [c.kind for c in made] == ["middlebox"], "nothing starts before the middlebox filters"
@@ -1462,7 +1809,896 @@ def test_ensure_images_builds_the_harness_from_the_given_context():
 
     client = mock.MagicMock()
     client.images.get.side_effect = docker.errors.ImageNotFound("missing")
-    opengfw.ensure_images(client, SOURCES, "/snap/harness-build")
+    middlebox.ensure_images(client, {t: v for t, v in SOURCES.items() if t != middlebox.CENSORLAB_IMAGE},
+                            "/snap/harness-build")
     paths = {c.kwargs["tag"]: c.kwargs["path"] for c in client.images.build.call_args_list}
-    assert paths[opengfw.HARNESS_IMAGE] == "/snap/harness-build"
-    assert paths[opengfw.OPENGFW_IMAGE] == opengfw.OPENGFW_SETUP
+    assert paths[middlebox.HARNESS_IMAGE] == "/snap/harness-build"
+    assert paths[middlebox.OPENGFW_IMAGE] == middlebox.OPENGFW_SETUP
+
+
+# The ladder's own pieces.
+
+def test_void_mark_is_the_forks():
+    in_fork_openevolve(
+        "from openevolve.utils.metrics_utils import EVALUATION_VOID, kept_out_of_database\n"
+        f"assert EVALUATION_VOID == {evaluator.VOID!r}\n"
+        f"assert kept_out_of_database({{{evaluator.VOID!r}: True}})\n")
+
+
+@pytest.mark.parametrize("rungs, why", [
+    ([], "at least one rung"),
+    (["gfw-2025", "gfw-2025"], "twice"),
+    (["gfw-2027"], "no rung"),
+    (["next-sni"], "per-Initial|parse outcome"),
+    (["next-shape"], "hysteria2x"),
+])
+def test_unavailable_or_unknown_rungs_are_refused(rungs, why):
+    with pytest.raises(ValueError, match=why):
+        evaluator.settings_from_dict({"rungs": rungs})
+
+
+@pytest.mark.parametrize("low, high", [(20000, 40000), (32768, 40000), (100, 2000), (30000, 20000)])
+def test_the_port_pool_lies_below_the_clients_source_ports(low, high):
+    with pytest.raises(ValueError):
+        middlebox.PortPool(low, high)
+    with pytest.raises(ValueError):
+        evaluator.settings_from_dict({"port_low": low, "port_high": high})
+
+
+def test_port_pool_never_repeats_a_port():
+    import random
+
+    pool = middlebox.PortPool(20000, 20010, random.Random(7))
+    got = pool.take(4) + pool.take(6)
+    assert sorted(got) == list(range(20000, 20010))
+    with pytest.raises(middlebox.StageError, match="unused ports"):
+        pool.take(1)
+    # Too small a pool for the runs an evaluation can make is refused up
+    # front.
+    with pytest.raises(ValueError, match="smaller than"):
+        evaluator.settings_from_dict({"port_low": 20000, "port_high": 20050})
+
+
+def test_censorlab_waits_for_its_ipv4_inbound_rule_in_its_chain():
+    import re
+
+    be = middlebox.censorlab_backend("gfw-2025.py")
+    assert "--iptables-table raw --iptables-chain-in PREROUTING --queue-num-in 0" in be.start
+    assert be.shell == "bash" and be.command()[0] == "bash"
+    # The check is iptables-save (IPv4), never ip6tables-save, and matches
+    # only queue 0 in raw PREROUTING.
+    assert be.ready_check.startswith("iptables-save -t raw |")
+    pattern = re.search(r"'(.*)'", be.ready_check).group(1).replace("( |$)", "( |$)")
+    rx = re.compile(pattern)
+    ok = '-A PREROUTING -m mark ! --mark 0x434c0001 -j NFQUEUE --queue-num 0 -m comment --comment "CENSORLAB NFQ TAP"'
+    assert rx.search(ok)
+    assert not rx.search(ok.replace("PREROUTING", "OUTPUT").replace("queue-num 0", "queue-num 1"))
+    assert not rx.search(ok.replace("queue-num 0", "queue-num 10"))
+    assert not rx.search(ok.replace("-A PREROUTING", "-A FORWARD"))
+
+
+def test_wait_filtering_runs_the_backends_check():
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    be = middlebox.censorlab_backend("tspu-2026.py")
+    batch(client, [("a", b"{}")], 2, backend=be, config_dir="/snap/rungs")
+    made[0].exec_run.assert_called_with(["bash", "-c", be.ready_check])
+    mb = client.containers.run.call_args
+    assert mb.args[0] == IMAGES[middlebox.CENSORLAB_IMAGE]
+    assert mb.kwargs["volumes"] == {"/snap/rungs": {"bind": "/cfg", "mode": "ro"}}
+    assert mb.kwargs["command"][-1].endswith("exec censorlab -p /cfg/tspu-2026.py nfq --iptables-table raw "
+                                            "--iptables-chain-in PREROUTING --queue-num-in 0")
+
+
+def test_censorlab_verdicts():
+    log = ("\x1b[2m2026-12-17T05:41:15Z\x1b[0m INFO ip{direction=unknown}: rust_packet: "
+           "QG verdict=trigger flow=172.17.0.4:47401>172.17.0.3:23687 basis=measured reason=blocked SNI (§4.7)\n"
+           "2026 INFO QG verdict=pass flow=172.17.0.5:1>172.17.0.4:2 basis=assumed reason=unmeasured parse failure: x\n"
+           "2026 INFO censorlab::censor::nfq: Censorship event on packet 0: Drop\n")
+    vs = middlebox.censorlab_verdicts(log)
+    assert [(v.kind, v.flow, v.basis) for v in vs] == [
+        (middlebox.TRIGGER, "172.17.0.4:47401>172.17.0.3:23687", middlebox.MEASURED),
+        (middlebox.PASS, "172.17.0.5:1>172.17.0.4:2", middlebox.ASSUMED)]
+    assert vs[0].reason.startswith("trigger: blocked SNI")
+
+
+def test_opengfw_verdicts():
+    log = ('{"level":"info","msg":"engine started"}\n'
+           '{"level":"info","msg":"UDP stream action","src":"172.17.0.4:46892","dst":"172.17.0.3:30698","action":"block"}\n'
+           '{"level":"info","msg":"UDP stream action","src":"172.17.0.4:1","dst":"172.17.0.3:2","action":"allow"}\n'
+           'not json\n')
+    (v,) = middlebox.opengfw_verdicts(log)
+    assert v.kind == middlebox.BLOCK and v.flow == "172.17.0.4:46892>172.17.0.3:30698"
+    assert "-f json" in middlebox.opengfw_backend().start
+
+
+def test_a_batch_past_its_deadline_stops_its_containers():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    create = client.containers.create.side_effect
+    waits = []
+
+    def hanging(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "client":
+            def wait(timeout):
+                waits.append(timeout)
+                time.sleep(timeout)
+                raise RuntimeError("read timed out")
+
+            c.wait.side_effect = wait
+        return c
+
+    client.containers.create.side_effect = hanging
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=start + 0.3)
+    assert waits and waits[0] <= 0.31 and time.monotonic() - start < 3
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+    # A batch whose deadline already passed starts nothing.
+    client, made = docker_client([TWO], ["10.0.0.2"])
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() - 1)
+    assert made == []
+
+
+def test_the_scenarios_deadline_voids_the_candidate(tmp_path):
+    batch_ = FakeBatch()
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch_), \
+            mock.patch.object(evaluator, "deadline_s", return_value=-1.0):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"] and not batch_.calls
+
+    def late(*a, **k):
+        late.calls += 1
+        raise middlebox.DeadlineExceeded("the scenario's deadline passed; its containers were stopped")
+
+    late.calls = 0
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", late):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    # Never retried: the deadline is the evaluation's, not the rung's.
+    assert r.metrics[evaluator.VOID] and "containers were stopped" in r.artifacts["error"] and late.calls == 1
+    assert not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+
+
+def test_batches_get_the_evaluations_deadline(tmp_path):
+    import time
+
+    batch_ = FakeBatch()
+    before = time.monotonic()
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch_):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    budget = evaluator.budget_s(settings(tmp_path))
+    for c in batch_.calls:
+        assert before + budget - 5 < c.deadline <= time.monotonic() + budget
+
+
+def test_the_timeout_and_deadline_come_from_the_ladders_size():
+    s = evaluator.Settings()
+    one = evaluator.budget_s(evaluator.settings_from_dict({"rungs": ["opengfw"]}))
+    three = evaluator.budget_s(s)
+    retried = evaluator.budget_s(evaluator.settings_from_dict({"void_retries": 4}))
+    more_runs = evaluator.budget_s(evaluator.settings_from_dict({"ladder_runs": 5}))
+    assert one < three < retried and three < more_runs
+    # Every rung's batch, with every retry, fits.
+    per = sum(evaluator.batch_s(s, ladder.RUNGS[n]) for n in s.rungs) * (s.void_retries + 1)
+    assert three >= per
+    with mock.patch.object(make_config, "vocab", return_value="{}"):
+        cfg, _, _ = make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6,
+                                                      fitness="ladder", run_id="r", score_seeds=False,
+                                                      seed_results=None))
+    sc = cfg["scenario_config"]
+    assert sc["deadline_s"] == three
+    assert cfg["evaluator"]["timeout"] >= sc["deadline_s"] + make_config.OPENEVOLVE_SLACK_S
+
+
+def test_an_oversized_datagram_in_loopback_fails_every_rung(tmp_path):
+    fake = Fake()
+    real = fake.__call__
+
+    def big(argv, **kw):
+        out = real(argv, **kw)
+        if argv[1] == "loopback" and "rules" in open(argv[argv.index("--spec") + 1]).read():
+            r = json.loads(out.stdout)
+            r["max_datagram"] = 1800
+            out.stdout = json.dumps(r) + "\n"
+        return out
+
+    with mock.patch("subprocess.run", big), mock.patch.object(middlebox, "run_batch") as b:
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "mtu" and "1800-byte" in r.artifacts["error"] and r.metrics["combined_score"] == 0
+    assert not b.called and evaluator.VOID not in r.metrics
+    assert evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+
+
+def test_an_oversized_datagram_on_one_rung_fails_every_rung(tmp_path):
+    batch_ = FakeBatch(candidate=1.0)
+    batch_.results[("opengfw", evaluator.CANDIDATE)] = {"runs": [dict(DONE), dict(DONE), {**DONE, "max_datagram": 2000}]}
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch_):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.artifacts["stage"] == "mtu" and "2000 bytes" in r.artifacts["error"]
+    assert r.metrics["combined_score"] == 0 and r.metrics["success_rate"] == 0
+
+
+def test_gfw_blocks_of_strategies_its_parser_sees_through_are_approximations(tmp_path):
+    split = [{"on": {"unit": "quic.initial", "dir": "out"},
+              "do": [{"split": {"field": "crypto", "pieces": 2, "at": ["tls.sni.middle"]}}]}]
+    check = {**CHECK_OK, "uses": ["quic.initial", "split", "tls.sni.middle"]}
+    batch_ = FakeBatch(candidate=0.0)
+    with mock.patch("subprocess.run", Fake(check=check)), mock.patch.object(middlebox, "run_batch", batch_):
+        r = evaluator.evaluate(candidate(tmp_path, rules=split), settings(tmp_path))
+    gfw = json.loads(r.artifacts["rung gfw-2025"])
+    assert "approximation" in gfw and "split across CRYPTO frames" in gfw["approximation"]
+    # It rests on the vocabulary, and says so, not that the split fired.
+    assert gfw["approximation"].startswith("the spec uses split (") and "isn't recorded" in gfw["approximation"]
+    # Only gfw-2025 is stricter than the censor it models there.
+    assert "approximation" not in json.loads(r.artifacts["rung tspu-2026"])
+    assert "approximation" not in json.loads(r.artifacts["rung opengfw"])
+    # A reserved-bits candidate it blocked isn't one of the three.
+    batch_ = FakeBatch(candidate=0.0)
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch_):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run="tamper"))
+    assert "approximation" not in json.loads(r.artifacts["rung gfw-2025"])
+
+
+def test_a_strategy_that_passes_is_no_approximation():
+    runs = og_result(1.0)
+    got = ladder.judge(ladder.RUNGS["gfw-2025"], runs, [], 3, 1500, ["ack", "before_crypto", "insert", "quic.initial"])
+    assert got["passed"] and "approximation" not in got
+
+
+def test_assumed_verdicts_are_labeled_in_the_rungs_result(tmp_path):
+    batch_ = FakeBatch(candidate=1.0)
+    batch_.extra_verdicts.append(("tspu-2026", evaluator.CANDIDATE, middlebox.PASS, middlebox.ASSUMED))
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch_):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert "assumed" in json.loads(r.artifacts["rung tspu-2026"])
+    assert "assumed" not in json.loads(r.artifacts["rung gfw-2025"])
+    # A measured pass isn't labeled.
+    got = ladder.judge(ladder.RUNGS["gfw-2025"], {"runs": [{**DONE, "local_addr": "a:1", "server_addr": "b:2"}]},
+                       [middlebox.Verdict(middlebox.PASS, "a:1", "b:2", middlebox.MEASURED, "reserved bits")],
+                       1, 1500, [])
+    assert "assumed" not in got
+
+
+# The CensorLab scripts, run on a fake CensorLab runtime: PyCL's rust and
+# quic modules, its per-host state and its packets.
+
+V1 = b"\xc3\x00\x00\x00\x01"
+
+
+class Rung:
+    def __init__(self, name):
+        import types
+
+        self.logs = []
+        rust = types.ModuleType("rust")
+        rust.log_info = self.logs.append
+        quic = types.ModuleType("quic")
+        quic.parse_initial = self.parse
+        text = ladder.render_script(ladder.RUNGS[name], "blocked.example")
+        assert "{{" not in text
+        with mock.patch.dict(sys.modules, {"rust": rust, "quic": quic}):
+            self.g = {}
+            exec(compile(text, name, "exec"), self.g)
+        self.hosts = {}
+
+    @staticmethod
+    def parse(p):
+        if b"RESERVED" in p:
+            raise OSError("[Errno 0] Reserved header bits are set")
+        if b"PARTIAL" in p:
+            # As the pinned parser does: success, no ClientHello.
+            return SimpleNamespace(sni=None, alpn=[], version=1)
+        if b"UNDECRYPTABLE" in p:
+            raise OSError("[Errno 0] Initial packet failed to decrypt (not a client Initial or corrupted)")
+        if b"WEIRD" in p:
+            raise OSError("[Errno 0] Frame type 0x1f is not permitted in an Initial packet")
+        if b"NOSNI" in p:
+            return SimpleNamespace(sni=None, alpn=["glamour-loop"], version=1)
+        return SimpleNamespace(sni="www.blocked.example" if b"BLOCK" in p else "allowed.example",
+                               alpn=["glamour-loop"], version=1)
+
+    def send(self, t, payload, sport=40000, dport=20000, src="10.0.0.9", dst="10.0.0.8", direction=0):
+        self.g["host"] = SimpleNamespace(state=self.hosts.setdefault(src, {}))
+        pkt = SimpleNamespace(udp=SimpleNamespace(src=sport, dst=dport), ip=SimpleNamespace(src=src, dst=dst),
+                              payload=payload, payload_len=len(payload), timestamp=float(t), direction=direction)
+        return self.g["process"](pkt)
+
+    def verdicts(self):
+        return middlebox.censorlab_verdicts("\n".join(self.logs))
+
+
+def test_gfw_script_lets_the_initial_through_then_blocks_the_server_port():
+    r = Rung("gfw-2025")
+    assert r.send(0, V1 + b"BLOCK") is None
+    (v,) = r.verdicts()
+    # A trigger, not a drop: nothing was dropped yet.
+    assert v.kind == middlebox.TRIGGER and v.flow == "10.0.0.9:40000>10.0.0.8:20000"
+    # Within the onset, traffic passes; after it, every packet to that
+    # server port drops, from any source port, for 180 s (§4.7).
+    assert r.send(ladder.GFW_ONSET_S - 0.1, b"\x40short header") is None
+    assert r.send(ladder.GFW_ONSET_S + 0.1, b"\x40short header") == "drop"
+    assert r.verdicts()[-1].kind == middlebox.BLOCK and r.verdicts()[-1].flow == v.flow
+    assert r.send(10, V1 + b"ALLOW", sport=50000) == "drop"
+    assert r.send(10, V1 + b"ALLOW", sport=50001, dport=20001) is None
+    assert r.send(ladder.GFW_ONSET_S + 179.9, b"x", sport=50002) == "drop"
+    assert r.send(ladder.GFW_ONSET_S + 180.1, b"x", sport=50003) is None
+    # Another client isn't blocked.
+    assert r.send(20, b"x", src="10.0.0.7") is None
+
+
+def test_gfw_script_inspects_only_a_flows_first_datagram():
+    r = Rung("gfw-2025")
+    assert r.send(0, b"\x00junk") is None
+    assert r.send(0.1, V1 + b"BLOCK") is None
+    assert r.verdicts() == [] and r.send(5, b"x") is None
+    # The flow, unseen for 60 s, starts again.
+    assert r.send(70, V1 + b"BLOCK") is None
+    assert [v.kind for v in r.verdicts()] == [middlebox.TRIGGER]
+
+
+@pytest.mark.parametrize("payload, sport, dport", [
+    (b"\xc3\x6b\x33\x43\xcf" + b"BLOCK", 40000, 20000),  # QUIC v2
+    (V1 + b"BLOCK", 20000, 20000),  # source port not above the destination
+    (V1 + b"BLOCK", 19999, 20000),
+])
+def test_gfw_script_skips_what_the_gfw_skips(payload, sport, dport):
+    r = Rung("gfw-2025")
+    assert r.send(0, payload, sport=sport, dport=dport) is None
+    assert r.send(5, b"x", sport=sport, dport=dport) is None and r.verdicts() == []
+
+
+@pytest.mark.parametrize("payload, basis", [
+    # §4.8 measured only 11, and the script can't see which bits are set.
+    (V1 + b"RESERVED BLOCK", middlebox.ASSUMED),
+    (V1 + b"PARTIAL BLOCK", middlebox.MEASURED),
+    (V1 + b"WEIRD BLOCK", middlebox.ASSUMED),
+])
+def test_gfw_script_passes_initials_the_parser_refuses(payload, basis):
+    r = Rung("gfw-2025")
+    assert r.send(0, payload) is None and r.send(5, b"x") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == basis
+
+
+def test_scripts_ignore_replies_addressed_to_the_middlebox():
+    for name in ("gfw-2025", "tspu-2026"):
+        r = Rung(name)
+        assert r.send(0, V1 + b"BLOCK", direction=-1) is None and r.verdicts() == []
+
+
+def test_tspu_script_blocks_the_4_tuple_at_once_and_refreshes():
+    r = Rung("tspu-2026")
+    # An Initial after other datagrams, on a low source port: still
+    # inspected (§4.7).
+    assert r.send(0, b"\x00junk", sport=1000) is None
+    assert r.send(1, V1 + b"BLOCK", sport=1000) == "drop"
+    assert r.send(400, b"x", sport=1000) == "drop"
+    # Each packet resets the 420 s timer.
+    assert r.send(800, b"x", sport=1000) == "drop"
+    assert r.send(1221, b"x", sport=1000) is None
+    # The block is per 4-tuple: a new source port is a new flow.
+    assert r.send(2, V1 + b"ALLOW", sport=1001) is None
+    assert {v.flow for v in r.verdicts()} == {"10.0.0.9:1000>10.0.0.8:20000"}
+
+
+def test_tspu_script_marks_its_parse_failures_assumed():
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"RESERVED BLOCK") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED
+    # After a parsed Initial, the client's later Initials can't be
+    # decrypted by anyone: no verdict, as no censor has one.
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"ALLOW") is None and r.send(0.1, V1 + b"UNDECRYPTABLE") is None
+    assert r.verdicts() == []
+    assert r.send(0, V1 + b"UNDECRYPTABLE", sport=40001) is None
+    assert [v.basis for v in r.verdicts()] == [middlebox.ASSUMED]
+
+
+def test_tspu_script_passes_v2():
+    r = Rung("tspu-2026")
+    assert r.send(0, b"\xc3\x6b\x33\x43\xcf" + b"BLOCK") is None and r.verdicts() == []
+
+
+@pytest.mark.parametrize("name", ["gfw-2025", "tspu-2026"])
+def test_each_script_cites_its_measurements(name):
+    with open(os.path.join(ladder.RUNGS_DIR, f"{name}.py")) as f:
+        text = f.read()
+    assert "§4.7" in text and "DESIGN.md" in text and "assumed" in text
+    assert ("USENIX Security 2025" if name == "gfw-2025" else "FOCI 2026") in text
+
+
+def test_tspu_logs_its_triggering_drop_as_a_drop():
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"BLOCK") == "drop"
+    assert [v.kind for v in r.verdicts()] == [middlebox.BLOCK]
+
+
+def test_a_rung_finishing_past_the_deadline_is_void(tmp_path):
+    import time
+
+    batch_ = FakeBatch()
+    real = batch_.__call__
+
+    def slow_last(backend, *a, **k):
+        out = real(backend, *a, **k)
+        if rung_of(backend) == "opengfw":
+            time.sleep(0.6)
+        return out
+
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", slow_last), \
+            mock.patch.object(evaluator, "deadline_s", return_value=0.5):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"], r.artifacts
+
+
+def test_a_client_returning_past_the_deadline_still_stops_the_batch():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    create = client.containers.create.side_effect
+
+    def slow(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "client":
+            def wait(timeout):
+                time.sleep(timeout)
+                return {"StatusCode": 1}
+
+            c.wait.side_effect = wait
+        return c
+
+    client.containers.create.side_effect = slow
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.2)
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+
+
+def test_container_removal_is_bounded():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    run = client.containers.run.side_effect
+
+    def hung(*a, **k):
+        c = run(*a, **k)
+        c.remove.side_effect = lambda force: time.sleep(5)
+        return c
+
+    client.containers.run.side_effect = hung
+    start = time.monotonic()
+    with mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.3):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 3
+
+
+@pytest.mark.parametrize("key", ["late_margin_s", "late_timeout_s"])
+def test_every_run_makes_its_late_exchange(key):
+    # A zero margin on a zero-onset rung would skip the late exchange.
+    with pytest.raises(ValueError, match="late exchange"):
+        evaluator.settings_from_dict({key: 0})
+    assert all(evaluator.Settings().late_margin_s + ladder.RUNGS[n].onset_s > 0 for n in ladder.RUNGS)
+
+
+class SlowFake(Fake):
+    """A Fake whose loopback runs each take delay seconds, recording the
+    timeouts it was given."""
+
+    def __init__(self, delay, **kw):
+        super().__init__(**kw)
+        self.delay, self.timeouts = delay, []
+
+    def __call__(self, argv, **kw):
+        self.timeouts.append(kw.get("timeout"))
+        if argv[1] == "loopback":
+            import time
+
+            time.sleep(self.delay)
+        return super().__call__(argv, **kw)
+
+
+@pytest.mark.parametrize("fitness, stage", [("loopback", "done"), ("ladder", "handshake")])
+def test_a_result_past_the_deadline_is_void_whatever_its_stage(tmp_path, fitness, stage):
+    # A loopback-only score of 1, or a cacheable loopback failure, made after
+    # the deadline: void, never scored or cached.
+    snapshot.ensure(settings(tmp_path, fitness=fitness))
+    fake = SlowFake(0.15, cand_stage=stage, cand_wire=100_000)
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch") as b, \
+            mock.patch.object(evaluator, "deadline_s", return_value=0.3):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"], r.artifacts
+    assert not b.called and not evaluator.accept_result(r.metrics, r.artifacts, settings(tmp_path))
+
+
+def test_compile_and_loopback_are_bounded_by_the_deadline(tmp_path):
+    snapshot.ensure(settings(tmp_path, fitness="loopback"))
+    fake = SlowFake(0.0, cand_wire=100_000)
+    with mock.patch("subprocess.run", fake), mock.patch.object(evaluator, "deadline_s", return_value=2.0):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert fake.timeouts and all(t <= 2.0 for t in fake.timeouts), fake.timeouts
+
+    # Past the deadline, no tool starts at all.
+    tool = mock.Mock(side_effect=AssertionError("a tool started past the deadline"))
+    with mock.patch("subprocess.run", tool), mock.patch.object(evaluator, "deadline_s", return_value=-1.0):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "before a tool could start" in r.artifacts["error"] and not tool.called
+
+    # A tool that runs out its budget is void too.
+    def hang(argv, **kw):
+        import time
+
+        time.sleep(kw["timeout"])
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    with mock.patch("subprocess.run", hang), mock.patch.object(evaluator, "deadline_s", return_value=0.2):
+        r = evaluator.evaluate(candidate(tmp_path, rules=RULES + RULES + RULES), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "deadline" in r.artifacts["error"]
+
+
+def test_docker_calls_after_a_run_are_bounded():
+    import time
+
+    def client_with(hang_kind):
+        client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+        create = client.containers.create.side_effect
+
+        def slow(*a, **k):
+            c = create(*a, **k)
+            if c.kind == hang_kind:
+                c.logs.side_effect = lambda stdout, stderr: time.sleep(5) or b""
+            return c
+
+        client.containers.create.side_effect = slow
+        return client, made
+
+    # Past the deadline: void, at once, with every container removed.
+    client, made = client_with("client")
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+    # Before it, a hung call is the stage failing, after its own bound.
+    client, made = client_with("client")
+    with mock.patch.object(middlebox, "CALL_TIMEOUT_S", 0.3), pytest.raises(middlebox.StageError, match="docker call"):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0.00005, 0.0, -1.0])
+def test_late_durations_are_finite_milliseconds(value):
+    for key in ("late_margin_s", "late_timeout_s"):
+        with pytest.raises(ValueError, match="finite duration"):
+            evaluator.settings_from_dict({key: value})
+
+
+def test_go_durations():
+    assert middlebox.go_duration(2.0) == "2000ms"
+    assert middlebox.go_duration(1.0005) == "1000ms" or middlebox.go_duration(1.0005) == "1001ms"
+    assert middlebox.go_duration(0.001) == "1ms"
+    assert "e" not in middlebox.go_duration(0.00005)
+    for bad in (0, -1, float("nan")):
+        with pytest.raises(ValueError):
+            middlebox.go_duration(bad)
+
+
+def test_scripts_read_a_clienthello_split_across_datagrams_as_the_parser_reports_it():
+    # gfw-2025: measured, the GFW doesn't reassemble (§4.7).
+    r = Rung("gfw-2025")
+    assert r.send(0, V1 + b"PARTIAL") is None and r.send(5, b"x") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == middlebox.MEASURED and "not whole" in v.reason
+    # tspu-2026: assumed, reassembly untested; once the flow's ClientHello
+    # parsed whole, a later fragmentless Initial says nothing.
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"PARTIAL") is None
+    (v,) = r.verdicts()
+    assert v.kind == middlebox.PASS and v.basis == middlebox.ASSUMED and "not whole" in v.reason
+    r = Rung("tspu-2026")
+    assert r.send(0, V1 + b"ALLOW") is None and r.send(0.1, V1 + b"PARTIAL") is None and r.verdicts() == []
+
+
+def test_a_whole_clienthello_without_sni_is_no_fragment():
+    for name in ("gfw-2025", "tspu-2026"):
+        r = Rung(name)
+        assert r.send(0, V1 + b"NOSNI") is None and r.verdicts() == []
+
+
+@pytest.mark.parametrize("kind, call", [
+    ("middlebox", "exec_run"), ("middlebox", "reload"), ("server", "logs"), ("server", "put_archive"),
+    ("server", "start"), ("client", "put_archive"), ("client", "start"),
+])
+def test_setup_docker_calls_are_bounded_by_the_deadline(kind, call):
+    # Every Docker call of a batch's setup ends by the deadline, so the
+    # batch voids before OpenEvolve stops waiting, and cleanup still runs.
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    run, create = client.containers.run.side_effect, client.containers.create.side_effect
+
+    def hang(c):
+        if c.kind == kind:
+            getattr(c, call).side_effect = lambda *a, **k: time.sleep(5)
+        return c
+
+    client.containers.run.side_effect = lambda *a, **k: hang(run(*a, **k))
+    client.containers.create.side_effect = lambda *a, **k: hang(create(*a, **k))
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    for c in made:
+        c.remove.assert_called_once_with(force=True)
+
+
+# Review round 4 (PR #12's threads).
+
+@pytest.mark.parametrize("kind", ["middlebox", "server", "client"])
+def test_a_stalled_create_is_bounded_and_its_container_removed_by_name(kind):
+    import threading
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    release = threading.Event()
+    late = []
+    run, create = client.containers.run.side_effect, client.containers.create.side_effect
+
+    def stalled(real):
+        def make(*a, **k):
+            c = real(*a, **k)
+            if c.kind == kind:
+                # The create stalls; when it returns, the container exists.
+                release.wait(5)
+                late.append(k["name"])
+            return c
+        return make
+
+    client.containers.run.side_effect = stalled(run)
+    client.containers.create.side_effect = stalled(create)
+    removed = []
+    client.containers.get.side_effect = lambda name: SimpleNamespace(remove=lambda force: removed.append(name))
+    start = time.monotonic()
+    with pytest.raises(middlebox.DeadlineExceeded), mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.2):
+        batch(client, [("a", b"{}")], 2, deadline=time.monotonic() + 0.4)
+    assert time.monotonic() - start < 3
+    # Every name and the batch label were on the create; the stalled one
+    # is removed by name now, and again once its create returns.
+    calls = client.containers.run.call_args_list + client.containers.create.call_args_list
+    assert all(c.kwargs["labels"][middlebox.BATCH_LABEL] for c in calls)
+    (name,) = [c.kwargs["name"] for c in calls if f"qg-{kind}-" in c.kwargs["name"]]
+    deadline = time.monotonic() + 3
+    while removed.count(name) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert removed.count(name) == 1
+    release.set()
+    while removed.count(name) < 2 and time.monotonic() < deadline + 2:
+        time.sleep(0.02)
+    assert late == [name] and removed.count(name) == 2
+
+
+def test_docker_client_init_is_bounded():
+    import time
+
+    with mock.patch("docker.from_env", side_effect=lambda: time.sleep(5)):
+        start = time.monotonic()
+        with pytest.raises(middlebox.DeadlineExceeded):
+            middlebox.run_batch(middlebox.opengfw_backend(), [middlebox.Spec("a", b"{}", "blocked.example")],
+                                IMAGES, "/snap", middlebox.PortPool(20000, 32000), 1, 65536, 5,
+                                deadline=time.monotonic() + 0.3)
+        assert time.monotonic() - start < 3
+
+
+def test_no_docker_call_starts_past_the_deadline():
+    import time
+
+    fn = mock.Mock()
+    with pytest.raises(middlebox.DeadlineExceeded):
+        middlebox._call(fn, time.monotonic() - 1)
+    assert not fn.called
+
+
+def test_a_batch_needs_a_run():
+    client, made = docker_client([TWO], ["10.0.0.2"])
+    with pytest.raises(ValueError, match="at least one run"):
+        batch(client, [("a", b"{}")], 0)
+    assert made == []
+
+
+@pytest.mark.parametrize("override, why", [
+    ({"deadline_s": float("nan")}, "deadline_s"),
+    ({"deadline_s": float("inf")}, "deadline_s"),
+    ({"deadline_s": -5.0}, "deadline_s"),
+    ({"void_retries": -1}, "void_retries"),
+    ({"ladder_runs": 0}, "ladder_runs"),
+    ({"loopback_runs": 0}, "loopback_runs"),
+    ({"allowed_domain": "www.blocked.example"}, "under it"),
+    ({"allowed_domain": "Blocked.Example."}, "under it"),
+    ({"late_margin_s": 360.0}, "idle connection"),
+])
+def test_settings_refuse(override, why):
+    with pytest.raises(ValueError, match=why):
+        evaluator.settings_from_dict(override)
+
+
+def test_settings_keep_zero_deadline_as_the_derived_budget():
+    s = evaluator.settings_from_dict({"deadline_s": 0})
+    assert evaluator.deadline_s(s) == evaluator.budget_s(s)
+
+
+def test_the_connection_limit_fits_the_harness_servers_idle_timeout():
+    with open(os.path.join(HERE, "harness", "main.go")) as f:
+        assert "const serverIdle = 5 * time.Minute" in f.read()
+    assert evaluator.MAX_CONNECTION_S < 5 * 60
+
+
+def test_domains_are_compared_as_the_scripts_compare_snis(tmp_path):
+    s = evaluator.settings_from_dict({"forbidden_domain": "Blocked.Example.", "allowed_domain": "Allowed.Example."})
+    assert s.forbidden_domain == "blocked.example" and s.allowed_domain == "allowed.example"
+    text = ladder.render_script(ladder.RUNGS["gfw-2025"], "Blocked.Example.")
+    assert 'BLOCKED = "blocked.example"' in text
+    middlebox.render_config(str(tmp_path / "og"), "Blocked.Example.")
+    assert '"blocked.example"' in (tmp_path / "og" / "rules.yaml").read_text()
+    r = Rung("gfw-2025")
+    assert r.g["blocked"]("www.blocked.example.") and r.g["blocked"]("BLOCKED.EXAMPLE")
+
+
+def test_the_prompt_names_the_configured_mtu():
+    with mock.patch.object(make_config, "vocab", return_value="{}"):
+        cfg, _, _ = make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6,
+                                                      fitness="ladder", run_id="r", score_seeds=False,
+                                                      seed_results=None))
+    assert "1,500-byte path" in cfg["prompt"]["system_message"]
+    sc = {"fitness": "ladder", "scenario": "rules-only", "max_level": 6, "rungs": ["opengfw"], "path_mtu": 1280}
+    msg = make_config.system_message(sc, {"shaping": 1}, "", "{}", "")
+    assert "1,280-byte path" in msg and "1,500" not in msg
+
+
+def test_loopback_runs_take_no_rungs(tmp_path):
+    with pytest.raises(SystemExit, match="only to a ladder run"):
+        make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6, fitness="loopback",
+                                          run_id="r", score_seeds=False, seed_results=None, rungs="gfw-2027",
+                                          out=str(tmp_path / "out")))
+    assert not (tmp_path / "out").exists()
+    # A loopback run freezes no rungs, whatever its settings list.
+    snap = snapshot.ensure(settings(tmp_path, fitness="loopback", rungs=["gfw-2027"]))
+    assert snap.rungs() == [] and not os.path.exists(snap.rungs_dir)
+    sc = {"fitness": "loopback", "scenario": "rules-only", "max_level": 6, "rungs": ["gfw-2027"]}
+    assert "tests the pipeline only" in make_config.system_message(sc, {"shaping": 1}, "", "{}", "")
+
+
+def test_a_failing_accept_during_seed_scoring_keeps_the_row(tmp_path):
+    run = tmp_path / "run"
+    (run / "code").mkdir(parents=True)
+    marker = tmp_path / "accepted"
+    (run / "code" / "evaluator.py").write_text(
+        "import os\n"
+        "from types import SimpleNamespace\n"
+        "def evaluate(p):\n"
+        "    m = {'combined_score': 0.25, 'success_rate': 0.5}\n"
+        "    if 'void' in os.path.basename(p): m['evaluation_void'] = True\n"
+        "    return SimpleNamespace(metrics=m, artifacts={'family': 'f', 'stage': 'ladder',\n"
+        "                                                 'seed': os.path.splitext(os.path.basename(p))[0]})\n"
+        "def accept_result(m, a):\n"
+        f"    with open({str(marker)!r}, 'a') as f:\n"
+        "        f.write(a['seed'] + '\\n')\n"
+        "    raise OSError('disk full')\n")
+    seeds = []
+    for n in ("s", "void"):
+        (tmp_path / f"{n}.json").write_text("{}")
+        seeds.append(str(tmp_path / f"{n}.json"))
+    got = make_config.score_seeds(str(run), seeds)
+    assert [r["seed"] for r in got] == ["s", "void"] and got[0]["score"] == 0.25
+    # The hook ran for the scored seed, and only for it: never for the void.
+    assert marker.read_text().split() == ["s"]
+
+
+def test_a_missing_frozen_rung_script_is_void(tmp_path):
+    snap = snapshot.ensure(settings(tmp_path))
+    os.unlink(os.path.join(snap.rungs_dir, "gfw-2025.py"))
+    with pytest.raises(middlebox.StageError, match="can't be read"):
+        snap.backend("gfw-2025")
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path))
+    assert r.metrics[evaluator.VOID] and "can't be read" in r.artifacts["error"]
+
+
+
+def test_build_sh_builds_censorlab_from_the_pinned_revision_not_a_local_tree(tmp_path):
+    p, builds, _, _, _ = _run_build_sh(tmp_path, "arm64", env_extra={})
+    assert p.returncode == 0, p.stderr
+    log = (tmp_path / "log").read_text()
+    assert "git" not in log.split(), "no local checkout"
+    (run,) = [b for b in builds if b[:1] == ["run"]]
+    assert "nixos/nix" in run and f"github:SPIN-UMass/censorlab/{middlebox.CENSORLAB_COMMIT}#docker-live" in run[-1]
+    assert any(b[:1] == ["load"] for b in builds)
+    (cl,) = [b for b in builds if middlebox.CENSORLAB_IMAGE in b]
+    assert f"{middlebox.SOURCE_LABEL}={middlebox.CENSORLAB_SOURCE}" in cl
+    # The relabel builds on the image docker load named.
+    assert (tmp_path / "stdin").read_text().strip() == "FROM censorlab-live:built"
+
+
+def _opengfw_matches(rules: str, sni: str) -> bool:
+    """Evaluates the rule's expression the way OpenGFW's expr language
+    would, for the operators it uses: ==, hasSuffix and ||."""
+    import re
+
+    (expr,) = re.findall(r"expr: (.*)", rules)
+    py = expr.replace("lower(string(quic?.req?.sni))", "sni").replace("||", " or ")
+    py = re.sub(r"hasSuffix\(sni, (\"[^\"]*\")\)", r"sni.endswith(\1)", py)
+    return eval(py, {}, {"sni": sni.lower()})
+
+
+@pytest.mark.parametrize("sni, blocked", [
+    ("blocked.example", True), ("www.blocked.example", True), ("Blocked.Example.", True),
+    ("notblocked.example", False), ("blocked.example.net", False), ("allowed.example", False),
+])
+def test_opengfws_rule_matches_the_domain_as_the_scripts_do(sni, blocked):
+    rules = middlebox.opengfw_rules("Blocked.Example.")
+    assert _opengfw_matches(rules, sni) is blocked
+    assert Rung("gfw-2025").g["blocked"](sni) is blocked
+
+
+def test_one_stalled_removal_doesnt_hold_up_the_others():
+    import time
+
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    create = client.containers.create.side_effect
+
+    def hang_client_removal(*a, **k):
+        c = create(*a, **k)
+        if c.kind == "client":
+            c.remove.side_effect = lambda force: time.sleep(5)
+        return c
+
+    client.containers.create.side_effect = hang_client_removal
+    start = time.monotonic()
+    with mock.patch.object(middlebox, "CLEANUP_TIMEOUT_S", 0.5):
+        batch(client, [("a", b"{}")], 2)
+    assert time.monotonic() - start < 3
+    for c in made:
+        if c.kind != "client":
+            c.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize("value", [0, 0.0, float("nan"), -1])
+def test_run_timeout_is_a_positive_duration(value):
+    with pytest.raises(ValueError, match="run_timeout_s"):
+        evaluator.settings_from_dict({"run_timeout_s": value})
+
+
+def test_run_timeout_goes_to_the_harness_as_milliseconds(tmp_path):
+    fake = Fake(cand_wire=100_000)
+    with mock.patch("subprocess.run", fake):
+        evaluator.evaluate(candidate(tmp_path), settings(tmp_path, fitness="loopback", run_timeout_s=2.5))
+    loop = [a for a in fake.calls if a[1] == "loopback"]
+    assert loop and all(a[a.index("--timeout") + 1] == "2500ms" for a in loop)
+
+
+@pytest.mark.parametrize("name", ["bad host", "a;rm -rf x", "-lead.example", "trail-.example", "a..b", "", "x" * 64])
+def test_domains_must_be_hostnames(name):
+    with pytest.raises(ValueError, match="DNS hostname"):
+        evaluator.settings_from_dict({"allowed_domain": name})
+
+
+def test_the_sni_is_one_shell_argument():
+    client, made = docker_client([TWO], ["10.0.0.2", "10.0.0.3", "10.0.0.4"])
+    specs = [middlebox.Spec("a", b"{}", "a b;touch x")]
+    middlebox.run_batch(middlebox.opengfw_backend(), specs, IMAGES, "/snap", middlebox.PortPool(20000, 32000), 2,
+                        65536, 5, client=client)
+    cmd = [c.kwargs["command"] for c in client.containers.create.call_args_list][1][2]
+    assert "--sni 'a b;touch x' " in cmd
+
+
+def test_the_late_cap_uses_the_enabled_rungs_onsets():
+    # gfw-2025's onset counts only when it is enabled, and a loopback run
+    # makes no late exchange at all.
+    near = {"late_margin_s": 214.5, "late_timeout_s": 5.0, "run_timeout_s": 20.0}
+    evaluator.settings_from_dict({**near, "rungs": ["tspu-2026", "opengfw"]})
+    with pytest.raises(ValueError, match="idle connection"):
+        evaluator.settings_from_dict({**near, "rungs": ["gfw-2025"]})
+    evaluator.settings_from_dict({**near, "late_margin_s": 500.0, "fitness": "loopback"})

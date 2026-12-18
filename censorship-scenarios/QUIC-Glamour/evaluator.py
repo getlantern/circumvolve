@@ -1,4 +1,5 @@
-"""The QUIC-Glamour evaluator: scores a glamour spec (glamour DESIGN.md §19.3).
+"""The QUIC-Glamour evaluator: scores a glamour spec (glamour DESIGN.md §19.3,
+§19.9).
 
 The stages run inside one evaluate() call, cheapest first, and not as
 OpenEvolve's cascade: the cascade keeps an earlier stage's score as the
@@ -7,12 +8,12 @@ loopback could rank as an elite. Here the fitness is zero unless the last
 stage scored it.
 
 Every evaluation runs from its run's snapshot (snapshot.py): the glamour
-CLI, glamour-loop, the scenario base, the positive control, OpenGFW's
-config and the docker image IDs, frozen when the run starts, with the run's
-settings. make_config.py creates the run, with frozen copies of this code
-and the seeds; OpenEvolve loads the copy, which finds its run from its own
-place in it, or from QUIC_GLAMOUR_RUN. Nothing in the checkout or on the
-docker host changes under a run.
+CLI, glamour-loop, the scenario base, the ladder's enabled rungs with their
+frozen scripts and configs, and the docker image IDs, frozen when the run
+starts, with the run's settings. make_config.py creates the run, with
+frozen copies of this code and the seeds; OpenEvolve loads the copy, which
+finds its run from its own place in it, or from QUIC_GLAMOUR_RUN. Nothing in
+the checkout or on the docker host changes under a run.
 
 1. Parse and base check: strip the EVOLVE-BLOCK lines, parse the JSON
    (a repeated key is an error), and refuse a candidate whose sections
@@ -22,22 +23,28 @@ docker host changes under a run.
    is returned as an artifact; each note or warning counts against the
    score.
 3. Cache: the run's result for the same content (the hash without the
-   name) and fitness mode is reused; a new run scores it again.
+   name) and fitness mode is reused. The evaluation only reads the cache:
+   OpenEvolve's fork writes it, through accept_result, once it accepts a
+   result that didn't time out (§19.9, "Voids and deadlines").
 4. Loopback: glamour-loop's in-process transfer, a full handshake and the
    transfer echoed byte for byte, run several times; every run must pass.
-   Its wire bytes against the empty spec's give the overhead penalty. It
-   needs no docker.
-5. OpenGFW: the offline fitness for G4a's separate, non-deployable archive,
-   the success rate of k transfers through OpenGFW in docker. Two controls
-   run first through the same middlebox (§19.4): the empty spec, which the
-   censor must cut in every run, and a known-good framing spec, which must
-   pass every run. Either going the wrong way voids the batch. With fitness
-   "loopback" this stage is skipped and a passing loopback scores 1: for
-   testing the pipeline only, never a search.
+   Its wire bytes against the empty spec's give the overhead penalty. A
+   datagram larger than the path MTU allows fails every rung (§19.9, "No
+   IP fragments"). It needs no docker.
+5. The censor ladder (ladder.py): the candidate's runs through each
+   enabled rung, each rung its own middlebox batch with its own controls.
+   The fitness is the mean success rate over the rungs; a candidate passes
+   a rung with at least half its runs. A rung whose controls go the wrong
+   way is void, and its batch runs again, up to void_retries times; a rung
+   still void voids the candidate. With fitness "loopback" this stage is
+   skipped and a passing loopback scores 1: for testing the pipeline only,
+   never a search.
 
-A failure of the evaluation itself (a tool that won't run, a harness stage
-before the candidate's traffic, docker) is void: zero, never cached. Every
-result, failures included, carries an explicit combined_score.
+A void result (an evaluation that couldn't run: a tool that won't start,
+docker, a harness stage before the candidate's traffic, a rung still void,
+the scenario's own deadline) scores zero and carries VOID, which OpenEvolve's
+fork reads to keep it out of the database and the cache. Every result
+carries an explicit combined_score.
 """
 
 import json
@@ -46,7 +53,10 @@ import os
 import statistics
 import subprocess
 import sys
+import math
+import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -57,7 +67,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import glamour_spec as gs  # noqa: E402
-import opengfw  # noqa: E402
+import ladder  # noqa: E402
+import middlebox  # noqa: E402
 import snapshot  # noqa: E402
 from families import family_name, family_of  # noqa: E402
 
@@ -74,7 +85,11 @@ except ImportError:  # running without OpenEvolve on the path
 logger = logging.getLogger(__name__)
 
 EMPTY_SPEC = b'{"shaping":1}'
-NEGATIVE, POSITIVE, CANDIDATE = "negative control", "positive control", "candidate"
+NEGATIVE, POSITIVE, CANDIDATE = ladder.NEGATIVE, ladder.POSITIVE, ladder.CANDIDATE
+
+# The metric marking a void result: OpenEvolve's fork keeps such a result
+# out of its database and never caches it (its metrics_utils.EVALUATION_VOID).
+VOID = "evaluation_void"
 
 # Whose failure each glamour-loop stage is (harness/main.go). The harness
 # and host fail at args, compile (the spec already passed glamour check),
@@ -84,12 +99,15 @@ NEGATIVE, POSITIVE, CANDIDATE = "negative control", "positive control", "candida
 INFRA, SPEC = "infra", "spec"
 STAGES = {
     "args": INFRA, "compile": INFRA, "listen": INFRA, "dial": INFRA,
-    "serve": SPEC, "handshake": SPEC, "transfer": SPEC, "done": SPEC,
+    "serve": SPEC, "handshake": SPEC, "transfer": SPEC, "late": SPEC, "done": SPEC,
 }
 
 
 def infra_stage(run: dict) -> bool:
     return STAGES.get(run.get("stage"), INFRA) == INFRA
+
+
+FITNESSES = ("ladder", "loopback")
 
 
 @dataclass
@@ -99,20 +117,70 @@ class Settings:
     max_level: int = 6
     run_id: str = "dev"
     run_dir: str = ""
-    vantage: str = "docker-opengfw"
-    fitness: str = "opengfw"
+    vantage: str = "docker-ladder"
+    fitness: str = "ladder"
     forbidden_domain: str = "blocked.example"
+    # The allowed control's SNI: on no rung's list.
+    allowed_domain: str = "allowed.example"
     glamour_bin: str = "bin/glamour"
     harness_bin: str = "bin/glamour-loop"
     transfer_bytes: int = 64 * 1024
     loopback_runs: int = 3
-    opengfw_runs: int = 3
-    run_timeout_s: int = 20
-    positive_control: str = "seeds/framing-salamander-compat/00-builtin-salamander-compat.json"
+    # k: the runs per spec in each rung's batch.
+    ladder_runs: int = 3
+    run_timeout_s: float = 20.0
+    # The ladder's rungs, fixed for the run when it starts (§19.9).
+    rungs: list = field(default_factory=lambda: ["gfw-2025", "tspu-2026", "opengfw"])
+    # Server ports, one per run, below the client's source ports.
+    port_low: int = 20000
+    port_high: int = 32000
+    # The late exchange waits each rung's onset plus this, then has
+    # late_timeout_s to complete.
+    late_margin_s: float = 1.0
+    late_timeout_s: float = 5.0
+    path_mtu: int = 1500
+    # How many times a void rung's batch runs again.
+    void_retries: int = 2
+    # The scenario's own deadline for one evaluation; 0 means budget_s().
+    # OpenEvolve's evaluator timeout must exceed it (make_config.py).
+    deadline_s: float = 0.0
     weights: gs.Weights = field(default_factory=gs.Weights)
 
     def path(self, p: str) -> str:
         return p if os.path.isabs(p) else os.path.join(HERE, p)
+
+
+# The shortest late margin or timeout: the harness takes milliseconds.
+MIN_DURATION_S = 0.001
+# glamour-loop's server drops a connection idle for 5 minutes (serverIdle
+# in harness/main.go); a run, its late wait included, ends well before.
+MAX_CONNECTION_S = 240
+
+# Container start, the middlebox's readiness and a server's, per batch.
+BATCH_OVERHEAD_S = 45
+# Margin on the whole budget.
+BUDGET_MARGIN_S = 60
+
+
+def batch_s(s: Settings, rung: ladder.Rung) -> float:
+    """The longest one rung's batch can take: three specs, k runs each, each
+    run its timeout, its late exchange's wait and timeout, and the client's
+    slack."""
+    per_run = s.run_timeout_s + rung.onset_s + s.late_margin_s + s.late_timeout_s + 5
+    return BATCH_OVERHEAD_S + 3 * s.ladder_runs * per_run
+
+
+def budget_s(s: Settings) -> float:
+    """How long one evaluation may take at most: the loopback runs, and
+    every enabled rung's batch with all its retries, with a margin."""
+    total = s.loopback_runs * (s.run_timeout_s + 15) + BUDGET_MARGIN_S
+    if s.fitness == "ladder":
+        total += sum((s.void_retries + 1) * batch_s(s, ladder.RUNGS[n]) for n in s.rungs)
+    return float(total)
+
+
+def deadline_s(s: Settings) -> float:
+    return s.deadline_s or budget_s(s)
 
 
 def config_path() -> str:
@@ -132,7 +200,56 @@ def settings_from_dict(sc: dict) -> Settings:
             setattr(s, k, type(getattr(s, k))(v))
     if s.transfer_bytes < 50_000 or s.transfer_bytes > 100_000:
         raise ValueError("transfer_bytes must be 50–100 KB (§17.7)")
+    if s.fitness not in FITNESSES:
+        raise ValueError(f"fitness must be one of {FITNESSES}, not {s.fitness!r}")
+    for k in ("ladder_runs", "loopback_runs"):
+        if getattr(s, k) < 1:
+            raise ValueError(f"{k} must be at least 1")
+    if s.void_retries < 0:
+        raise ValueError("void_retries must be 0 or more")
+    # 0 means the budget derived from the ladder's size.
+    if not (math.isfinite(s.deadline_s) and s.deadline_s >= 0):
+        raise ValueError("deadline_s must be a finite number of seconds, or 0 for the derived budget")
+    s.forbidden_domain, s.allowed_domain = normal_domain(s.forbidden_domain), normal_domain(s.allowed_domain)
+    if s.fitness == "ladder":
+        ladder.check_rungs(s.rungs)
+        middlebox.PortPool(s.port_low, s.port_high)
+        need = len(s.rungs) * (s.void_retries + 1) * 3 * s.ladder_runs
+        if s.port_high - s.port_low < need:
+            raise ValueError(f"the port pool [{s.port_low}, {s.port_high}) is smaller than the {need} runs "
+                             "an evaluation can make")
+    for k in ("late_margin_s", "late_timeout_s", "run_timeout_s"):
+        v = getattr(s, k)
+        # A zero-onset rung would make no late exchange at all, and the
+        # harness's durations are whole milliseconds.
+        if not (math.isfinite(v) and v >= MIN_DURATION_S):
+            raise ValueError(f"{k} must be a finite duration of at least {MIN_DURATION_S * 1000:.0f} ms: "
+                             "every run makes its late exchange")
+    for k in ("forbidden_domain", "allowed_domain"):
+        if not HOSTNAME.match(getattr(s, k)) or len(getattr(s, k)) > 253:
+            raise ValueError(f"{k} must be a DNS hostname, not {getattr(s, k)!r}")
+    # Only a ladder run makes late exchanges, after its enabled rungs'
+    # onsets.
+    onset = max((ladder.RUNGS[n].onset_s for n in s.rungs), default=0.0) if s.fitness == "ladder" else 0.0
+    longest = onset + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
+    if s.fitness == "ladder" and longest >= MAX_CONNECTION_S:
+        raise ValueError(f"a run's transfer, late wait and late exchange ({longest:.0f}s) must end within "
+                         f"{MAX_CONNECTION_S}s, before glamour-loop's server drops an idle connection")
+    if s.allowed_domain == s.forbidden_domain or s.allowed_domain.endswith("." + s.forbidden_domain):
+        raise ValueError("the allowed control's domain must not be the blocked one or under it, "
+                         "or every rung would block it")
     return s
+
+
+# A hostname: dot-separated labels of letters, digits and inner hyphens,
+# each 1 to 63 long, lowercase once normalized.
+HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+def normal_domain(name: str) -> str:
+    """A domain as the rung scripts compare SNIs: lowercase, no trailing
+    dot."""
+    return name.strip().lower().rstrip(".")
 
 
 def load_settings(path: Optional[str] = None) -> Settings:
@@ -153,21 +270,41 @@ class InfraError(Exception):
     again."""
 
 
-def compile_spec(snap: snapshot.Snapshot, spec_path: str) -> gs.CompileResult:
+def _within(seconds: float, deadline: Optional[float]) -> float:
+    """seconds, cut to what is left before deadline (a time.monotonic()
+    value). Raises DeadlineExceeded when nothing is left, so no tool starts
+    with no budget."""
+    if deadline is None:
+        return seconds
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise middlebox.DeadlineExceeded("the scenario's deadline passed before a tool could start")
+    return min(seconds, left)
+
+
+def _timed_out(what: str, e: Exception, deadline: Optional[float]) -> Exception:
+    if deadline is not None and time.monotonic() >= deadline:
+        return middlebox.DeadlineExceeded(f"the scenario's deadline passed during {what}")
+    return InfraError(f"{what}: {e}")
+
+
+def compile_spec(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] = None) -> gs.CompileResult:
     s = snap.settings
     try:
         p = subprocess.run(
             [snap.glamour, "check", "--max-level", str(s.max_level), "--json", spec_path],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=_within(60, deadline),
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        raise _timed_out("glamour check", e, deadline) from e
+    except OSError as e:
         raise InfraError(f"running glamour check: {e}") from e
     if p.returncode not in (0, 1) or len([l for l in p.stdout.splitlines() if l.strip()]) != 1:
         raise InfraError(f"glamour check exited {p.returncode} without one result: {p.stderr.strip()[-500:]}")
     return gs.parse_check(p.stdout, p.returncode, p.stderr)
 
 
-def loopback(snap: snapshot.Snapshot, spec_path: str) -> list:
+def loopback(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] = None) -> list:
     """Runs glamour-loop's loopback transfer loopback_runs times. A run that
     reports a stage the spec reaches, passed or not, is the candidate's;
     any other outcome raises InfraError."""
@@ -177,10 +314,12 @@ def loopback(snap: snapshot.Snapshot, spec_path: str) -> list:
         try:
             p = subprocess.run(
                 [snap.harness, "loopback", "--spec", spec_path, "--sni", s.forbidden_domain,
-                 "--bytes", str(s.transfer_bytes), "--timeout", f"{s.run_timeout_s}s"],
-                capture_output=True, text=True, timeout=s.run_timeout_s + 15,
+                 "--bytes", str(s.transfer_bytes), "--timeout", middlebox.go_duration(s.run_timeout_s)],
+                capture_output=True, text=True, timeout=_within(s.run_timeout_s + 15, deadline),
             )
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired as e:
+            raise _timed_out("glamour-loop", e, deadline) from e
+        except OSError as e:
             raise InfraError(f"glamour-loop: {e}") from e
         got = gs.parse_runs(p.stdout)
         if len(got) != 1 or p.returncode not in (0, 1):
@@ -210,12 +349,12 @@ def _with_spec(data: bytes, fn):
         os.unlink(path)
 
 
-def baseline_wire(snap: snapshot.Snapshot) -> float:
+def baseline_wire(snap: snapshot.Snapshot, deadline: Optional[float] = None) -> float:
     """The empty spec's median loopback wire bytes: measured once per run,
     under its lock, and stored in its snapshot."""
 
     def measure():
-        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p))
+        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline))
         if not passed(runs):
             raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
         return {"wire_bytes": median_wire(runs), "runs": runs}
@@ -238,93 +377,115 @@ def launch_run() -> str:
     raise snapshot.NoRun(f"no run: set {RUN_ENV}, or run the evaluator a run's code/ holds (make_config.py)")
 
 
-def censored(run: dict) -> bool:
-    """A run the censor cut: the client sent its Initials and the handshake
-    timed out with nothing back. A run that failed any other way (no
-    datagram sent, an ICMP error, a container fault) says the path is
-    broken, not that the censor acted."""
-    err = run.get("error") or ""
-    return (
-        run.get("stage") == "handshake"
-        and run.get("wire_bytes_out", 0) > 0
-        and run.get("wire_bytes_in", 0) == 0
-        and ("timeout" in err or "deadline exceeded" in err)
-    )
+class Void(Exception):
+    """The candidate can't be scored: a rung stayed void, or the scenario's
+    deadline passed."""
 
 
-def control_void(label: str, result: dict, k: int) -> Optional[str]:
-    """Why a control voids its batch (§19.4), or None when it went the right
-    way: the empty spec must be cut by the censor in every run, and the
-    known-good spec must pass every run, which also proves the path to the
-    server works."""
-    runs = result["runs"]
-    if label == NEGATIVE and (len(runs) != k or not all(censored(r) for r in runs)):
-        return f"the empty spec wasn't cut by the censor in every run ({_summary(runs) or 'no runs'}); not scored"
-    if label == POSITIVE and result["success_rate"] < 1:
-        return f"the known-good spec failed on this path ({_summary(runs) or 'no runs'}); not scored"
-    return None
-
-
-def opengfw_batch(snap: snapshot.Snapshot, data: bytes) -> dict:
-    """The controls and the candidate through one middlebox, controls first;
-    a control going the wrong way, or any run failing at a harness stage,
-    stops the batch."""
+def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports: middlebox.PortPool,
+               deadline: float) -> dict:
+    """One batch of a rung: the controls, then the candidate, through the
+    rung's middlebox. Returns the candidate's judged result, or
+    {"void": why} when a control went the wrong way; raises InfraError when
+    a run failed at a harness stage, and middlebox.StageError when docker
+    did."""
     s = snap.settings
-    try:
-        images = snap.images()
-    except opengfw.StageError as e:
-        raise InfraError(str(e)) from e
+    rung = ladder.RUNGS[name]
+    backend, config_dir = snap.backend(name)
     voids, infra = [], []
 
-    def proceed(label, result):
+    def proceed(label, result, verdicts):
         bad = [r for r in result["runs"] if infra_stage(r)]
         if bad:
-            infra.append(f"{label}: glamour-loop failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
+            infra.append(f"{name}, {label}: glamour-loop failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
             return False
-        why = control_void(label, result, s.opengfw_runs)
+        why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu)
         if why:
-            voids.append(why)
+            voids.append(f"{name}: {why}")
         return why is None
 
-    out = opengfw.run_batch(
-        [(NEGATIVE, EMPTY_SPEC), (POSITIVE, snap.positive), (CANDIDATE, data)],
-        images, snap.opengfw_config, s.forbidden_domain, s.opengfw_runs, s.transfer_bytes, s.run_timeout_s,
-        proceed=proceed,
+    batch = middlebox.run_batch(
+        backend,
+        [middlebox.Spec(NEGATIVE, EMPTY_SPEC, s.forbidden_domain),
+         middlebox.Spec(POSITIVE, EMPTY_SPEC, s.allowed_domain),
+         middlebox.Spec(CANDIDATE, data, s.forbidden_domain)],
+        snap.images(), config_dir, ports, s.ladder_runs, s.transfer_bytes, s.run_timeout_s,
+        late_after_s=rung.onset_s + s.late_margin_s, late_timeout_s=s.late_timeout_s,
+        proceed=proceed, deadline=deadline,
     )
     if infra:
         raise InfraError(infra[0])
-    if not voids and CANDIDATE not in out:
-        voids.append("the batch stopped before the candidate ran; not scored")
-    return {"void": voids[0] if voids else None, "results": out}
+    if voids:
+        return {"void": voids[0]}
+    if CANDIDATE not in batch.results:
+        return {"void": f"{name}: the batch stopped before the candidate ran"}
+    return ladder.judge(rung, batch.results[CANDIDATE], batch.verdicts, s.ladder_runs, s.path_mtu, uses)
+
+
+def run_rung(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports: middlebox.PortPool,
+             deadline: float) -> dict:
+    """The rung's result, its batch run again while void, up to
+    void_retries more times. Raises Void when it is still void, or when the
+    deadline passes."""
+    whys = []
+    for _ in range(snap.settings.void_retries + 1):
+        if time.monotonic() >= deadline:
+            raise Void(f"the scenario's deadline passed during rung {name}")
+        try:
+            r = rung_batch(snap, name, data, uses, ports, deadline)
+        except middlebox.DeadlineExceeded as e:
+            raise Void(f"rung {name}: {e}") from e
+        except (InfraError, middlebox.StageError) as e:
+            whys.append(str(e))
+            continue
+        if r.get("void"):
+            whys.append(r["void"])
+            continue
+        return r
+    raise Void(f"rung {name} stayed void after {len(whys)} batches: " + " | ".join(whys))
+
+
+def _metrics(rate: float, fam: int, rung: int = 0, **more) -> dict:
+    return {"combined_score": 0.0, "success_rate": rate, "family": float(fam), "ladder_rung": float(rung),
+            "loopback_ok": 0.0, **more}
 
 
 def _zero(stage: str, error: str, family_index: int = 0, **artifacts) -> EvaluationResult:
-    return EvaluationResult(
-        metrics={"combined_score": 0.0, "success_rate": 0.0, "family": float(family_index), "loopback_ok": 0.0},
-        artifacts={"stage": stage, "error": error, **artifacts},
-    )
+    return EvaluationResult(metrics=_metrics(0.0, family_index), artifacts={"stage": stage, "error": error, **artifacts})
 
 
-def _summary(runs: list) -> str:
-    return "; ".join(
-        f"{r.get('stage')}{'' if r.get('byte_exact') else ' (not byte-exact)'}"
-        f"{', ' + r['error'] if r.get('error') else ''}, {r.get('wire_bytes', 0)} wire bytes"
-        for r in runs
-    )
+def _void(error: str, family_index: int = 0, **artifacts) -> EvaluationResult:
+    r = _zero("void", f"the evaluation couldn't run, so it isn't scored or cached: {error}", family_index, **artifacts)
+    r.metrics[VOID] = True
+    return r
+
+
+_summary = ladder.summary
 
 
 def evaluate(program_path: str, settings: Optional[Settings] = None) -> EvaluationResult:
     try:
         return _evaluate(program_path, settings)
-    except (InfraError, opengfw.StageError, snapshot.NoRun) as e:
-        return _zero("void", f"the evaluation couldn't run, so it isn't scored or cached: {e}")
+    except (InfraError, middlebox.StageError, middlebox.DeadlineExceeded, Void, snapshot.NoRun) as e:
+        return _void(str(e))
     except Exception as e:
         logger.exception("evaluating %s", program_path)
         return _zero("error", f"the evaluator failed: {e!r}")
 
 
 def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResult:
+    started = time.monotonic()
     snap = snapshot.ensure(settings) if settings is not None else snapshot.open_run(launch_run())
+    deadline = started + deadline_s(snap.settings)
+    r = _evaluate_program(snap, program_path, deadline)
+    # Whatever stage it came from, a result made past the scenario's
+    # deadline is void: OpenEvolve may have stopped waiting for it.
+    if time.monotonic() >= deadline:
+        raise Void(f"the scenario's deadline passed (a {r.artifacts.get('stage')} result came too late)")
+    return r
+
+
+def _evaluate_program(snap: snapshot.Snapshot, program_path: str, deadline: float) -> EvaluationResult:
     with open(program_path, encoding="utf-8") as f:
         text = f.read()
     try:
@@ -336,12 +497,12 @@ def _evaluate(program_path: str, settings: Optional[Settings]) -> EvaluationResu
         return _zero("base", why)
 
     data = gs.strip_markers(text).encode()
-    return _with_spec(data, lambda path: _evaluate_spec(snap, path, data))
+    return _with_spec(data, lambda path: _evaluate_spec(snap, path, data, deadline))
 
 
-def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes) -> EvaluationResult:
+def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: float) -> EvaluationResult:
     s = snap.settings
-    cr = compile_spec(snap, path)
+    cr = compile_spec(snap, path, deadline)
     if not cr.ok:
         return _zero("compile", cr.error, max_level=s.max_level)
     fam, unknown = family_of(cr.uses)
@@ -357,42 +518,80 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes) -> Evaluatio
     if unknown:
         info["unknown_vocab_entries"] = ", ".join(unknown)
 
-    cache = snap.cache()
-    key = gs.cache_key(cr.content_hash, s.fitness)
-    hit = cache.get(key)
+    hit = snap.cache().get(gs.cache_key(cr.content_hash, s.fitness))
     if hit:
         return EvaluationResult(metrics=hit["metrics"], artifacts={**hit["artifacts"], "cached": snap.run_dir})
 
-    runs = loopback(snap, path)
+    runs = loopback(snap, path, deadline)
     if not passed(runs):
-        r = _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam, loopback=_summary(runs), **info)
-        cache.put(key, {"metrics": r.metrics, "artifacts": r.artifacts})
-        return r
-    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap))
+        return _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam,
+                     loopback=_summary(runs), **info)
+    big = max(r.get("max_datagram", 0) for r in runs)
+    if big > s.path_mtu - ladder.UDP_IP_HEADERS:
+        return _zero("mtu", f"a {big}-byte datagram exceeds the {s.path_mtu}-byte path MTU, which fails every rung: "
+                            "no deployment can count on IP fragments getting through", fam,
+                     loopback=_summary(runs), **info)
+    ratio = gs.overhead_ratio(median_wire(runs), baseline_wire(snap, deadline))
 
+    rung_feature, extra, rates = 0, {}, {}
     if s.fitness == "loopback":
-        rate, stage, extra = 1.0, "loopback", {"fitness": "loopback only: no censor, for testing the pipeline"}
+        rate, stage = 1.0, "loopback"
+        extra = {"fitness": "loopback only: no censor, for testing the pipeline"}
     else:
-        batch = opengfw_batch(snap, data)
-        if batch["void"]:
-            return _zero("void", batch["void"], fam, **info)
-        og = batch["results"][CANDIDATE]
-        rate, stage = og["success_rate"], "opengfw"
-        extra = {"opengfw": _summary(og["runs"]) or "no runs reported", "fitness": "OpenGFW in docker: offline, not deployable"}
+        ports = middlebox.PortPool(s.port_low, s.port_high)
+        results = {}
+        try:
+            for name in snap.rungs():
+                results[name] = run_rung(snap, name, data, cr.uses, ports, deadline)
+        except Void as e:
+            return _void(str(e), fam, **info)
+        big = [r["oversized"] for r in results.values() if r.get("oversized")]
+        if big:
+            return _zero("mtu", big[0] + ", which fails every rung", fam, loopback=_summary(runs), **info)
+        rates = {f"rate_{n.replace('-', '_')}": r["success_rate"] for n, r in results.items()}
+        rate = sum(r["success_rate"] for r in results.values()) / len(results)
+        rung_feature = ladder.highest_passed(results)
+        stage = "ladder"
+        extra = {f"rung {n}": json.dumps(r, sort_keys=True) for n, r in results.items()}
+        extra["fitness"] = ("the mean success rate over the censor ladder's rungs in docker: offline, "
+                            "not deployable")
 
     combined = gs.score(rate, len(notes), ratio, s.weights)
-    metrics = {
+    metrics = _metrics(rate, fam, rung_feature, **rates)
+    metrics.update({
         "combined_score": combined,
-        "success_rate": rate,
-        "family": float(fam),
         "loopback_ok": 1.0,
         "overhead_ratio": ratio,
         "level": float(cr.level),
         "compile_notes": float(len(notes)),
-    }
+    })
     artifacts = {"stage": stage, "loopback": _summary(runs), **info, **extra}
-    cache.put(key, {"metrics": metrics, "artifacts": artifacts})
     return EvaluationResult(metrics=metrics, artifacts=artifacts)
+
+
+# The stages whose result is the candidate's own, and is cached once
+# accepted: a compile error is cheap to find again.
+CACHED_STAGES = ("loopback", "mtu", "ladder")
+
+
+def accept_result(metrics: dict, artifacts: dict, settings: Optional[Settings] = None) -> bool:
+    """Writes an accepted result to its run's cache, from the result as
+    OpenEvolve received it. OpenEvolve's fork calls it only for a result
+    that didn't time out and that it added to its database; a void, failed
+    or timed-out result, or one served from the cache, is never written.
+    Nor is one OpenEvolve mixed LLM feedback into (llm_* metrics): its
+    combined_score is no longer this evaluator's, and a cache hit would get
+    the feedback mixed in a second time. Returns whether it wrote."""
+    if metrics.get(VOID) is True or metrics.get("timeout") is True or metrics.get("evaluation_failed") is True:
+        return False
+    if any(k.startswith("llm_") for k in metrics):
+        return False
+    if artifacts.get("stage") not in CACHED_STAGES or "cached" in artifacts or not artifacts.get("content_hash"):
+        return False
+    snap = snapshot.ensure(settings) if settings is not None else snapshot.open_run(launch_run())
+    key = gs.cache_key(artifacts["content_hash"], snap.settings.fitness)
+    snap.cache().put(key, {"metrics": dict(metrics), "artifacts": dict(artifacts)})
+    return True
 
 
 if __name__ == "__main__":

@@ -16,7 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
-from openevolve.utils.metrics_utils import evaluation_failed, safe_numeric_average
+from openevolve.utils.metrics_utils import (
+    evaluation_failed,
+    kept_out_of_database,
+    safe_numeric_average,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -299,12 +303,18 @@ class ProcessParallelController:
         database: ProgramDatabase,
         evolution_tracer=None,
         file_suffix: str = ".py",
+        accept_result=None,
     ):
         self.config = config
         self.evaluation_file = evaluation_file
         self.database = database
         self.evolution_tracer = evolution_tracer
         self.file_suffix = file_suffix
+        # Called with (metrics, artifacts) for each result added to the
+        # database (Evaluator.accept_result), in this process, after it is
+        # added: a result that arrives after its future timed out is never
+        # added, so never accepted.
+        self.accept_result = accept_result
 
         self.executor: Optional[ProcessPoolExecutor] = None
         self.shutdown_event = mp.Event()
@@ -395,6 +405,15 @@ class ProcessParallelController:
         """Request graceful shutdown"""
         logger.info("Graceful shutdown requested...")
         self.shutdown_event.set()
+
+    def _checkpoint(self, completed_iteration: int, checkpoint_callback) -> None:
+        """Checkpoints at every checkpoint_interval-th completed iteration,
+        whatever its result was; never at iteration 0, the initial program."""
+        if completed_iteration > 0 and completed_iteration % self.config.checkpoint_interval == 0:
+            logger.info(f"Checkpoint interval reached at iteration {completed_iteration}")
+            self.database.log_island_status()
+            if checkpoint_callback:
+                checkpoint_callback(completed_iteration)
 
     def _create_database_snapshot(self) -> Dict[str, Any]:
         """Create a serializable snapshot of the database state"""
@@ -501,6 +520,19 @@ class ProcessParallelController:
 
                 if result.error:
                     logger.warning(f"Iteration {completed_iteration} error: {result.error}")
+                    self._checkpoint(completed_iteration, checkpoint_callback)
+                elif result.child_program_dict and kept_out_of_database(
+                    result.child_program_dict.get("metrics") or {}
+                ):
+                    # A void or timed-out result scored nothing: kept out of
+                    # the database, it can't take a cell or be a parent.
+                    logger.warning(
+                        f"Iteration {completed_iteration}: program "
+                        f"{result.child_program_dict.get('id')} wasn't scored "
+                        f"(void or timed out); not added to the database"
+                    )
+                    # Earlier work is still checkpointed on schedule.
+                    self._checkpoint(completed_iteration, checkpoint_callback)
                 elif result.child_program_dict:
                     # Reconstruct program from dict
                     child_program = Program(**result.child_program_dict)
@@ -512,6 +544,9 @@ class ProcessParallelController:
                     # Store artifacts
                     if result.artifacts:
                         self.database.store_artifacts(child_program.id, result.artifacts)
+
+                    if self.accept_result is not None:
+                        self.accept_result(child_program.metrics, result.artifacts)
 
                     # Log evolution trace
                     if self.evolution_tracer:
@@ -607,18 +642,7 @@ class ProcessParallelController:
                             f"{child_program.id}"
                         )
 
-                    # Checkpoint callback
-                    # Don't checkpoint at iteration 0 (that's just the initial program)
-                    if (
-                        completed_iteration > 0
-                        and completed_iteration % self.config.checkpoint_interval == 0
-                    ):
-                        logger.info(
-                            f"Checkpoint interval reached at iteration {completed_iteration}"
-                        )
-                        self.database.log_island_status()
-                        if checkpoint_callback:
-                            checkpoint_callback(completed_iteration)
+                    self._checkpoint(completed_iteration, checkpoint_callback)
 
                     # Check target score
                     # A failed or timed-out evaluation never reaches the

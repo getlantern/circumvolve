@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,17 +37,19 @@ func (f *fakeConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// A datagram is counted only when its write succeeds.
+// A datagram is counted as sent only when its write succeeds, and as
+// attempted either way, with the largest attempted size kept apart.
 func TestCounterCountsSentDatagrams(t *testing.T) {
-	c := &counter{Conn: &fakeConn{err: errors.New("no route")}}
-	c.Write(make([]byte, 100))
-	if out, _, dgs := c.totals(); out != 0 || dgs != 0 {
-		t.Fatalf("a failed write counted: %d bytes, %d datagrams", out, dgs)
+	c := &counter{Conn: &fakeConn{err: errors.New("message too long")}}
+	c.Write(make([]byte, 1600))
+	if got := c.totals(); got.out != 0 || got.dgs != 0 || got.attempted != 1 || got.maxAttempt != 1600 {
+		t.Fatalf("a refused write: %+v", got)
 	}
 	c = &counter{Conn: &fakeConn{}}
 	c.Write(make([]byte, 100))
-	if out, _, dgs := c.totals(); out != 100 || dgs != 1 {
-		t.Fatalf("%d bytes, %d datagrams", out, dgs)
+	c.Write(make([]byte, 40))
+	if got := c.totals(); got.out != 140 || got.dgs != 2 || got.attempted != 2 || got.maxAttempt != 100 {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -57,8 +62,7 @@ func TestCounterTotalsWaitForAWriteInProgress(t *testing.T) {
 	<-f.started
 	got := make(chan int64, 1)
 	go func() {
-		out, _, _ := c.totals()
-		got <- out
+		got <- c.totals().out
 	}()
 	select {
 	case out := <-got:
@@ -69,6 +73,244 @@ func TestCounterTotalsWaitForAWriteInProgress(t *testing.T) {
 	if out := <-got; out != 100 {
 		t.Fatalf("totals %d, want the write's 100", out)
 	}
+}
+
+// blockingConn is a socket whose writes block until it is closed, as a
+// write on a full socket buffer does.
+type blockingConn struct {
+	net.Conn
+	started chan struct{}
+	once    sync.Once
+	closed  chan struct{}
+}
+
+func (b *blockingConn) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.closed
+	return 0, net.ErrClosed
+}
+
+func (b *blockingConn) Close() error {
+	close(b.closed)
+	return nil
+}
+
+// Teardown never waits behind a write blocked on the socket: Close
+// returns at once and releases it, and the totals then include the
+// blocked write's attempt. A write after Close isn't admitted or counted.
+func TestCounterCloseReleasesABlockedWrite(t *testing.T) {
+	b := &blockingConn{started: make(chan struct{}), closed: make(chan struct{})}
+	c := &counter{Conn: b}
+	go c.Write(make([]byte, 1400))
+	<-b.started
+	done := make(chan totals, 1)
+	go func() {
+		c.Close()
+		done <- c.totals()
+	}()
+	select {
+	case got := <-done:
+		if got.attempted != 1 || got.maxAttempt != 1400 || got.dgs != 0 {
+			t.Fatalf("%+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close and totals waited behind a blocked write")
+	}
+	if _, err := c.Write(make([]byte, 2000)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("a write after Close: %v", err)
+	}
+	if got := c.totals(); got.attempted != 1 || got.maxAttempt != 1400 {
+		t.Fatalf("a write after Close counted: %+v", got)
+	}
+}
+
+// Every datagram a spec injects reaches the wrapper's attempted counts:
+// a 1,900-byte injected datagram is the largest, though loopback accepts it.
+func TestLoopbackRecordsTheLargestDatagram(t *testing.T) {
+	big := compile(t, `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"flow_start":true}},
+		"do":[{"inject":{"count":1,"size":1900,"content":{"random":{}}}}]}]}`)
+	r := Loopback(big, "blocked.example", MinBytes, 10*time.Second)
+	if r.Stage != StageDone || r.MaxDatagram != 1900 || r.Attempted < r.Datagrams || r.Datagrams == 0 {
+		t.Fatalf("%+v", r)
+	}
+	r = Loopback(compile(t, `{"shaping":1}`), "blocked.example", MinBytes, 10*time.Second)
+	if r.Stage != StageDone || r.MaxDatagram > 1472 || r.MaxDatagram == 0 {
+		t.Fatalf("empty spec: %+v", r)
+	}
+}
+
+// The late exchange runs after its wait, on the same connection, and a
+// run passes only once it completes; a server that stops answering after
+// the transfer fails the run at the late stage.
+func TestLateExchange(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Serve(p, pc, "blocked.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := pc.LocalAddr().(*net.UDPAddr)
+	r := Dial(p, srv, "blocked.example", MinBytes, 10*time.Second, Late{After: 300 * time.Millisecond, Timeout: 2 * time.Second})
+	if r.Stage != StageDone || r.LateBytes != LateBytes || r.ElapsedMS < 300 {
+		t.Fatalf("%+v", r)
+	}
+	if r.LocalAddr == "" || r.ServerAddr != srv.String() {
+		t.Fatalf("flow %q > %q", r.LocalAddr, r.ServerAddr)
+	}
+
+	// A proxy that forwards until told to stop, then drops everything, as
+	// a censor's delayed residual block does.
+	stop := make(chan struct{})
+	proxy := dropAfter(t, srv, stop)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(stop)
+	}()
+	r = Dial(p, proxy, "blocked.example", MinBytes, 10*time.Second, Late{After: 500 * time.Millisecond, Timeout: time.Second})
+	if r.Stage != StageLate || r.Error == "" || !r.ByteExact {
+		t.Fatalf("blocked after the transfer: %+v", r)
+	}
+}
+
+// dropAfter relays datagrams between one client and srv until stop is
+// closed, then drops them all.
+func dropAfter(t *testing.T, srv *net.UDPAddr, stop chan struct{}) *net.UDPAddr {
+	t.Helper()
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := net.DialUDP("udp4", nil, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { front.Close(); back.Close() })
+	stopped := func() bool {
+		select {
+		case <-stop:
+			return true
+		default:
+			return false
+		}
+	}
+	var mu sync.Mutex
+	var client *net.UDPAddr
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := front.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			client = from
+			mu.Unlock()
+			if !stopped() {
+				back.Write(buf[:n])
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, err := back.Read(buf)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			c := client
+			mu.Unlock()
+			if c != nil && !stopped() {
+				front.WriteToUDP(buf[:n], c)
+			}
+		}
+	}()
+	return front.LocalAddr().(*net.UDPAddr)
+}
+
+// The server listens on every port of --ports and names them all in its
+// ready line; the client makes one run to each, in order.
+func TestPortsFlag(t *testing.T) {
+	if _, err := parsePorts("20001,20001"); err == nil {
+		t.Fatal("a repeated port was accepted")
+	}
+	for _, bad := range []string{"0", "65536", "x", "1,,2"} {
+		if _, err := parsePorts(bad); err == nil {
+			t.Fatalf("%q was accepted", bad)
+		}
+	}
+	if got, err := parsePorts("20001, 20002"); err != nil || len(got) != 2 || got[1] != 20002 {
+		t.Fatalf("%v %v", got, err)
+	}
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec.json")
+	os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600)
+	// The ports are free when chosen, but another process may take one
+	// before the server binds it: then the server exits, and the test
+	// tries fresh ports.
+	var ports []int
+	var list string
+	for attempt := 0; ; attempt++ {
+		ports = freePorts(t, 2)
+		list = strconv.Itoa(ports[0]) + "," + strconv.Itoa(ports[1])
+		srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--ports", list)
+		srv.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+		out, _ := srv.StdoutPipe()
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Process.Kill()
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		want := "ready 127.0.0.1:" + strconv.Itoa(ports[0]) + ",127.0.0.1:" + strconv.Itoa(ports[1])
+		if strings.TrimSpace(line) == want {
+			break
+		}
+		if line != "" || attempt == 4 {
+			t.Fatalf("ready line %q, want %q", line, want)
+		}
+	}
+	cl := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--ports", list,
+		"--runs", "5", "--late-after", "100ms", "--late-timeout", "2s")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	got, err := cl.Output()
+	if err != nil {
+		t.Fatalf("%v: %s", err, got)
+	}
+	lines := strings.Split(strings.TrimSpace(string(got)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("%d results, want one per port: %s", len(lines), got)
+	}
+	for i, l := range lines {
+		var r Result
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Stage != StageDone || r.LateBytes != LateBytes || r.ServerAddr != "127.0.0.1:"+strconv.Itoa(ports[i]) {
+			t.Fatalf("run %d: %+v", i, r)
+		}
+	}
+}
+
+func freePorts(t *testing.T, n int) []int {
+	t.Helper()
+	var out []int
+	var held []net.PacketConn
+	for len(out) < n {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, pc)
+		out = append(out, pc.LocalAddr().(*net.UDPAddr).Port)
+	}
+	for _, pc := range held {
+		pc.Close()
+	}
+	return out
 }
 
 // Each failure reports the stage that tells the evaluator whose it is: the
@@ -176,7 +418,7 @@ func TestServerReadyLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := Dial(compile(t, `{"shaping":1}`), udp, "blocked.example", MinBytes, 10*time.Second); r.Stage != StageDone {
+	if r := Dial(compile(t, `{"shaping":1}`), udp, "blocked.example", MinBytes, 10*time.Second, Late{}); r.Stage != StageDone {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -235,7 +477,7 @@ func TestLoopbackFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	r = Dial(compile(t, `{"shaping":1}`), pc.LocalAddr().(*net.UDPAddr), "blocked.example", 50<<10, 2*time.Second)
+	r = Dial(compile(t, `{"shaping":1}`), pc.LocalAddr().(*net.UDPAddr), "blocked.example", 50<<10, 2*time.Second, Late{})
 	if r.Stage != StageHandshake || r.WireOut == 0 {
 		t.Fatalf("mismatched spec: %+v", r)
 	}
@@ -277,5 +519,121 @@ func TestTransferSize(t *testing.T) {
 		if r := Loopback(p, "blocked.example", n, 10*time.Second); r.Stage != StageDone || r.BytesEchoed != n {
 			t.Fatalf("%d bytes: %+v", n, r)
 		}
+	}
+}
+
+// stallingSocket passes writes until stall is closed, then blocks every
+// write until the socket is closed, as a full socket buffer does.
+type stallingSocket struct {
+	net.Conn
+	stall   chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	blocked chan struct{}
+	bOnce   sync.Once
+}
+
+func (s *stallingSocket) Write(b []byte) (int, error) {
+	select {
+	case <-s.stall:
+		s.bOnce.Do(func() { close(s.blocked) })
+		<-s.closed
+		return 0, net.ErrClosed
+	default:
+		return s.Conn.Write(b)
+	}
+}
+
+func (s *stallingSocket) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// A run whose socket blocks once its transfer is done still ends, and
+// reports its result and counts: teardown closes the socket rather than
+// waiting behind the blocked write, and QUIC's close is bounded.
+func TestTeardownDoesntWaitOnABlockedSocket(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Serve(p, pc, "blocked.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sock := &stallingSocket{stall: make(chan struct{}), closed: make(chan struct{}), blocked: make(chan struct{})}
+	wrap := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { sock.Conn = c; return sock }
+	defer func() { wrapSocket = wrap }()
+	// The socket stalls during the late exchange's wait.
+	go func() {
+		time.Sleep(time.Second)
+		close(sock.stall)
+	}()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Dial(p, pc.LocalAddr().(*net.UDPAddr), "blocked.example", MinBytes, 5*time.Second,
+			Late{After: 1500 * time.Millisecond, Timeout: time.Second})
+	}()
+	select {
+	case r := <-done:
+		if r.Stage != StageLate || !r.ByteExact || r.Attempted <= r.Datagrams || r.Datagrams == 0 {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("teardown hung behind a write blocked on the socket")
+	}
+}
+
+// A run whose very first write blocks on the socket still ends at its
+// handshake deadline and reports its result and counts: the dial's
+// watchdog seals the wrapper and closes the socket.
+func TestADialBlockedOnItsFirstWriteEnds(t *testing.T) {
+	p := compile(t, `{"shaping":1}`)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	sock := &stallingSocket{stall: make(chan struct{}), closed: make(chan struct{}), blocked: make(chan struct{})}
+	close(sock.stall)
+	wrap := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { sock.Conn = c; return sock }
+	defer func() { wrapSocket = wrap }()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Dial(p, pc.LocalAddr().(*net.UDPAddr), "blocked.example", MinBytes, time.Second, Late{})
+	}()
+	select {
+	case r := <-done:
+		if r.Stage != StageHandshake || r.Attempted < 1 || r.Datagrams != 0 || r.Error == "" {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the dial hung behind its first write")
+	}
+}
+
+// With --ports, the client makes one run per port whatever --runs says;
+// without, --runs must be at least 1.
+func TestClientRunsFlag(t *testing.T) {
+	spec := filepath.Join(t.TempDir(), "spec.json")
+	os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600)
+	cl := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--runs", "-1")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	out, err := cl.CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 2 || !strings.Contains(string(out), "--runs") {
+		t.Fatalf("%v: %s", err, out)
+	}
+	ports := freePorts(t, 2)
+	cl = exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:1", "--runs", "-1",
+		"--ports", strconv.Itoa(ports[0])+","+strconv.Itoa(ports[1]), "--timeout", "300ms")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	got, _ := cl.Output()
+	if n := len(strings.Split(strings.TrimSpace(string(got)), "\n")); n != 2 {
+		t.Fatalf("%d results for 2 ports: %s", n, got)
 	}
 }

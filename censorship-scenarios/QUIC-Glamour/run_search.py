@@ -38,7 +38,8 @@ def main():
     ap.add_argument("--scenario", default="rules-only")
     ap.add_argument("--country", default="cn")
     ap.add_argument("--max-level", type=int, default=6)
-    ap.add_argument("--fitness", default="opengfw")
+    ap.add_argument("--fitness", default="ladder")
+    ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--iterations", type=int)
     ap.add_argument("--score-seeds", action="store_true")
     ap.add_argument("--output", default=os.path.join(HERE, "runs"))
@@ -49,6 +50,8 @@ def main():
             "--fitness", a.fitness, "--out", out]
     if a.score_seeds:
         argv.append("--score-seeds")
+    if a.rungs:
+        argv += ["--rungs", a.rungs]
     make_config.main(argv)
     cmd, env = launch(out, a.iterations)
     print(json.dumps({"run": out, "command": cmd}))

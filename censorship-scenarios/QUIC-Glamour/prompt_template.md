@@ -17,7 +17,7 @@ Scenario: `{scenario}`. Its base, which you must leave as it is:
 3. {fitness}
 4. Shaping that puts more bytes on the wire than the unshaped connection costs a little, so prefer the cheaper of two specs that work equally well.
 
-The archive keeps diversity on two axes: the success rate, and the mechanism family, the most specific kind of vocabulary entry a spec uses. A new family is worth exploring even when it scores no better yet.
+The archive keeps diversity on the success rate; the mechanism family, the most specific kind of vocabulary entry a spec uses; and, in a ladder run, the highest censor rung the spec passes. A new family, or a harder rung passed alone, is worth exploring even when it scores no better yet.
 
 {censor}
 
