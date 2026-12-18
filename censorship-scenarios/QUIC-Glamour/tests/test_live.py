@@ -57,6 +57,7 @@ class World:
         self.servers = {}  # handle -> dict(ports, arrivals path, spec path)
         self.policy = policy or (lambda spec: "block" if spec == co.EMPTY_SPEC else "pass")
         self.clients = []  # every client argv run
+        self.runs = []  # (clock, vantage address, argv) of each
         self.run_s = 5.0  # what each batch's client takes on the clock
 
     def verdicts(self, spec, k):
@@ -77,6 +78,7 @@ class FakeHost(vp.RemoteHost):
             return vp.CommandResult(0, "", "")
         assert argv[1] == "client", argv
         self.world.clients.append(argv)
+        self.world.runs.append((self.world.clock(), self.address, argv))
         a = dict(zip(argv[2::2], argv[3::2]))
         spec = self.files[a["--spec"]]
         ports = [int(p) for p in a["--ports"].split(",")]
@@ -148,10 +150,14 @@ class FakeEcs(vp.EcsApi):
         self.instances, self.calls, self.n = {}, [], 0
         self.on_run = on_run  # called before the call returns: may raise, as a timeout does
         self.undeletable = set()
+        self.tokens = {}  # RunInstances is idempotent under its ClientToken
 
     def run_instance(self, region, params, tags, auto_release, name, client_token):
+        if client_token in self.tokens:
+            return self.tokens[client_token]
         self.n += 1
         iid = f"i-{self.n}"
+        self.tokens[client_token] = iid
         self.instances[iid] = {"region": region, "tags": dict(tags), "polls": self.polls, "auto": auto_release,
                                "params": params, "created": "", "token": client_token}
         self.calls.append(("run", iid))
@@ -172,14 +178,17 @@ class FakeEcs(vp.EcsApi):
             running = i["polls"] <= 0
             i["polls"] -= 1
             out.append(vp.Instance(iid, "Running" if running else "Pending", f"203.0.113.{self.n}" if running else "",
-                                   region, i["tags"], i["created"]))
+                                   region, i["tags"], i["created"], i.get("auto", "")))
         return out
 
     def delete(self, region, ids):
         self.calls.append(("delete", tuple(ids)))
         for iid in ids:
-            if iid not in self.undeletable:
-                self.instances.pop(iid, None)
+            if iid in self.undeletable:
+                raise RuntimeError(f"{iid}: OperationConflict")
+            if iid not in self.instances:
+                raise KeyError(f"InvalidInstanceId.NotFound: {iid}")  # what Alibaba says of one it can't see
+            self.instances.pop(iid)
 
 
 def ls(**kw):
@@ -466,12 +475,17 @@ def test_no_run_reuses_a_cooling_port(tmp_path):
     t = make(tmp_path)
     for i in range(3):
         t.c.evaluate(CANDIDATE, f"h{i}")
-    used = {}
-    for i, argv in enumerate(t.world.clients):
+    # A port rests per vantage point and server: the two vantage points
+    # keep tables of their own, so one port number may serve both.
+    last = {}
+    cooldown = t.c.ports.cooldown_s
+    for when, vantage, argv in t.world.runs:
         a = dict(zip(argv[2::2], argv[3::2]))
         for p in a["--ports"].split(","):
-            used.setdefault(p, []).append(i)
-    assert all(len(v) == 1 for v in used.values())
+            if (vantage, p) in last:
+                assert when - last[(vantage, p)] >= cooldown, (vantage, p)
+            last[(vantage, p)] = when
+    assert len(t.world.runs) == 3 * 6
 
 
 # The budget.
@@ -1191,12 +1205,19 @@ def test_alibaba_pins_the_console_host_key_else_first_use(tmp_path):
     lease = v.acquire({}, later)
     assert made == [("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIConsoleKey", False)]
     assert lease.host_key_source == "console"
-    # No key on the console: first use, only after half the deadline.
+    # No key on the console, and first use not allowed (the default): the
+    # provision fails, and the instance is deleted.
     made.clear()
     v.api = FakeEcs(clock, polls=0, console="booting\n")
+    with pytest.raises(vp.ProvisionError, match="no SSH host key on its console") as e:
+        v.acquire({}, later)
+    assert made == [] and e.value.deleted and v.api.instances == {}
+    # Opted in: first use, only after half the deadline.
+    v = vp.AlibabaVantage("cn-primary", {**cfg, "allow_first_use_host_key": True}, FakeEcs(clock, polls=0, console=""),
+                          host, provision_timeout_s=60, clock=clock, sleep=clock.sleep, utcnow=utc)
     start = clock()
     lease = v.acquire({}, later)
-    assert made == [(None, True)] and lease.host_key_source == "first use" and clock() - start >= 30
+    assert made == [(None, True)] and lease.host_key_source == "first-use" and clock() - start >= 30
     assert lease.host_key == "ssh-ed25519 AAAAFirstSeen"
 
 
@@ -1577,3 +1598,263 @@ def test_a_run_stopped_mid_evaluation_provisions_nothing_more(tmp_path):
     out = t.c.evaluate(CANDIDATE, "h")
     assert out.get("limit_reached") and "confirmation" in out["void"]
     assert t.ecs.n == 1 and t.ecs.instances == {}
+
+
+def test_a_console_without_a_key_fails_the_provision_charged(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.ecs.console = "booting\n"
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and t.ecs.instances == {}
+    (e,) = t.c.budget.state["instances"].values()
+    assert e["end"] is not None and e["delete_accepted"] and e["charged_s"] >= 60
+
+
+def test_host_key_sources_are_reported(tmp_path):
+    t = make(tmp_path)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out["primary"]["host_key_source"] == out["confirm"]["host_key_source"] == "console"
+    assert t.c.report()["host_key_sources"] == {"console": 2}
+    rec = live.Records(str(tmp_path / "rec"))
+    rec.note_result("h", out)
+    assert rec.report()["host_key_sources"] == {"console": 2}
+    t2 = make(tmp_path / "ru", country="ru")
+    out = t2.c.evaluate(CANDIDATE, "h")
+    assert out["primary"]["host_key_source"] == "pinned"
+
+
+# A charge ends only on a confirmed deletion by ID.
+
+
+def test_an_invisible_instance_after_a_runinstances_error_stays_charged(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    hidden = {}
+
+    def on_run(iid):
+        hidden[iid] = t.ecs.instances.pop(iid)  # created, not visible yet
+        raise TimeoutError("read timeout")
+
+    t.ecs.on_run = on_run
+    out = t.c.evaluate(CANDIDATE, "h0")
+    assert "void" in out and hidden
+    (key,) = t.c.budget.open_keys()
+    e = t.c.budget.state["instances"][key]
+    # Recovered through the token: the same ID, still open.
+    assert e["instance_id"] == "i-1" and e["releasing"]
+    t.clock.t += 60
+    t.c.tick()
+    assert t.c.budget.open_keys() == [key]
+    # Once it shows, it is deleted, and only then does the charge end.
+    t.ecs.instances.update(hidden)
+    t.c.tick()
+    assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
+    assert t.c.budget.state["instances"][key]["charged_s"] >= 60
+
+
+def test_a_runinstances_that_never_answers_stays_open_until_it_does(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    down = {"on": True}
+    real = t.ecs.run_instance
+
+    def flaky(*a, **k):
+        if down["on"]:
+            raise TimeoutError("connect timeout")
+        return real(*a, **k)
+
+    t.ecs.run_instance = flaky
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out
+    (key,) = t.c.budget.open_keys()
+    e = t.c.budget.state["instances"][key]
+    assert e["instance_id"] is None and e["tags"][vp.TAG_RUN] == "r1"
+    # Committed to its auto-release meanwhile.
+    assert t.c.budget.committed_s(t.clock()) >= e["auto_release"] - t.clock() - 1
+    t.c.tick()
+    assert t.c.budget.open_keys() == [key]
+    down["on"] = False
+    t.c.tick()  # asks again under the token, gets the ID, deletes, confirms
+    assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
+
+
+def test_an_empty_lookup_never_ends_a_charge(tmp_path):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    (iid, *_) = list(t.ecs.instances)
+    hidden = t.ecs.instances.pop(iid)  # the provider loses sight of it
+    t.clock.t += 601
+    t.c.tick()
+    key = t.c.budget.key_for(iid)
+    assert key in t.c.budget.open_keys()
+    t.ecs.instances[iid] = hidden
+    t.c.tick()
+    assert key not in t.c.budget.open_keys()
+
+
+def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h0")
+    open_before = t.c.budget.open_keys()
+    assert len(open_before) == 2
+    real = t.ecs.describe
+    t.ecs.describe = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down"))
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert sorted(c2.budget.open_keys()) == sorted(open_before) and len(t.ecs.instances) == 2
+    # They stay committed, so the restarted coordinator doesn't provision
+    # past the limit because of them.
+    assert c2.budget.committed_s(t.clock()) > 0
+    n = t.ecs.n
+    out = c2.evaluate(CANDIDATE, "h1")
+    assert out.get("limit_reached") and t.ecs.n == n
+    t.ecs.describe = real
+    c2.tick()
+    assert c2.budget.open_keys() == [] and t.ecs.instances == {}
+
+
+def test_restart_resolves_an_entry_with_no_id_through_its_token(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    down = {"on": True}
+    real = t.ecs.run_instance
+    t.ecs.run_instance = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("x")) if down["on"] else real(*a, **k)
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = t.c.budget.open_keys()
+    down["on"] = False
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert c2.budget.open_keys() == [] and c2.budget.state["instances"][key]["instance_id"]
+
+
+def _blocking_ecs(t, gate):
+    """Makes RunInstances wait on gate, as a slow provider does."""
+    real = t.ecs.run_instance
+
+    def slow(*a, **k):
+        gate.wait(10)
+        return real(*a, **k)
+
+    t.ecs.run_instance = slow
+
+
+def test_shutdown_waits_for_a_provision_in_flight_and_releases_it(tmp_path):
+    t = make(tmp_path)
+    gate = threading.Event()
+    _blocking_ecs(t, gate)
+    th = threading.Thread(target=t.c.evaluate, args=(CANDIDATE, "h"), daemon=True)
+    th.start()
+    while not t.c._inflight:
+        threading.Event().wait(0.01)
+    threading.Timer(0.3, gate.set).start()
+    left = t.c.shutdown("signal", wait_s=5)
+    th.join(10)
+    assert left == [] and t.ecs.instances == {} and t.c.budget.open_keys() == []
+
+
+def test_shutdown_leaves_an_unresolved_provision_open_for_the_next_start(tmp_path):
+    t = make(tmp_path)
+    gate = threading.Event()
+    _blocking_ecs(t, gate)
+    th = threading.Thread(target=t.c.evaluate, args=(CANDIDATE, "h"), daemon=True)
+    th.start()
+    while not t.c._inflight:
+        threading.Event().wait(0.01)
+    left = t.c.shutdown("signal", wait_s=0.2)
+    assert len(left) == 1
+    e = t.c.budget.state["instances"][left[0]]
+    assert e["end"] is None and e["tags"] and e["auto_release"]
+    gate.set()
+    th.join(10)
+    # The next start resolves it.
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert c2.budget.open_keys() == [] and t.ecs.instances == {}
+
+
+def test_sweep_all_charges_each_run_and_skips_running_ones(tmp_path):
+    t = make(tmp_path / "a")
+    other = tmp_path / "b" / "run"
+    busy = tmp_path / "c" / "run"
+    os.makedirs(other / "live")
+    os.makedirs(busy / "live")
+    co.register_run(t.c.registry, "run-b", str(other))
+    co.register_run(t.c.registry, "run-c", str(busy))
+    tag = lambda run: {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: run}  # noqa: E731
+    b = t.ecs.run_instance("cn-hangzhou", {}, tag("run-b"), "", "x", "tb")
+    c = t.ecs.run_instance("cn-hangzhou", {}, tag("run-c"), "", "x", "tc")
+    u = t.ecs.run_instance("cn-hangzhou", {}, tag("run-unknown"), "", "x", "tu")
+    lock = co.instance_lock(str(busy))
+    try:
+        out = t.c.sweep_all()
+    finally:
+        lock.close()
+    assert b in out["swept"] and set(out["skipped"]) == {"run-c", "run-unknown"}
+    assert set(t.ecs.instances) == {c, u}
+    assert co.Budget(str(other)).key_for(b) is not None and t.c.budget.key_for(b) is None
+
+
+def test_adopted_instances_are_committed_to_their_auto_release(tmp_path):
+    t = make(tmp_path)
+    now = t.clock()
+    t.ecs.undeletable = {"i-1", "i-2"}
+    a = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"},
+                           datetime.fromtimestamp(now + 7200, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "x", "ta")
+    u = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "tu")
+    t.c.start()
+    ka, ku = t.c.budget.key_for(a), t.c.budget.key_for(u)
+    assert t.c.budget.state["instances"][ka]["auto_release"] == pytest.approx(now + 7200)
+    assert t.c.budget.state["instances"][ku]["auto_release"] is None
+    # The unknown one counts up to the teardown deadline.
+    assert t.c.budget.committed_s(now) == pytest.approx(7200 + (t.c.teardown_at - now))
+
+
+def test_approvals_are_finite_and_bounded(tmp_path):
+    for runs, hours in ((10, float("inf")), (10, float("nan")), (10, -1), (10, 1001), (0, 1), (10 ** 7, 1),
+                        (1.5, 1), (float("inf"), 1)):
+        with pytest.raises(ValueError):
+            co.approve(str(tmp_path), runs, hours, "op")
+    assert co.current_approval(str(tmp_path)) is None
+    co.approve(str(tmp_path), 10, 0.0, "op")  # a standing-host run needs no VPS-hours
+
+
+def test_an_accepted_deletion_isnt_gone_until_it_is(tmp_path):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    real = t.ecs.delete
+    lingering = {}
+
+    def slow_delete(region, ids):
+        t.ecs.calls.append(("delete", tuple(ids)))
+        for iid in ids:
+            lingering[iid] = t.ecs.instances[iid]  # accepted; still there, shutting down
+
+    t.ecs.delete = slow_delete
+    t.clock.t += 601
+    t.c.tick()
+    assert len(t.c.budget.open_keys()) == 2 and lingering
+    t.ecs.delete = real
+    for iid in lingering:
+        t.ecs.instances.pop(iid)
+    t.c.tick()
+    assert t.c.budget.open_keys() == []
+
+
+def test_acquire_recovers_the_id_under_its_token(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=0)
+    failed = []
+
+    def once(iid):
+        if not failed:
+            failed.append(iid)
+            raise TimeoutError("read timeout")
+
+    ecs.on_run = once
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    got = []
+    v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: FakeHost(ip, None, "v"), clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc), token="tok", created=got.append)
+    assert e.value.instance_ids == ["i-1"] and got == ["i-1"] and e.value.deleted and ecs.instances == {}

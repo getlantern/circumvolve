@@ -16,7 +16,10 @@ server:
 
 # China: an Alibaba Cloud ECS instance per lease, deleted after it, tagged
 # circumvolve=quic-glamour, with a provider-side auto-release bounded by the
-# run's remaining VPS-hours. Its host key comes from its console output.
+# run's remaining VPS-hours. Its host key comes from its console output;
+# if the console shows none, the provision fails (deleted, and charged),
+# unless allow_first_use_host_key: true opts the vantage point into pinning
+# the first key seen for an instance the run just created.
 cn:
   primary:
     kind: alibaba

@@ -226,6 +226,13 @@ def write_json(path: str, value) -> None:
     os.replace(tmp, path)
 
 
+def _counts(items) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for i in items:
+        out[i] = out.get(i, 0) + 1
+    return out
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -250,7 +257,10 @@ class Records:
             got[content_hash] = {"at": now_iso(), "success_rate": live_result["success_rate"],
                                  "confirmed": bool(live_result.get("confirmed")),
                                  "unconfirmed": bool(live_result.get("unconfirmed")),
-                                 "elite": bool(live_result.get("elite"))}
+                                 "elite": bool(live_result.get("elite")),
+                                 "host_key_source": {b["vantage"]: b.get("host_key_source", "")
+                                                     for b in (live_result.get("primary"), live_result.get("confirm"))
+                                                     if isinstance(b, dict) and b.get("vantage")}}
             write_json(self.results_path, got)
 
     def note_gate(self, content_hash: str, d: Decision) -> None:
@@ -298,6 +308,9 @@ class Records:
         res = _read_json(self.results_path, {})
         return {
             "in_country": len(res),
+            # How each batch's vantage host key was trusted: pinned,
+            # console or first-use.
+            "host_key_sources": _counts(s for v in res.values() for s in (v.get("host_key_source") or {}).values() if s),
             # Only confirmed elites can be promoted (§19.3); unconfirmed
             # results are listed apart and never promoted.
             "promotable": sorted(h for h, v in res.items() if v.get("elite") and v.get("confirmed")),

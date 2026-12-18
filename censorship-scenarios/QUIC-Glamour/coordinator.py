@@ -39,15 +39,21 @@ socket (Client). It owns:
   isn't dispatched and is void. VPS-hours are instance lifetimes, charged
   from just before RunInstances (the ledger entry is written first, keyed
   by the call's idempotency token) until deletion is confirmed, failed
-  provisions included; a deletion not yet confirmed is retried on every
-  tick and keeps costing. Each instance's provider-side auto-release is
+  provisions included. A charge ends only when the provider accepted the
+  instance's deletion and DescribeInstances by its ID then shows it gone;
+  an instance a lookup doesn't find may only be invisible yet, and an
+  entry with no ID gets it by asking RunInstances again under its token.
+  Anything unresolved stays open, charged, and committed to its
+  auto-release, and is resolved again on every tick and every start. Each instance's provider-side auto-release is
   set so that every open instance, at its own, stays within the limit,
   and no instance is provisioned when that leaves under Alibaba Cloud's
   31 minutes. tick() releases an instance idle for idle_release_s (on the
   monotonic clock) or near its auto-release, releases everything at the
   limit or the teardown deadline, and provisions nothing after. On start,
-  a sweep by tag releases what a crashed coordinator of the run left.
-  SIGTERM and SIGHUP release everything as a shutdown does. The limit
+  a sweep by tag adopts what a crashed coordinator of the run left.
+  SIGTERM and SIGHUP stop the coordinator as a shutdown request does: it
+  waits, bounded, for provisions in flight, releases what it holds, and
+  leaves anything still unresolved open in the ledger for the next start. The limit
   comes from the run's approvals file, which only `coordinator.py
   approve` writes: nothing the run does raises it.
 - **One per run**: `serve` holds the run's instance lock, and `sweep`
@@ -61,6 +67,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -188,13 +195,23 @@ def approvals_path(run_dir: str) -> str:
     return os.path.join(run_dir, "live", "approvals.jsonl")
 
 
+# The most one approval may grant: a sanity bound, not a budget.
+MAX_APPROVED_RUNS = 1_000_000
+MAX_APPROVED_VPS_HOURS = 1000.0
+
+
 def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str = "") -> dict:
     """Records a new approval of the run's live work: the limit from then
     on. Only an operator calls this (make_config.py when the run is
     created, `coordinator.py approve` later); the coordinator and the
     evaluator never do."""
-    if runs < 0 or not (vps_hours >= 0) or not approver.strip():
-        raise ValueError("an approval names its approver and limits of 0 or more")
+    if not isinstance(runs, int) or isinstance(runs, bool) or not 1 <= runs <= MAX_APPROVED_RUNS:
+        raise ValueError(f"an approval's runs must be a whole number from 1 to {MAX_APPROVED_RUNS}")
+    if not (isinstance(vps_hours, (int, float)) and math.isfinite(vps_hours) and 0 <= vps_hours <= MAX_APPROVED_VPS_HOURS):
+        raise ValueError(f"an approval's VPS-hours must be finite, from 0 (a standing-host run) to "
+                         f"{MAX_APPROVED_VPS_HOURS}")
+    if not approver.strip():
+        raise ValueError("an approval names its approver")
     rec = {"at": live.now_iso(), "approver": approver.strip(), "runs": int(runs), "vps_hours": float(vps_hours),
            "note": note}
     path = approvals_path(run_dir)
@@ -268,8 +285,13 @@ class Budget:
 
     def committed_s(self, now: float) -> float:
         """What the open instances can still cost before the provider's
-        auto-release takes them, at most."""
-        return sum(max(0.0, (self.state["instances"][k].get("auto_release") or now) - now) for k in self.open_keys())
+        auto-release takes them, at most: up to the run's teardown deadline
+        for one whose auto-release isn't known."""
+        out = 0.0
+        for k in self.open_keys():
+            at = self.state["instances"][k].get("auto_release") or self.state.get("teardown_at") or now
+            out += max(0.0, at - now)
+        return out
 
     def reserve(self, runs: int, hours: float, now: float, live_instances: int, release_s: float) -> "Reservation":
         """Reserves runs and VPS-hours for a spec's worst case; LimitReached
@@ -303,23 +325,34 @@ class Budget:
             self.reserved_hours -= r.hours
             r.runs, r.hours = 0, 0.0
 
-    def provisioning(self, key: str, vantage: str, region: str, auto_release: float) -> None:
+    def provisioning(self, key: str, vantage: str, region: str, auto_release: float,
+                     tags: Optional[Dict[str, str]] = None) -> None:
         """Opens an instance's charge: called, and persisted, before its
-        RunInstances call."""
+        RunInstances call, with what it takes to ask the same call again
+        under its token (its tags and auto-release)."""
         with self._lock:
             self.state["instances"][key] = {"vantage": vantage, "region": region, "instance_id": None,
                                             "start": self.clock(), "end": None, "charged_s": 0.0,
-                                            "auto_release": auto_release, "releasing": False}
+                                            "auto_release": auto_release, "releasing": False,
+                                            "tags": dict(tags or {}), "delete_accepted": False}
             self._mono[key] = (0.0, self.mono())
             self._save()
 
-    def adopt(self, key: str, vantage: str, region: str, instance_id: str, start: float) -> None:
+    def adopt(self, key: str, vantage: str, region: str, instance_id: str, start: float,
+              auto_release: Optional[float] = None) -> None:
         """An instance the ledger never saw (a sweep found it): charged from
-        start, the provider's creation time when it gives one."""
+        start, the provider's creation time when it gives one, and
+        committed to its auto-release as the provider reports it."""
         with self._lock:
             self.state["instances"][key] = {"vantage": vantage, "region": region, "instance_id": instance_id,
-                                            "start": start, "end": None, "charged_s": 0.0, "auto_release": None,
-                                            "releasing": True}
+                                            "start": start, "end": None, "charged_s": 0.0,
+                                            "auto_release": auto_release, "releasing": True, "tags": {},
+                                            "delete_accepted": False}
+            self._save()
+
+    def set(self, key: str, **fields) -> None:
+        with self._lock:
+            self.state["instances"][key].update(fields)
             self._save()
 
     def created(self, key: str, instance_id: str) -> None:
@@ -511,7 +544,8 @@ class Coordinator:
     def __init__(self, cfg: Config, server: vp.RemoteHost, primary: vp.VantagePoint,
                  confirm: Optional[vp.VantagePoint],
                  ports: PortTable, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, mono: Callable[[], float] = time.monotonic):
+                 sleep: Callable[[float], None] = time.sleep, mono: Callable[[], float] = time.monotonic,
+                 registry: Optional[str] = None):
         self.cfg, self.server, self.clock, self.sleep, self.mono = cfg, server, clock, sleep, mono
         self.vps = {v.name: v for v in (primary, confirm) if v is not None}
         self.primary, self.confirm = primary, confirm
@@ -526,6 +560,11 @@ class Coordinator:
         self.stopped: Optional[str] = None
         self.root = f"/tmp/qg-{cfg.run_id}"
         self.server_prepared = False
+        # Provisions in flight, by ledger key: shutdown waits for them.
+        self._inflight: set = set()
+        self._inflight_cv = threading.Condition()
+        # Every live run's directory, by run ID, for sweep_all.
+        self.registry = registry or os.path.join(os.path.dirname(ports.path), "runs.json")
 
     # Lifecycle.
 
@@ -534,51 +573,134 @@ class Coordinator:
         return self.budget.state["teardown_at"]
 
     def start(self) -> List[str]:
-        """Fixes the run's teardown deadline (once, across restarts), sweeps
-        instances a crashed coordinator of this run left behind, and closes
-        the charges of any it left that are already gone, at least up to
-        now. Returns the IDs swept."""
+        """Fixes the run's teardown deadline (once, across restarts),
+        registers the run for other runs' sweeps, resolves every charge a
+        crashed coordinator of the run left open, and sweeps the run's tag
+        for instances the ledger never saw. A charge ends only on a
+        confirmed deletion (_resolve); anything unresolved stays open and
+        committed. Returns the IDs the sweep found."""
         if self.budget.state["teardown_at"] is None:
             self.budget.state["teardown_at"] = self.clock() + self.cfg.ls.teardown_after_h * 3600
             self.budget._save()
-        swept = self.sweep(vp.sweep_tags(self.cfg.run_id))
+        register_run(self.registry, self.cfg.run_id, self.cfg.run_dir)
         for k in self.budget.open_keys():
-            if k not in self.budget._mono and not self.budget.state["instances"][k].get("releasing"):
-                self.budget.ended(k)
-        return swept
+            self.budget.set(k, releasing=True)
+            self._resolve(k)
+        return self.sweep(vp.sweep_tags(self.cfg.run_id))
 
     def sweep(self, tags: Dict[str, str]) -> List[str]:
-        swept = []
-        now = self.clock()
+        """Finds the instances carrying tags at each vantage point, adopts
+        any the ledger never saw, and resolves them. The ledger is this
+        run's: for every run's instances, use sweep_all."""
+        found = []
         for v in self.vps.values():
             try:
-                got = v.sweep(tags)
+                got = v.find(tags)
             except Exception as e:
                 logger.error("sweeping %s: %s", v.name, e)
                 continue
-            for inst in got:
-                swept.append(inst.id)
-                key = inst.tags.get(vp.TAG_TOKEN) or self.budget.key_for(inst.id) or inst.id
+            found += [i.id for i in got]
+            self._take(v, got, self.budget)
+        return found
+
+    def _take(self, v: vp.VantagePoint, found: List[vp.Instance], budget: "Budget") -> None:
+        now = self.clock()
+        for inst in found:
+            key = inst.tags.get(vp.TAG_TOKEN) or budget.key_for(inst.id) or inst.id
+            if key not in budget.state["instances"] or budget.state["instances"][key]["end"] is not None:
                 created = _parse_time(inst.created)
-                if key not in self.budget.state["instances"]:
-                    self.budget.adopt(key, v.name, inst.region, inst.id, created or now)
-                if v.delete_ids([inst.id]):
-                    self.budget.ended(key, at_least_s=now - created if created else 0.0)
-                else:
-                    self.budget.releasing(key)
-        return swept
+                budget.adopt(key, v.name, inst.region, inst.id, created or now, _parse_time(inst.auto_release))
+            elif not budget.state["instances"][key].get("instance_id"):
+                budget.created(key, inst.id)
+            budget.set(key, releasing=True)
+            self._resolve(key, budget)
+
+    def sweep_all(self) -> dict:
+        """Every live run's instances, at this run's vantage points, each
+        charged to its own run's ledger under that run's lock. A run whose
+        coordinator holds its lock is skipped (its coordinator sweeps its
+        own); a run not in the registry is reported and left alone."""
+        runs = _read(self.registry, {})
+        out = {"swept": [], "skipped": {}}
+        by_run: Dict[str, list] = {}
+        for v in self.vps.values():
+            try:
+                for inst in v.find(vp.sweep_tags(None)):
+                    by_run.setdefault(inst.tags.get(vp.TAG_RUN, ""), []).append((v, inst))
+            except Exception as e:
+                logger.error("sweeping %s: %s", v.name, e)
+        for run_id, items in by_run.items():
+            if run_id == self.cfg.run_id:
+                for v, inst in items:
+                    self._take(v, [inst], self.budget)
+                out["swept"] += [i.id for _, i in items]
+                continue
+            run_dir = runs.get(run_id)
+            if not run_dir:
+                out["skipped"][run_id] = "not in the registry: its ledger is unknown"
+                continue
+            try:
+                lock = instance_lock(run_dir)
+            except AlreadyRunning:
+                out["skipped"][run_id] = "its coordinator is running"
+                continue
+            with lock:
+                budget = Budget(run_dir, self.clock, self.mono)
+                for v, inst in items:
+                    self._take(v, [inst], budget)
+            out["swept"] += [i.id for _, i in items]
+        return out
+
+    def _resolve(self, key: str, budget: Optional["Budget"] = None) -> bool:
+        """Tries to end an open charge, and returns whether it did. It ends
+        only when the provider accepted a deletion of the instance and then
+        DescribeInstances by its ID shows it gone: an instance not found by
+        a lookup may only be invisible yet. An entry with no ID gets it by
+        asking RunInstances again under its token. Anything else leaves it
+        open, still charged and committed to its auto-release."""
+        budget = budget or self.budget
+        e = budget.state["instances"].get(key)
+        if e is None or e["end"] is not None:
+            return True
+        v = self.vps.get(e["vantage"])
+        if v is None or not v.provisioned:
+            return False
+        iid = e.get("instance_id")
+        if not iid:
+            if not e.get("tags") or not e.get("auto_release"):
+                return False
+            try:
+                iid = v.recover(key, e["tags"], datetime.fromtimestamp(e["auto_release"], timezone.utc))
+            except Exception as ex:
+                logger.error("recovering token %s: %s", key, ex)
+                return False
+            budget.created(key, iid)
+        state = v.confirm_gone(iid)
+        if state is True and e.get("delete_accepted"):
+            budget.ended(key)
+            return True
+        if state is None:
+            return False
+        # Present, or absent before any accepted deletion (perhaps not
+        # visible yet): ask for its deletion, then look again.
+        if v.delete(iid):
+            budget.set(key, delete_accepted=True)
+            if v.confirm_gone(iid) is True:
+                budget.ended(key)
+                return True
+        return False
 
     def deadline_utc(self) -> datetime:
         return datetime.fromtimestamp(self.teardown_at, timezone.utc)
 
     def tick(self) -> None:
-        """Enforces VPS lifetimes on the coordinator's own clocks: retries
-        deletions not yet confirmed, then the teardown deadline, the
+        """Enforces VPS lifetimes on the coordinator's own clocks: resolves
+        open charges no batch holds, then the teardown deadline, the
         VPS-hour limit, the providers' auto-release, and idle release."""
         now, mono = self.clock(), self.mono()
         with self._lock:
             self.budget.checkpoint()
-            self._retry_releasing()
+            self._resolve_unheld()
             if self.teardown_at is not None and now >= self.teardown_at:
                 self._stop("the run's teardown deadline passed")
                 return
@@ -595,25 +717,11 @@ class Coordinator:
                 elif h.busy == 0 and mono - h.last_used >= self.cfg.ls.idle_release_s:
                     self._release(name, "idle")
 
-    def _retry_releasing(self) -> None:
-        for k in self.budget.releasing_keys():
-            e = self.budget.state["instances"][k]
-            v = self.vps.get(e["vantage"])
-            if v is None:
-                continue
-            if e.get("instance_id"):
-                gone = v.delete_ids([e["instance_id"]])
-            else:
-                # RunInstances failed and no ID came back: look it up by
-                # its token.
-                try:
-                    found = v.sweep({vp.TAG_TOKEN: k})
-                    gone = not found or v.delete_ids([i.id for i in found])
-                except Exception as ex:
-                    logger.error("looking up token %s: %s", k, ex)
-                    gone = False
-            if gone:
-                self.budget.ended(k)
+    def _resolve_unheld(self) -> None:
+        held = {h.key for h in self.held.values() if not h.released}
+        for k in self.budget.open_keys():
+            if k not in held and k not in self._inflight:
+                self._resolve(k)
 
     def _stop(self, why: str) -> None:
         if self.stopped is None:
@@ -622,25 +730,45 @@ class Coordinator:
         for name in list(self.held):
             self._release(name, why)
 
-    def shutdown(self, why: str = "the run ended") -> None:
+    def shutdown(self, why: str = "the run ended", wait_s: Optional[float] = None) -> List[str]:
+        """Stops provisioning, waits up to wait_s (the provisioning deadline
+        plus a margin, by default) for provisions in flight to finish, then
+        releases every held instance and resolves every open charge. Returns
+        the charges still open: each stays in the ledger, keyed by its
+        RunInstances token, for the next start to resolve."""
+        wait_s = self.cfg.ls.provision_timeout_s + 30 if wait_s is None else wait_s
+        with self._lock:
+            if self.stopped is None:
+                self.stopped = why
+                self.budget.note_stop(why)
+        with self._inflight_cv:
+            self._inflight_cv.wait_for(lambda: not self._inflight, timeout=wait_s)
         with self._lock:
             self._stop(why)
-            self._retry_releasing()
+            self._resolve_unheld()
+            left = self.budget.open_keys()
+        if left:
+            logger.error("shutdown leaves %d charges open, for the next start to resolve: %s", len(left), left)
+        return left
 
     def _release(self, name: str, why: str) -> None:
         h = self.held.pop(name, None)
         if h is None or h.released:
             return
         h.released = True
-        try:
-            self.vps[name].release(h.lease)
-        except Exception as e:
-            logger.error("releasing %s (%s): %s; retried on every tick until confirmed gone", name, why, e)
-            if h.key:
-                self.budget.releasing(h.key)
+        if not h.key:
+            try:
+                self.vps[name].release(h.lease)
+            except Exception as e:
+                logger.error("releasing %s (%s): %s", name, why, e)
             return
-        if h.key:
-            self.budget.ended(h.key)
+        try:
+            h.lease.host.close()
+        except Exception:
+            pass
+        self.budget.set(h.key, releasing=True)
+        if not self._resolve(h.key):
+            logger.error("releasing %s (%s): not confirmed deleted; resolved on every tick", name, why)
 
     def _release_by(self, v: vp.VantagePoint) -> float:
         """When a new instance at v must be auto-released by the provider:
@@ -679,22 +807,36 @@ class Coordinator:
                 self._stop("the run's teardown deadline passed")
             if v.provisioned and self.stopped:
                 raise LimitReached(self.stopped)
+            tags = vp.run_tags(self.cfg.run_id, v.name, self.deadline_utc())
             if v.provisioned:
                 release_by = self._release_by(v)
                 key = uuid.uuid4().hex
-                self.budget.provisioning(key, v.name, getattr(v, "region", ""), release_by)
+                self.budget.provisioning(key, v.name, getattr(v, "region", ""), release_by, tags)
+                with self._inflight_cv:
+                    self._inflight.add(key)
         when = datetime.fromtimestamp(release_by, timezone.utc) if release_by else self.deadline_utc()
         try:
-            lease = v.acquire(vp.run_tags(self.cfg.run_id, v.name, self.deadline_utc()), when, token=key,
-                              created=lambda iid: key and self.budget.created(key, iid))
+            lease = v.acquire(tags, when, token=key, created=lambda iid: key and self.budget.created(key, iid))
         except vp.ProvisionError as e:
             if key:
-                self.budget.ended(key) if e.deleted else self.budget.releasing(key)
+                if e.deleted:
+                    self.budget.set(key, delete_accepted=True)
+                    self.budget.ended(key)
+                else:
+                    self.budget.set(key, releasing=True)
+                    self._resolve(key)
             raise
         except BaseException:
             if key:
-                self.budget.releasing(key)
+                self.budget.set(key, releasing=True)
             raise
+        finally:
+            if key:
+                with self._inflight_cv:
+                    self._inflight.discard(key)
+                    self._inflight_cv.notify_all()
+        if key:
+            self.budget.set(key, host_key_source=lease.host_key_source)
         now = self.mono()
         with self._lock:
             h = _Held(lease, now, now, key=key, auto_release=release_by or float("inf"), busy=1)
@@ -807,7 +949,8 @@ class Coordinator:
             key = f"{v.name}|{h.lease.host.address}|{self.server.address}"
             started = self.clock()
             out = {"vantage": v.name, "address": h.lease.host.address, "region": h.lease.region,
-                   "instance": h.lease.instance_id, "started": live.now_iso()}
+                   "instance": h.lease.instance_id, "started": live.now_iso(),
+                   "host_key_source": h.lease.host_key_source}
             neg_late = self.onsets.largest(v.name) + c.ls.late_margin_s
             neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res)
             why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu)
@@ -903,10 +1046,22 @@ class Coordinator:
             # Deletions not yet confirmed: still charged, retried each tick.
             "instances_releasing": [self.budget.state["instances"][k].get("instance_id") or k
                                     for k in self.budget.releasing_keys()],
+            # Open charges no batch holds: unresolved, still committed.
+            "charges_open": [k for k in self.budget.open_keys()
+                             if k not in {h.key for h in self.held.values() if not h.released}],
+            "host_key_sources": _count(e.get("host_key_source") for e in self.budget.state["instances"].values()
+                                       if e.get("host_key_source")),
             "limit_reached": self.budget.state["limit_reached"],
             "stopped": self.stopped,
             "teardown_at": self.teardown_at,
         }
+
+
+def _count(items) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for i in items:
+        out[i] = out.get(i, 0) + 1
+    return out
 
 
 def _parse_time(s: str) -> Optional[float]:
@@ -924,6 +1079,13 @@ def _parse_time(s: str) -> Optional[float]:
 
 # Unix socket paths are limited to about 104 bytes.
 MAX_SOCKET_PATH = 100
+
+
+def register_run(path: str, run_id: str, run_dir: str) -> None:
+    with _flock(path):
+        runs = _read(path, {})
+        runs[run_id] = os.path.abspath(run_dir)
+        live.write_json(path, runs)
 
 
 def socket_path(run_dir: str) -> str:
@@ -979,11 +1141,12 @@ def instance_lock(run_dir: str):
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         uid = peer_uid(self.request)
+        line = self.rfile.readline()  # read before answering, so the client's send never meets a closed socket
         if uid is not None and uid != os.getuid():
             self.wfile.write((json.dumps({"void": f"refused: peer UID {uid} isn't this user's"}) + "\n").encode())
             return
         try:
-            req = json.loads(self.rfile.readline())
+            req = json.loads(line)
             resp = self.server.dispatch(req)
         except Exception as e:
             logger.exception("coordinator request")
@@ -1024,10 +1187,10 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self.coord.shutdown()
 
     def install_signals(self) -> None:
-        """SIGTERM and SIGHUP stop the server, so serve()'s finally releases
-        every instance, as a shutdown request does."""
+        """SIGTERM and SIGHUP stop the server, so serve()'s finally runs
+        Coordinator.shutdown, as a shutdown request does."""
         def stop(signum, frame):
-            logger.warning("signal %d: stopping, releasing every instance", signum)
+            logger.warning("signal %d: shutting down", signum)
             threading.Thread(target=self.shutdown, daemon=True).start()
 
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -1152,7 +1315,7 @@ def main(argv=None):
     with lock:
         coord = from_snapshot(run_dir)
         if a.cmd == "sweep":
-            print(json.dumps({"swept": coord.sweep(vp.sweep_tags(None if a.all_runs else coord.cfg.run_id))}))
+            print(json.dumps(coord.sweep_all() if a.all_runs else {"swept": coord.sweep(vp.sweep_tags(coord.cfg.run_id))}))
             return 0
         swept = coord.start()
         if swept:

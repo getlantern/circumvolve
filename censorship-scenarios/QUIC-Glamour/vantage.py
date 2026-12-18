@@ -224,9 +224,11 @@ class Lease:
 
 
 class ProvisionError(RemoteError):
-    """A provision failed. instance_ids names what it created, and deleted
-    says whether their deletion was confirmed: an instance not confirmed
-    gone keeps costing, and the coordinator keeps trying to delete it."""
+    """A provision failed. instance_ids names what it created (empty when
+    RunInstances never answered with an ID), and deleted says whether a
+    deletion of each was accepted and DescribeInstances by its ID then
+    showed it gone. Anything less leaves the charge open: the coordinator
+    keeps resolving it."""
 
     def __init__(self, msg: str, instance_ids: List[str], deleted: bool):
         super().__init__(msg)
@@ -246,21 +248,36 @@ class VantagePoint(ABC):
         an instance carrying tags, with token as RunInstances' idempotency
         key, set to be released by the provider at release_by, calls
         created(id) as soon as it has the instance's ID, and waits for it
-        to take commands within one deadline; on any failure it deletes
-        what it created and raises ProvisionError."""
+        to take commands within one deadline; on any failure it tries to
+        delete what it created and raises ProvisionError."""
 
     @abstractmethod
     def release(self, lease: Lease) -> None:
         """Gives the host back; a provisioned instance is deleted, and
         RemoteError raised unless its deletion is confirmed."""
 
-    def delete_ids(self, ids: List[str]) -> bool:
-        """Deletes instances by ID; whether they're confirmed gone."""
-        return True
+    # The primitives the coordinator resolves an open charge with. Only a
+    # provisioned vantage point has instances.
 
-    def sweep(self, tags: Dict[str, str]) -> List["Instance"]:
-        """Releases every instance carrying all of tags, and returns them.
-        A standing machine has none."""
+    def delete(self, instance_id: str) -> bool:
+        """Asks the provider to delete the instance; whether it accepted."""
+        raise NotImplementedError
+
+    def confirm_gone(self, instance_id: str) -> Optional[bool]:
+        """DescribeInstances by the ID: True when it answers without the
+        instance, False when the instance is there, None when it can't
+        tell. Absence counts only after an accepted deletion (the
+        coordinator's rule): a just-created instance can be invisible."""
+        raise NotImplementedError
+
+    def recover(self, token: str, tags: Dict[str, str], release_by: datetime) -> str:
+        """The ID RunInstances gave, or gives, under token: the same call
+        again, which the provider answers idempotently with the same
+        instance. Raises when it doesn't answer."""
+        raise NotImplementedError
+
+    def find(self, tags: Dict[str, str]) -> List["Instance"]:
+        """Every instance carrying all of tags, without deleting any."""
         return []
 
 
@@ -291,6 +308,7 @@ class Instance(NamedTuple):
     region: str
     tags: Dict[str, str]
     created: str = ""
+    auto_release: str = ""  # the provider's AutoReleaseTime, when set
 
 
 class EcsApi(ABC):
@@ -320,6 +338,8 @@ class EcsApi(ABC):
 # ahead.
 MIN_AUTO_RELEASE = timedelta(minutes=31)
 TAG_TOKEN = "circumvolve-token"
+# The statuses DescribeInstances may give an instance on its way out.
+GONE_STATUSES = ("Deleted", "Released", "Terminated")
 
 
 def console_host_key(text: str) -> Optional[str]:
@@ -338,19 +358,28 @@ def console_host_key(text: str) -> Optional[str]:
     return keys[0] if keys else None
 
 
+def auto_release_str(release_by: datetime) -> str:
+    return release_by.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class AlibabaVantage(VantagePoint):
     """An Alibaba Cloud ECS instance per lease (China, §19.10): a fresh IP
     each time, in the region the hosts file names. Each instance carries
     the run's tags and its RunInstances token as a tag, and an auto-release
     time the coordinator sets from the run's remaining VPS-hours, so the
     provider releases it even if every coordinator is gone. Its SSH host key
-    comes from its console output; only if that never shows one within the
-    first half of the provisioning deadline is the first key seen pinned,
-    for this instance the run just created."""
+    comes from its console output. Only when the hosts file opts this
+    vantage point in (allow_first_use_host_key) is the first key seen
+    pinned, for an instance the run just created, when the console shows
+    none within half the provisioning deadline; otherwise the provision
+    fails, and the instance is deleted."""
 
     provisioned = True
     REQUIRED = ("region", "image_id", "instance_type", "security_group_id", "vswitch_id", "key_pair_name",
                 "ssh_user", "ssh_key_file")
+    # How often a RunInstances that failed is asked again, under its token,
+    # within acquire(); the coordinator keeps asking after.
+    RECOVER_TRIES = 3
 
     def __init__(self, name: str, cfg: dict, api: EcsApi,
                  host_factory: Callable[[str, Optional[str], bool], RemoteHost],
@@ -362,6 +391,7 @@ class AlibabaVantage(VantagePoint):
             raise ValueError(f"vantage point {name}: missing {', '.join(missing)}")
         self.name, self.country, self.cfg, self.api = name, country, cfg, api
         self.region = cfg["region"]
+        self.allow_tofu = bool(cfg.get("allow_first_use_host_key", False))
         self.host_factory = host_factory
         self.timeout, self.poll_s, self.clock, self.sleep, self.utcnow = \
             provision_timeout_s, poll_s, clock, sleep, utcnow
@@ -375,25 +405,36 @@ class AlibabaVantage(VantagePoint):
             "internet_max_bandwidth_out": int(c.get("bandwidth_out_mbps", 10)),
         }
 
+    def _run(self, token: str, tags: Dict[str, str], release_by: datetime) -> str:
+        return self.api.run_instance(self.region, self.params(), {**tags, TAG_TOKEN: token},
+                                     auto_release_str(release_by), f"qg-{self.name}", token)
+
+    def recover(self, token, tags, release_by) -> str:
+        return self._run(token, tags, release_by)
+
     def acquire(self, tags, release_by, token="", created=lambda iid: None) -> Lease:
         if release_by < self.utcnow() + MIN_AUTO_RELEASE:
             raise ValueError(f"{self.name}: an auto-release before {MIN_AUTO_RELEASE} from now isn't allowed")
-        auto = release_by.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         token = token or os.urandom(8).hex()
-        tags = {**tags, TAG_TOKEN: token}
         try:
-            iid = self.api.run_instance(self.region, self.params(), tags, auto, f"qg-{self.name}", token)
+            iid = self._run(token, tags, release_by)
         except Exception as e:
-            # The call may have created the instance before failing: find
-            # it by its token's tag, and delete it.
-            try:
-                found = [i.id for i in self.api.describe(self.region, tags={TAG_TOKEN: token})]
-            except Exception:
-                raise ProvisionError(f"{self.name}: RunInstances: {e}; and looking it up by token failed",
-                                     [], False) from e
-            for i in found:
-                created(i)
-            raise ProvisionError(f"{self.name}: RunInstances: {e}", found, self.delete_ids(found)) from e
+            # The call may have created the instance before failing. Asking
+            # again under the same token is idempotent: it answers with that
+            # instance's ID, or creates the one the first call didn't.
+            iid = None
+            for _ in range(self.RECOVER_TRIES):
+                self.sleep(self.poll_s)
+                try:
+                    iid = self.recover(token, tags, release_by)
+                    break
+                except Exception:
+                    continue
+            if iid is None:
+                raise ProvisionError(f"{self.name}: RunInstances: {e}; no ID under token {token} yet", [],
+                                     False) from e
+            created(iid)
+            raise ProvisionError(f"{self.name}: RunInstances: {e}", [iid], self.delete_confirmed(iid)) from e
         created(iid)
         until = self.clock() + self.timeout  # one deadline for both waits
         try:
@@ -402,7 +443,7 @@ class AlibabaVantage(VantagePoint):
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
-            raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_ids([iid])) from e
+            raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid)) from e
 
     def _wait_running(self, iid: str, until: float) -> str:
         while True:
@@ -424,8 +465,10 @@ class AlibabaVantage(VantagePoint):
                     key = None
                 if key:
                     host, source = self.host_factory(ip, key, False), "console"
-                elif self.clock() >= tofu_after:
-                    host, source = self.host_factory(ip, None, True), "first use"
+                elif self.allow_tofu and self.clock() >= tofu_after:
+                    logger.warning("%s: %s showed no host key on its console; pinning the first key seen, as "
+                                   "the hosts file allows", self.name, iid)
+                    host, source = self.host_factory(ip, None, True), "first-use"
             if host is not None:
                 try:
                     if host.run(["true"], 30).code == 0:
@@ -433,31 +476,39 @@ class AlibabaVantage(VantagePoint):
                 except RemoteError:
                     pass
             if self.clock() >= until:
+                if host is None:
+                    raise RemoteError(f"{iid} showed no SSH host key on its console within {self.timeout:.0f}s, "
+                                      "and first use isn't allowed for this vantage point")
                 raise RemoteError(f"{ip} took no SSH command within {self.timeout:.0f}s")
             self.sleep(min(self.poll_s, max(0.0, until - self.clock())))
 
-    def delete_ids(self, ids: List[str]) -> bool:
-        if not ids:
-            return True
+    def delete(self, instance_id: str) -> bool:
         try:
-            present = [i.id for i in self.api.describe(self.region, ids=list(ids))]
-            if present:
-                self.api.delete(self.region, present)
-            return not self.api.describe(self.region, ids=list(ids))
+            self.api.delete(self.region, [instance_id])
+            return True
         except Exception as e:
-            logger.error("%s: deleting %s: %s", self.name, ids, e)
+            logger.error("%s: deleting %s: %s", self.name, instance_id, e)
             return False
+
+    def confirm_gone(self, instance_id: str) -> Optional[bool]:
+        try:
+            got = self.api.describe(self.region, ids=[instance_id])
+        except Exception as e:
+            logger.error("%s: describing %s: %s", self.name, instance_id, e)
+            return None
+        return not any(i.id == instance_id and i.status not in GONE_STATUSES for i in got)
+
+    def delete_confirmed(self, instance_id: str) -> bool:
+        """A deletion accepted, then the instance's absence by its ID."""
+        return self.delete(instance_id) and self.confirm_gone(instance_id) is True
 
     def release(self, lease: Lease) -> None:
         lease.host.close()
-        if not self.delete_ids([lease.instance_id]):
+        if not self.delete_confirmed(lease.instance_id):
             raise RemoteError(f"{self.name}: {lease.instance_id} isn't confirmed deleted")
 
-    def sweep(self, tags: Dict[str, str]) -> List["Instance"]:
-        found = self.api.describe(self.region, tags=tags)
-        if found:
-            self.delete_ids([i.id for i in found])
-        return found
+    def find(self, tags: Dict[str, str]) -> List["Instance"]:
+        return self.api.describe(self.region, tags=tags)
 
 
 class AlibabaEcsApi(EcsApi):
@@ -520,7 +571,7 @@ class AlibabaEcsApi(EcsApi):
                 eip = getattr(getattr(i, "eip_address", None), "ip_address", None)
                 got = {t.tag_key: t.tag_value for t in (getattr(i.tags, "tag", None) or [])} if i.tags else {}
                 out.append(Instance(i.instance_id, i.status, (ips or [eip or ""])[0], region, got,
-                                    getattr(i, "creation_time", "") or ""))
+                                    getattr(i, "creation_time", "") or "", getattr(i, "auto_release_time", "") or ""))
             if page * 100 >= (body.total_count or 0):
                 return out
             page += 1
