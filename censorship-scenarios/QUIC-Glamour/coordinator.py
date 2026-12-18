@@ -29,7 +29,9 @@ socket (Client). It owns:
 - **Confirmation**: a spec at a success rate of at least one half runs k
   more times at the second vantage point, with its own controls; its
   success rate is the lower of the two, so it counts as an elite only if
-  both pass it.
+  both pass it. A run with one vantage point (Russia, until G4c adds a
+  second ISP) scores such a spec on that one, marks it unconfirmed, and
+  never calls it an elite.
 - **The budget** (Budget): an approved limit in in-country runs and
   VPS-hours. Before an evaluation dispatches anything, it reserves the
   worst case: both vantage points' batches with every retry, controls
@@ -397,10 +399,10 @@ class Config:
     def batch_s(self, late_after: float) -> float:
         return 3 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
 
-    def worst_runs(self) -> int:
+    def worst_runs(self, vantages: int = 2) -> int:
         """The most runs one spec can dispatch: three specs, k runs each,
-        every batch retried, at both vantage points."""
-        return 2 * (self.ls.void_retries + 1) * 3 * self.k
+        every batch retried, at each of the run's vantage points."""
+        return vantages * (self.ls.void_retries + 1) * 3 * self.k
 
 
 @dataclass
@@ -414,11 +416,12 @@ class _Held:
 
 
 class Coordinator:
-    def __init__(self, cfg: Config, server: vp.RemoteHost, primary: vp.VantagePoint, confirm: vp.VantagePoint,
+    def __init__(self, cfg: Config, server: vp.RemoteHost, primary: vp.VantagePoint,
+                 confirm: Optional[vp.VantagePoint],
                  ports: PortTable, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep):
         self.cfg, self.server, self.clock, self.sleep = cfg, server, clock, sleep
-        self.vps = {primary.name: primary, confirm.name: confirm}
+        self.vps = {v.name: v for v in (primary, confirm) if v is not None}
         self.primary, self.confirm = primary, confirm
         self.ports = ports
         self.budget = Budget(cfg.run_dir, clock)
@@ -548,13 +551,14 @@ class Coordinator:
         confirmed."""
         c = self.cfg
         now = self.clock()
-        hours = sum(self._batch_hours(v) for v in (self.primary, self.confirm))
+        hours = sum(self._batch_hours(v) for v in self.vps.values())
         try:
             with self._lock:
-                if self.stopped and (self.primary.provisioned or self.confirm.provisioned):
+                if self.stopped and any(v.provisioned for v in self.vps.values()):
                     raise LimitReached(self.stopped)
                 live_n = sum(1 for h in self.held.values() if not h.released and h.lease.provisioned)
-                res = self.budget.reserve(c.worst_runs(), hours, now, live_n, c.ls.release_estimate_s)
+                res = self.budget.reserve(c.worst_runs(len(self.vps)), hours, now, live_n,
+                                          c.ls.release_estimate_s)
         except LimitReached as e:
             self.budget.note_limit(str(e))
             return {"void": f"the run's approved live work is used up: {e}", "limit_reached": True}
@@ -562,9 +566,9 @@ class Coordinator:
             p = self._confirmed_batch(self.primary, spec, res, deadline)
             if "void" in p:
                 return p
-            out = {"primary": p, "confirm": None, "evidence": live.EVIDENCE}
+            out = {"primary": p, "confirm": None}
             rate = p["success_rate"]
-            if rate >= live.PASS_RATE:
+            if rate >= live.PASS_RATE and self.confirm is not None:
                 cf = self._confirmed_batch(self.confirm, spec, res, deadline)
                 if "void" in cf:
                     return {"void": f"confirmation at {self.confirm.name}: {cf['void']}",
@@ -573,7 +577,11 @@ class Coordinator:
                 rate = min(rate, cf["success_rate"])
             out["success_rate"] = rate
             out["confirmed"] = out["confirm"] is not None
+            # At one half on a single vantage point, with no second to
+            # confirm it: scored, but no elite until confirmed (§19.3, G4c).
+            out["unconfirmed"] = rate >= live.PASS_RATE and not out["confirmed"]
             out["elite"] = out["confirmed"] and rate >= live.PASS_RATE
+            out["evidence"] = live.evidence(out["unconfirmed"])
             return out
         finally:
             self.budget.free(res)

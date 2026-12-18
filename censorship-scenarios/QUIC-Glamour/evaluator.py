@@ -594,6 +594,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
                     "stage": "gate", "error": got["stopped"], "loopback": _summary(runs), **info, **extra,
                     "gate": got["gate"]})
             rates["ladder_rate"] = rate
+            rates.update(got["metrics"])
             rate = got["success_rate"]
             stage = "live"
             extra.update(got["artifacts"])
@@ -638,18 +639,22 @@ def in_country(snap: snapshot.Snapshot, data: bytes, content_hash: str, results:
     if got.get("void"):
         return {"void": got["void"], "artifacts": {**gate_art, "limit_reached": str(bool(got.get("limit_reached")))}}
     dis = records.note_disagreement(content_hash, data.decode("utf-8", "replace"), d, got)
+    unconfirmed = bool(got.get("unconfirmed"))
+    records.note_result(content_hash, got)
     art = {
         **gate_art,
         "in_country": json.dumps({k: got.get(k) for k in ("primary", "confirm")}, sort_keys=True),
-        "confirmed": str(got.get("confirmed")),
-        "elite": str(got.get("elite")),
-        "evidence": live.EVIDENCE,
+        "confirmed": str(bool(got.get("confirmed"))),
+        "unconfirmed": str(unconfirmed),
+        "elite": str(bool(got.get("elite"))),
+        "evidence": live.evidence(unconfirmed),
         "fitness": "the in-country success rate, the lower of the two vantage points' when confirmed",
     }
     if dis:
         art["disagreement"] = (f"{dis['direction']}: {d.rung} said {'pass' if d.passed else 'block'}, the censor "
                                f"{'passed' if dis['censor_verdict']['passed'] else 'blocked'} it")
-    return {"success_rate": float(got["success_rate"]), "artifacts": art}
+    return {"success_rate": float(got["success_rate"]), "artifacts": art,
+            "metrics": {"unconfirmed": 1.0 if unconfirmed else 0.0, "elite": 1.0 if got.get("elite") else 0.0}}
 
 
 # The stages whose result is the candidate's own, and is cached once

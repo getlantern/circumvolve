@@ -52,6 +52,14 @@ PASS_RATE = 0.5
 # What a G4b elite is evidence of (§19.10).
 EVIDENCE = ("evidence about the censor only: the in-country client is glamour-loop, not the production stack, "
             "so no G4b elite becomes a track before G4b2's production-stack check (§19.4, §19.10)")
+UNCONFIRMED = ("UNCONFIRMED: it passed at one vantage point and the run has no second to confirm it at, so it "
+               "isn't an elite and can't be promoted until a second vantage point confirms it (§19.3, G4c)")
+
+
+def evidence(unconfirmed: bool) -> str:
+    """What a live result is evidence of, saying so when it is
+    unconfirmed."""
+    return f"{UNCONFIRMED}. {EVIDENCE}" if unconfirmed else EVIDENCE
 
 
 @dataclass
@@ -232,6 +240,18 @@ class Records:
         self.dir = os.path.join(run_dir, "live")
         self.gate_path = os.path.join(self.dir, "gate.json")
         self.disagreements_path = os.path.join(self.dir, "disagreements.jsonl")
+        self.results_path = os.path.join(self.dir, "results.json")
+
+    def note_result(self, content_hash: str, live_result: dict) -> None:
+        """A spec's in-country outcome, keyed by content hash, so the report
+        can say which results are unconfirmed."""
+        with _locked(self.results_path):
+            got = _read_json(self.results_path, {})
+            got[content_hash] = {"at": now_iso(), "success_rate": live_result["success_rate"],
+                                 "confirmed": bool(live_result.get("confirmed")),
+                                 "unconfirmed": bool(live_result.get("unconfirmed")),
+                                 "elite": bool(live_result.get("elite"))}
+            write_json(self.results_path, got)
 
     def note_gate(self, content_hash: str, d: Decision) -> None:
         with _locked(self.gate_path):
@@ -275,7 +295,13 @@ class Records:
                 dis = [json.loads(l) for l in f if l.strip()]
         except OSError:
             pass
+        res = _read_json(self.results_path, {})
         return {
+            "in_country": len(res),
+            "elites": sorted(h for h, v in res.items() if v.get("elite")),
+            # Passed at one vantage point with no second to confirm them:
+            # not elites, and not promotable until confirmed.
+            "unconfirmed": sorted(h for h, v in res.items() if v.get("unconfirmed")),
             "gated": len(g),
             "gate_passed": kinds.count("pass"),
             "gate_stopped": kinds.count("stopped"),

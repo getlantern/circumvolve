@@ -177,7 +177,7 @@ def ls(**kw):
 
 
 def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval=(1000, 10.0), provisioned=None,
-         ecs=None):
+         ecs=None, one_vantage=False):
     clock = clock or Clock()
     world = world or World(clock)
     run_dir = str(tmp_path / "run")
@@ -205,6 +205,8 @@ def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval
     else:
         primary = vp.StandingVantage(f"{country}-primary", country, FakeHost("198.51.100.20", world, "vantage"))
         confirm = vp.StandingVantage(f"{country}-confirm", country, FakeHost("198.51.100.21", world, "vantage"))
+    if one_vantage:
+        confirm = None
     ports = co.PortTable(str(tmp_path / "state" / "ports.json"), s.port_low, s.port_high, s.cooldown(country),
                          clock=clock, sleep=clock.sleep)
     c = co.Coordinator(cfg, server, primary, confirm, ports, clock=clock, sleep=clock.sleep)
@@ -760,10 +762,15 @@ def test_hosts_files_carry_no_secrets_and_two_vantage_points():
     with pytest.raises(vp.Refused, match="secret"):
         vp.load_hosts(hosts_cfg(server={"address": "a", "ssh_user": "u", "ssh_key_file": "k", "password": "p"}),
                       "cn", "/kh", ssh=ssh)
+    # Russia starts on one standing machine; China must name both.
     one = hosts_cfg()
     del one["ru"]["confirm"]
+    h = vp.load_hosts(one, "ru", "/kh", ssh=ssh)
+    assert h.confirm is None and h.primary.name == "ru-primary"
+    one = hosts_cfg()
+    del one["cn"]["confirm"]
     with pytest.raises(ValueError, match="second vantage point"):
-        vp.load_hosts(one, "ru", "/kh", ssh=ssh)
+        vp.load_hosts(one, "cn", "/kh", ecs=FakeEcs(Clock()), ssh=ssh)
     same = hosts_cfg()
     same["ru"]["confirm"]["address"] = "198.51.100.20"
     with pytest.raises(ValueError, match="second machine"):
@@ -1006,3 +1013,72 @@ def test_the_hard_stop_counts_the_time_live_instances_take_to_release(tmp_path):
     assert t.c.budget.vps_hours(t.clock()) < 1.0
     t.c.tick()
     assert t.ecs.instances == {} and "VPS-hours" in t.c.stopped
+
+
+# One vantage point (Russia before G4c) and two.
+
+def test_one_vantage_point_scores_but_never_confirms(tmp_path):
+    t = make(tmp_path, country="ru", one_vantage=True, approval=(27, 0.0))
+    # Its worst case is one vantage point's, 18 runs: at 36 neither evaluation would fit.
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out["success_rate"] == 1.0 and out["confirm"] is None
+    assert out["unconfirmed"] and not out["confirmed"] and not out["elite"]
+    assert out["evidence"].startswith("UNCONFIRMED") and live.EVIDENCE in out["evidence"]
+    assert {a[a.index("--server") + 1].split(":")[0] for a in t.world.clients} == {"192.0.2.1"}
+    assert t.c.budget.state["runs_used"] == 9
+    # Below one half there is nothing to confirm, so nothing unconfirmed.
+    t.world.policy = lambda s: "block" if s in (co.EMPTY_SPEC, CANDIDATE) else "pass"
+    out = t.c.evaluate(CANDIDATE, "h2")
+    assert out["success_rate"] == 0 and not out["unconfirmed"] and not out["elite"]
+    assert out["evidence"] == live.EVIDENCE
+
+
+def test_two_vantage_points_confirm_within_the_run(tmp_path):
+    for country in ("ru", "cn"):
+        t = make(tmp_path / country, country=country)
+        out = t.c.evaluate(CANDIDATE, "h")
+        assert out["confirmed"] and out["elite"] and not out["unconfirmed"]
+        assert out["primary"]["vantage"] != out["confirm"]["vantage"]
+        assert out["evidence"] == live.EVIDENCE
+    # China's two instances come up in their own regions.
+    regions = {i["region"] for i in t.ecs.instances.values()}
+    assert regions == {"cn-hangzhou", "cn-shanghai"}
+
+
+def test_the_report_names_unconfirmed_results(tmp_path):
+    r = live.Records(str(tmp_path))
+    r.note_result("a", {"success_rate": 1.0, "unconfirmed": True})
+    r.note_result("b", {"success_rate": 1.0, "confirmed": True, "elite": True})
+    r.note_result("c", {"success_rate": 0.0})
+    rep = r.report()
+    assert rep["unconfirmed"] == ["a"] and rep["elites"] == ["b"] and rep["in_country"] == 3
+
+
+def test_the_evaluator_marks_an_unconfirmed_result(live_run, tmp_path):
+    out = {"success_rate": 1.0, "primary": {"vantage": "ru-primary"}, "confirm": None, "confirmed": False,
+           "unconfirmed": True, "elite": False}
+    r, _ = run_live(live_run, tmp_path, lambda n: {"passed": True, "success_rate": 1.0}, out)
+    assert r.metrics["success_rate"] == 1.0 and r.metrics["unconfirmed"] == 1.0 and r.metrics["elite"] == 0.0
+    assert r.artifacts["unconfirmed"] == "True" and r.artifacts["elite"] == "False"
+    assert r.artifacts["evidence"].startswith("UNCONFIRMED")
+    assert live.Records(live_run.run_dir).report()["unconfirmed"] == ["c" * 64]
+    confirmed = {**out, "confirm": {"vantage": "ru-confirm"}, "confirmed": True, "unconfirmed": False, "elite": True}
+    r, _ = run_live(live_run, tmp_path, lambda n: {"passed": True, "success_rate": 1.0}, confirmed)
+    assert r.metrics["unconfirmed"] == 0.0 and r.metrics["elite"] == 1.0 and r.artifacts["evidence"] == live.EVIDENCE
+    assert live.Records(live_run.run_dir).report()["unconfirmed"] == []
+
+
+def test_a_void_confirmation_voids_the_spec(tmp_path):
+    clock = Clock()
+    t = make(tmp_path, clock=clock)
+
+    def policy(spec):
+        at_confirm = t.c.held.get("cn-confirm") is not None and t.c.held["cn-confirm"].busy
+        if spec == POSITIVE:
+            return "block" if at_confirm else "pass"  # the second path is broken
+        return "block" if spec == co.EMPTY_SPEC else "pass"
+
+    t.world.policy = policy
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and out["void"].startswith("confirmation at cn-confirm")
+    assert "success_rate" not in out and out["primary"]["success_rate"] == 1.0

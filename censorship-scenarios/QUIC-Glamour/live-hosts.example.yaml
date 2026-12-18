@@ -38,8 +38,11 @@ cn:
     ssh_user: root
     ssh_key_file: ~/.ssh/qg-live
 
-# Russia: standing machines, never provisioned or released. The
-# confirmation vantage point must be a second machine.
+# Russia: standing machines, never provisioned or released. confirm is
+# optional: without it, results at one half or above are scored but marked
+# unconfirmed, and aren't elites until a second machine (another ISP)
+# confirms them. When given, it must be a second machine. China must name
+# both, in different regions where Alibaba Cloud allows it.
 ru:
   primary:
     kind: standing

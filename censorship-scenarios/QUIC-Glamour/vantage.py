@@ -28,6 +28,7 @@ one (a password, a secret, an access key) is refused.
 """
 
 import json
+import logging
 import os
 import posixpath
 import shlex
@@ -36,6 +37,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, NamedTuple, Optional
+
+logger = logging.getLogger(__name__)
 
 # The tags every instance a live run provisions carries.
 TAG_SCENARIO = "circumvolve"
@@ -445,16 +448,25 @@ def _no_secrets(d, where="hosts file") -> None:
 class Hosts:
     server: RemoteHost
     primary: VantagePoint
-    confirm: VantagePoint
+    # None when the country has one vantage point so far: its results stay
+    # unconfirmed (§19.10, G4c).
+    confirm: Optional[VantagePoint]
+
+
+# Countries whose live runs must confirm within the run: China's vantage
+# points are provisioned per run, so a second costs nothing to arrange.
+CONFIRM_REQUIRED = ("cn",)
 
 
 def load_hosts(cfg: dict, country: str, known_hosts: str, provision_timeout_s: float = 600.0,
                ecs: Optional[EcsApi] = None,
                ssh: Optional[Callable[[str, str, str], RemoteHost]] = None) -> Hosts:
-    """The test server and the country's two vantage points from a hosts
-    file's contents. Refuses Iran, a missing confirmation vantage point
-    (§19.3: an elite is confirmed at a second one), and anything that looks
-    like a secret."""
+    """The test server and the country's vantage points from a hosts file's
+    contents: a primary, and a confirmation vantage point where there is
+    one. Russia starts on one standing machine (§19.8, §19.10), and its
+    results stay unconfirmed until a second at another ISP is configured;
+    China provisions both per run, so it must name both. Refuses Iran, and
+    anything that looks like a secret."""
     _no_secrets(cfg)
     if country == "ir":
         raise Refused("Iran has no vantage point yet (§19.10): it comes later")
@@ -469,6 +481,9 @@ def load_hosts(cfg: dict, country: str, known_hosts: str, provision_timeout_s: f
     for role in ("primary", "confirm"):
         v = vps.get(role)
         if not v:
+            if role == "confirm" and country not in CONFIRM_REQUIRED:
+                out[role] = None
+                continue
             raise ValueError(f"hosts file: {country}.{role} is required: a spec at a success rate of one half "
                              "is confirmed at a second vantage point before it counts (§19.3)")
         name = f"{country}-{role}"
@@ -486,9 +501,14 @@ def load_hosts(cfg: dict, country: str, known_hosts: str, provision_timeout_s: f
             out[role] = StandingVantage(name, country, ssh(v["address"], v["ssh_user"], v["ssh_key_file"]))
         else:
             raise ValueError(f"hosts file: {country}.{role}.kind must be alibaba or standing, not {kind!r}")
-    if out["primary"].provisioned is False and out["confirm"].provisioned is False and \
+    c = out["confirm"]
+    if c is not None and not out["primary"].provisioned and not c.provisioned and \
             vps["primary"].get("address") == vps["confirm"].get("address"):
         raise ValueError(f"hosts file: {country}'s confirmation vantage point must be a second machine")
+    if c is not None and out["primary"].provisioned and c.provisioned and \
+            vps["primary"].get("region") == vps["confirm"].get("region"):
+        logger.warning("%s's two vantage points share region %s: confirm in another where the provider allows it",
+                       country, vps["primary"].get("region"))
     return Hosts(server, out["primary"], out["confirm"])
 
 
