@@ -53,7 +53,10 @@ socket (Client). It owns:
   waits, bounded, for provisions in flight, releases what it holds, and
   leaves anything still unresolved open in the ledger for the next start. The limit
   comes from the run's approvals file, which only `coordinator.py
-  approve` writes: nothing the run does raises it.
+  approve` writes: nothing the run does raises it. An approval lowered
+  below what is charged stops the run, and the stop, saved with the
+  lowered baseline, holds across restarts until a new approval. A stopped
+  or shutting-down coordinator never resends RunInstances.
 - **One per run**: `serve` holds the run's instance lock, and `sweep`
   refuses while it is held. The socket is 0600, in the run's directory or
   a 0700 directory of the user's, and refuses a peer of another UID.
@@ -573,9 +576,16 @@ class Budget:
             self.state["limit_reached"].append({"at": live.now_iso(), "why": why})
             self._save()
 
-    def note_stop(self, why: str) -> None:
+    def note_stop(self, why: str, **fields) -> None:
+        """Records a stop, and any other state fields, in one save."""
         with self._lock:
             self.state["stops"].append({"at": live.now_iso(), "why": why})
+            self.state.update(fields)
+            self._save()
+
+    def put(self, **fields) -> None:
+        with self._lock:
+            self.state.update(fields)
             self._save()
 
 
@@ -762,6 +772,11 @@ class Coordinator:
         # The approval last seen, persisted, so a cut made while the
         # coordinator was down is seen as a cut on restart.
         self._approval_seen = self.budget.state.get("approval_seen")
+        # A stop for a cut approval, saved with the lowered baseline, stands
+        # across restarts until a new approval is recorded.
+        cut = self.budget.state.get("cut")
+        if cut and cut.get("approval") == self.budget.limit():
+            self.stopped = cut["why"]
         # Every live run's directory, by run ID, for sweep_all.
         self.registry = registry or os.path.join(os.path.dirname(ports.path), "runs.json")
 
@@ -991,6 +1006,10 @@ class Coordinator:
                 # overlapping resolvers resend at most once.
                 if resend_used(budget.state["instances"].get(resend)):
                     return False
+                if self.stopped:
+                    # Stopped or shutting down: nothing that could create an
+                    # instance. The entry keeps its window.
+                    return False
                 if resend not in budget.state["instances"]:
                     try:
                         budget.charge(resend, e["vantage"], e["region"], requested, {vp.TAG_TOKEN: key},
@@ -1097,12 +1116,13 @@ class Coordinator:
         and with backoff, the deletions and refunds."""
         now, mono = self.clock(), self.mono()
         with self._lock:
-            lim = self.budget.limit()["vps_hours"]
+            approval = self.budget.limit()
+            lim = approval["vps_hours"]
             lowered = self._approval_seen is not None and lim < self._approval_seen
-            if lim != self._approval_seen:
-                self._approval_seen = lim
-                self.budget.state["approval_seen"] = lim
-                self.budget._save()
+            # A new baseline is saved with the stop it causes, if any, so a
+            # crash between them can't turn a cut into a temporary block.
+            seen = {"approval_seen": lim} if lim != self._approval_seen else {}
+            self._approval_seen = lim
             over = self.budget.vps_hours() > lim
             # Over the limit through a charge raised while its deletion is
             # pending (an unbounded or adopted instance), provisioning is
@@ -1112,12 +1132,17 @@ class Coordinator:
             self.blocked = f"charges exceed the {lim:g} approved VPS-hours until pending deletions resolve" \
                 if over else None
             if self.teardown_at is not None and now >= self.teardown_at:
-                detached = self._stop("the run's teardown deadline passed")
+                detached = self._stop("the run's teardown deadline passed", **seen)
             elif over and lowered:
-                detached = self._stop(f"the approval was lowered to {lim:g} VPS-hours, below what is charged")
+                why = f"the approval was lowered to {lim:g} VPS-hours, below what is charged"
+                detached = self._stop(why, cut={"why": why, "approval": approval}, **seen)
             elif over:
+                if seen:
+                    self.budget.put(**seen)
                 detached = [self._detach(n) for n in list(self.held)]
             else:
+                if seen:
+                    self.budget.put(**seen)
                 detached = []
                 for name, h in list(self.held.items()):
                     if h.released:
@@ -1149,12 +1174,15 @@ class Coordinator:
                 wait = min(RESOLVE_BACKOFF_S[1], max(RESOLVE_BACKOFF_S[0], 2 * wait))
                 self._backoff[k] = (mono + wait, wait)
 
-    def _stop(self, why: str) -> List[_Held]:
+    def _stop(self, why: str, **fields) -> List[_Held]:
         """Stops provisioning and detaches every held instance; called with
-        the lock, the caller releases what it returns (_finish) after."""
+        the lock, the caller releases what it returns (_finish) after.
+        fields are saved to the ledger with the stop."""
         if self.stopped is None:
             self.stopped = why
-            self.budget.note_stop(why)
+            self.budget.note_stop(why, **fields)
+        elif fields:
+            self.budget.put(**fields)
         return [self._detach(n) for n in list(self.held)]
 
     def shutdown(self, why: str = "the run ended", wait_s: Optional[float] = None) -> List[str]:
@@ -1567,9 +1595,13 @@ class Coordinator:
                                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", c.forbidden_domain,
                                         "--arrivals", arr_path], out_path)
             try:
-                self.ports.hold(ports, server=self.server.address, owner=owner, until=self.clock() + lifetime)
                 self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
                                             "started": self.clock()})
+                # A spawn that stalled past the hold may have lost a port to
+                # another lease: the server just started is stopped (finally).
+                if not self.ports.hold(ports, server=self.server.address, owner=owner,
+                                       until=self.clock() + lifetime):
+                    raise vp.RemoteError(f"{label}: the server ports' lease was lost during the spawn")
                 self._wait_ready(out_path)
                 h.lease.host.put(spec_path, data)
                 argv = [binary, "client", "--spec", spec_path, "--server", f"{self.server.address}:{ports[0]}",

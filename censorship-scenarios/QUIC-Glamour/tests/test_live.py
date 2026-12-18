@@ -3665,7 +3665,7 @@ def test_cleanup_defers_a_second_signal(tmp_path):  # 4974974295
     with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}):
         code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
                                            call=call, sleep=lambda s: None)
-    assert calls == ["sweep", "report"] and code == 0
+    assert calls == ["sweep", "report"] and code == 128 + signal.SIGTERM
 
 
 def test_a_stalled_lease_is_not_spawned_on(tmp_path):  # 4975911321
@@ -3761,6 +3761,142 @@ def test_an_instance_running_only_after_the_timeout_is_checked(tmp_path):
                           lambda ip, k, tf: FakeHost(ip, None, "v"), provision_timeout_s=30, poll_s=1, clock=clock,
                           sleep=clock.sleep, utcnow=utc)
     ecs.no_ip = True
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
+    assert e.value.unbounded
+
+
+# Review of fe3c6c5.
+
+def test_shutdown_never_resends_runinstances(tmp_path):
+    # An entry with no ID whose resend didn't fit; the approval is raised, so
+    # it would fit now, but the coordinator is shutting down.
+    t = make(tmp_path, approval=(1000, 1.0), settings=ls(void_retries=0), one_vantage=True)
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    assert rkey not in t.c.budget.state["instances"]
+    down["on"] = False
+    co.approve(t.run_dir, 1000, 5.0, "op")
+    attempts = list(t.attempts)
+    left = t.c.shutdown("the run ended", wait_s=0)
+    assert t.attempts == attempts and key in left and rkey not in t.c.budget.state["instances"]
+    # And no tick resends while stopped.
+    t.clock.t += 700
+    t.c.tick()
+    assert t.attempts == attempts
+
+
+def test_a_cut_approval_stays_stopped_across_a_restart(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    t.c.tick()
+    t.ecs.undeletable = set(t.ecs.instances)  # its instances outstanding: over the cut
+    co.approve(t.run_dir, 1000, 1.5, "operator", "cut")
+    t.c.tick()
+    assert t.c.stopped and "lowered" in t.c.stopped
+
+    def restart():
+        c = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock,
+                           sleep=t.clock.sleep, mono=t.clock)
+        c.start()
+        return c
+
+    c2 = restart()
+    assert c2.stopped and "lowered" in c2.stopped
+    # The deletions resolve, and what is left would fit a new instance: still
+    # nothing is provisioned.
+    t.ecs.undeletable = set()
+    t.clock.t += 700
+    c2.tick()
+    assert c2.budget.open_keys() == [] and c2.budget.left_s() > 2 * vp.MIN_AUTO_RELEASE.total_seconds()
+    n = t.ecs.n
+    assert c2.evaluate(CANDIDATE, "h2").get("limit_reached") and t.ecs.n == n
+    # A new approval lifts it, from the next start.
+    co.approve(t.run_dir, 1000, 1.5, "operator", "resume")
+    assert restart().stopped is None
+
+
+def test_a_lease_lost_during_the_spawn_stops_its_server(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real = t.server.spawn
+    stolen = {}
+
+    def stall(argv, out):
+        h = real(argv, out)
+        if not stolen:
+            t.clock.t += 10_000  # the spawn stalls past the hold, and another run takes the ports
+            table = json.load(open(t.c.ports.path))
+            active = table[f"active|{t.server.address}"]
+            for p in list(active):
+                active[p] = stolen[p] = {"until": t.clock() + 3600, "owner": "thief"}
+            live.write_json(t.c.ports.path, table)
+            stolen["handle"] = h
+        return h
+
+    t.server.spawn = stall
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and "lease was lost" in out["void"]
+    assert not t.world.servers[stolen.pop("handle")]["live"] and t.world.clients == []
+    active = json.load(open(t.c.ports.path))[f"active|{t.server.address}"]
+    assert all(active[p] == e for p, e in stolen.items())  # the thief's holds stand
+
+
+def _signal_during_cleanup(tmp_path, at, sigs):
+    calls = []
+
+    def call(argv):
+        calls.append(argv[-2])
+        if argv[-2] in at:
+            os.kill(os.getpid(), sigs[at.index(argv[-2])])
+        return 0
+
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}):
+        try:
+            code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
+                                               call=call, sleep=lambda s: None)
+        except KeyboardInterrupt:
+            pytest.fail(f"a SIGINT during cleanup wasn't deferred (calls {calls})")
+    return code, calls
+
+
+def test_a_cleanup_signal_sets_the_status_and_the_first_stands(tmp_path):
+    import signal
+
+    code, calls = _signal_during_cleanup(tmp_path, ["sweep"], [signal.SIGTERM])
+    assert calls == ["sweep", "report"] and code == 143
+    code, calls = _signal_during_cleanup(tmp_path, ["sweep", "report"], [signal.SIGTERM, signal.SIGHUP])
+    assert calls == ["sweep", "report"] and code == 143
+
+
+def test_sigint_during_cleanup_is_deferred(tmp_path):
+    import signal
+
+    before = signal.getsignal(signal.SIGINT)
+    code, calls = _signal_during_cleanup(tmp_path, ["sweep", "report"], [signal.SIGINT, signal.SIGTERM])
+    assert calls == ["sweep", "report"] and code == 128 + signal.SIGINT
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+def test_a_later_release_time_reported_while_pending_is_unbounded(tmp_path):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    # Pending through the whole wait, with a later AutoReleaseTime; every
+    # lookup after the wait's fails.
+    ecs = FakeEcs(clock, polls=10 ** 6)
+    ecs.report_auto = "2999-01-01T00:00:00Z"
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, ecs,
+                          lambda ip, k, tf: FakeHost(ip, None, "v"), provision_timeout_s=30, poll_s=1, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    real = ecs.describe
+    seen = []
+
+    def describe(region, ids=None, tags=None):
+        seen.append(1)
+        if len(seen) > 1:
+            raise RuntimeError("API down")
+        return real(region, ids, tags)
+
+    ecs.describe = describe
     with pytest.raises(vp.ProvisionError) as e:
         v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
     assert e.value.unbounded

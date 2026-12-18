@@ -162,10 +162,13 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
             code = search.returncode
     finally:
         # Every step is bounded, and the coordinator's shutdown and the
-        # sweep run even if the search won't exit. A further signal during
-        # cleanup is noted and ignored: the first one's status stands.
+        # sweep run even if the search won't exit. A signal during cleanup
+        # (SIGINT too) is deferred: cleanup finishes, and the first one's
+        # status stands unless an earlier failure or signal set one.
         deferred = []
-        for sig in old:
+        cleanup_sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+        before = {sig: signal.getsignal(sig) for sig in cleanup_sigs}
+        for sig in cleanup_sigs:
             signal.signal(sig, lambda signum, frame: deferred.append(signum))
         try:
             if search is not None:
@@ -181,12 +184,15 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
                 cleanup.append(call(me + ["sweep", out]))
                 cleanup.append(call(me + ["report", out]))
             finally:
-                for sig, h in old.items():
-                    signal.signal(sig, h)
+                for sig in cleanup_sigs:
+                    signal.signal(sig, old.get(sig, before[sig]))
     # A failed cleanup isn't hidden behind a search that succeeded.
     if code == 0 and any(cleanup):
         print(f"the live run's cleanup failed (exit {[c for c in cleanup if c]})", file=sys.stderr)
-        return next(c for c in cleanup if c)
+        if not deferred:
+            return next(c for c in cleanup if c)
+    if code == 0 and deferred:
+        return 128 + deferred[0]
     return code
 
 

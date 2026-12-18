@@ -607,18 +607,19 @@ class AlibabaVantage(VantagePoint):
     def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:
             got = self.api.describe(self.region, ids=[iid])
-            if got and got[0].status == "Running":
+            if got:
                 # The run's whole VPS-hour bound rests on the provider
                 # releasing the instance when asked: it must report that,
-                # checked as soon as it runs, IP or not, so a bad report
-                # isn't lost to a later lookup that fails.
+                # checked in every lookup, IP or not, so a bad report isn't
+                # lost to a later lookup that fails. A later time is wrong in
+                # any status; a missing one only once it runs.
                 at = parse_utc(got[0].auto_release)
-                want = release_by.timestamp()
-                if at is None or at > want + AUTO_RELEASE_SLACK_S:
+                later = at is not None and at > release_by.timestamp() + AUTO_RELEASE_SLACK_S
+                if later or (at is None and got[0].status == "Running"):
                     raise Unbounded(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
                                     f"{auto_release_str(release_by)}: its cost isn't bounded")
-                if got[0].public_ip:
-                    return got[0].public_ip
+            if got and got[0].status == "Running" and got[0].public_ip:
+                return got[0].public_ip
             if self.clock() >= until:
                 raise RemoteError(f"instance {iid} not running with a public IP within {self.timeout:.0f}s")
             self.sleep(min(self.poll_s, max(0.0, until - self.clock())))
