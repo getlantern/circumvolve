@@ -59,6 +59,7 @@ class World:
         self.clients = []  # every client argv run
         self.runs = []  # (clock, vantage address, argv) of each
         self.run_s = 5.0  # what each batch's client takes on the clock
+        self.term_exits_after = 2  # /proc checks a SIGTERMed server survives; None ignores SIGTERM
 
     def verdicts(self, spec, k):
         v = self.policy(spec)
@@ -82,6 +83,10 @@ class FakeHost(vp.RemoteHost):
         if argv[0] == "cat" and argv[1].startswith("/proc/"):
             pid = argv[1].split("/")[2]
             srv = self.world.servers.get(pid)
+            if srv and srv["live"] and srv.get("dying") is not None:
+                srv["dying"] -= 1
+                if srv["dying"] < 0:
+                    srv["live"] = False
             if not srv or not srv["live"]:
                 return vp.CommandResult(1, "", "No such file or directory")
             return vp.CommandResult(0, "\x00".join(srv["argv"]) + "\x00", "")
@@ -144,9 +149,15 @@ class FakeHost(vp.RemoteHost):
         self.files[stdout_path] = b"ready 0.0.0.0:1\n"
         return h
 
-    def kill(self, handle):
+    def kill(self, handle, force=False):
+        # As a real process: SIGTERM is forwarded, and it exits a moment
+        # later (after two /proc checks); SIGKILL takes it at once.
         self.killed.append(handle)
-        self.world.servers[handle]["live"] = False
+        srv = self.world.servers[handle]
+        if force or self.world.term_exits_after == 0:
+            srv["live"] = False
+        elif srv["live"] and "dying" not in srv:
+            srv["dying"] = self.world.term_exits_after
 
     def close(self):
         self.closed += 1
@@ -166,6 +177,7 @@ class FakeEcs(vp.EcsApi):
         self.tokens = {}  # RunInstances is idempotent under its ClientToken
         self.report_auto = None  # what DescribeInstances reports as AutoReleaseTime, when set
         self.report_created = True  # whether DescribeInstances reports CreationTime (by the provider's clock)
+        self.no_ip = False  # Running, but never given a public IP
         self.acct = "acct-1"
         self.skew = 0.0  # the provider's clock minus ours
 
@@ -209,7 +221,8 @@ class FakeEcs(vp.EcsApi):
             running = i["polls"] <= 0
             i["polls"] -= 1
             auto = i.get("auto", "") if self.report_auto is None else self.report_auto
-            out.append(vp.Instance(iid, "Running" if running else "Pending", f"203.0.113.{self.n}" if running else "",
+            ip = f"203.0.113.{self.n}" if running and not self.no_ip else ""
+            out.append(vp.Instance(iid, "Running" if running else "Pending", ip,
                                    region, i["tags"], i["created"], auto))
         return out
 
@@ -793,6 +806,10 @@ class FakeChannel:
     def shutdown_write(self):
         pass
 
+    def send(self, b):
+        self.sent = getattr(self, "sent", b"") + b
+        return len(b)
+
     def close(self):
         self.closed = True
 
@@ -835,11 +852,11 @@ def test_ssh_host_commands_without_a_network():
     h.put("/tmp/qg/x.json", b"{}", 0o755)
     put = [e for e in execd if e[0] == "exec"][-1][1]
     assert put.startswith("mkdir -p /tmp/qg && cat > /tmp/qg/x.json && chmod 755")
-    assert [e for e in execd if e[0] == "stdin"][-1][1].written == b"{}"
+    assert [e for e in execd if e[0] == "stdin"][-1][1].channel.sent == b"{}"
     assert h.spawn(["glamour-loop", "server"], "/tmp/qg/o") == "4242"
     h.kill("4242")
     h.kill("1; rm -rf /")  # not a pid: nothing runs
-    assert [e for e in execd if e[0] == "exec"][-1][1] == "kill 4242 2>/dev/null || true"
+    assert [e for e in execd if e[0] == "exec"][-1][1] == "pkill -TERM -P 4242 2>/dev/null; kill -TERM 4242 2>/dev/null; true"
     h.close()
     assert execd[-1] == ("close",)
 
@@ -2300,12 +2317,20 @@ def test_an_adopted_instance_without_a_bounded_auto_release_is_deleted_at_once(t
         assert t.c.budget.state["instances"][t.c.budget.key_for(iid)]["unbounded"]
 
 
-def test_an_adopted_instance_that_doesnt_fit_stops_the_run_at_once(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.0))
+def test_an_adopted_instance_that_doesnt_fit_blocks_provisioning_until_it_resolves(tmp_path):
+    t = make(tmp_path, approval=(1000, 1.5))
     t.ecs.undeletable = {"i-1"}
     t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "tu")
-    t.c.sweep(vp.sweep_tags("r1"))  # charged to the teardown deadline: past a 1-hour approval
-    assert t.c.stopped and "adopted" in t.c.stopped
+    t.c.sweep(vp.sweep_tags("r1"))  # charged to the teardown deadline: past the approval
+    assert t.c.blocked and "adopted" in t.c.blocked and t.c.stopped is None
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and [c for c in t.ecs.calls if c[0] == "run"] == [("run", "i-1")]
+    # Its deletion goes through: provisioning resumes.
+    t.ecs.undeletable = set()
+    t.clock.t += 700
+    t.c.tick()
+    assert t.c.blocked is None and t.c.stopped is None
+    assert t.c.evaluate(CANDIDATE, "h2").get("elite")
 
 
 def test_other_credentials_never_refund(tmp_path):
@@ -3080,7 +3105,7 @@ def test_a_port_is_held_for_the_servers_whole_lifetime(tmp_path):  # 4974004770,
 
 def test_a_server_not_confirmed_stopped_keeps_its_ports_held(tmp_path):  # 4974023499
     t = make(tmp_path, settings=ls(void_retries=0))
-    t.server.kill = lambda handle: None  # the kill doesn't take
+    t.server.kill = lambda handle, force=False: None  # neither signal takes
     t.c.evaluate(CANDIDATE, "h")
     table = json.load(open(t.c.ports.path))
     active = table[f"active|{t.server.address}"]
@@ -3316,13 +3341,24 @@ def test_a_failing_created_callback_still_deletes(tmp_path):  # 4974004873
     assert e.value.deleted and ecs.instances == {}
 
 
-def test_an_instance_that_never_reports_its_release_is_unbounded(tmp_path):  # 4974004885
+def test_an_instance_reporting_no_release_time_once_running_is_unbounded(tmp_path):  # 4974004885
     t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
-    t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline
+    t.ecs.report_auto = ""  # Running, with no AutoReleaseTime
     t.ecs.undeletable = {"i-1"}
     t.c.evaluate(CANDIDATE, "h")
     e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
     assert e["unbounded"] and e["window_s"] >= t.c.teardown_at - e["start"]
+
+
+def test_a_timeout_before_any_report_keeps_the_requested_window(tmp_path):
+    t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
+    t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline: no report yet
+    t.ecs.undeletable = {"i-1"}  # and DeleteInstances slow to take
+    t.c.evaluate(CANDIDATE, "h")
+    e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
+    assert not e.get("unbounded") and e["window_s"] <= 2 * 3600 + co.CHARGE_MARGIN_S
+    t.c.tick()
+    assert t.c.stopped is None  # one slow provision doesn't end the run
 
 
 @pytest.mark.parametrize("s, want", [
@@ -3386,3 +3422,128 @@ def test_the_coverage_oracle_rejects_one_charge_for_two_instances(tmp_path):  # 
         assert_covered(b, ecs, lambda: c.wall)
     b.charge("tok/resend", "v", "r", c.wall + 1000, {}, account="a")
     assert_covered(b, ecs, lambda: c.wall)
+
+
+# Verification of b52c144.
+
+def test_a_closed_resend_is_never_sent(tmp_path):
+    t = make(tmp_path, approval=(1000, 10.0), settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    rkey = f"{key}/resend"
+    # A crash between the resend's charge and its marker; on restart it was
+    # closed at nothing, since it never went out.
+    t.c.budget.set(rkey, sent=False)
+    assert t.c._resolve(rkey) and t.c.budget.charge_s(rkey) == 0
+    attempts = list(t.attempts)
+    down["on"] = False
+    assert not t.c._resolve(key)
+    assert t.attempts == attempts  # the token's one resend is used: no RunInstances
+
+
+def test_an_unbounded_charge_over_the_limit_blocks_without_stopping(tmp_path):
+    t = make(tmp_path, approval=(1000, 4.0), settings=ls(void_retries=0))
+    t.ecs.report_auto = ""  # Running with no AutoReleaseTime: unbounded, charged to the teardown deadline
+    t.ecs.undeletable = {"i-1"}  # and its deletion slow to take
+    t.c.evaluate(CANDIDATE, "h")
+    t.c.tick()
+    assert t.c.stopped is None and t.c.blocked
+    assert t.c.evaluate(CANDIDATE, "h2").get("limit_reached")
+    t.ecs.undeletable, t.ecs.report_auto = set(), None
+    t.clock.t += 700
+    t.c.tick()
+    assert t.c.blocked is None and t.c.stopped is None
+
+
+def test_a_lowered_approval_still_stops(tmp_path):
+    t = make(tmp_path, approval=(1000, 3.0))
+    t.c.evaluate(CANDIDATE, "h")
+    t.c.tick()
+    co.approve(t.run_dir, 1000, 0.1, "operator", "cut")
+    t.c.tick()
+    assert t.c.stopped and "lowered" in t.c.stopped
+
+
+def test_a_server_that_ignores_sigterm_is_killed_and_confirmed(tmp_path):
+    t = make(tmp_path)
+    t.world.term_exits_after = None  # SIGTERM forwarded and ignored
+    t.c.evaluate(CANDIDATE, "h")
+    # Each server: SIGTERM, polled, then SIGKILL, and confirmed gone.
+    assert t.server.killed and len(t.server.killed) == 2 * len(t.world.servers)
+    assert not any(s["live"] for s in t.world.servers.values())
+    assert json.load(open(t.c._servers_path)) == {}
+    assert not json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
+
+
+def test_a_server_exiting_a_moment_after_sigterm_is_confirmed(tmp_path):
+    t = make(tmp_path)  # the fake exits after two /proc checks
+    t.c.evaluate(CANDIDATE, "h")
+    assert len(t.server.killed) == len(t.world.servers)  # no SIGKILL needed
+    assert not json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
+
+
+def test_port_holds_count_from_the_spawn(tmp_path):
+    t = make(tmp_path)
+    real_put, real_spawn, real_hold = t.server.put, t.server.spawn, t.c.ports.hold
+    spawned, held = [], []
+
+    def slow_put(path, data, mode=0o644):
+        t.clock.t += 100  # a slow upload before the spawn
+        return real_put(path, data, mode)
+
+    def spawn(argv, out):
+        spawned.append((t.clock(), int(argv[1].rstrip("s"))))
+        return real_spawn(argv, out)
+
+    t.server.put, t.server.spawn = slow_put, spawn
+    t.c.ports.hold = lambda ports, server, owner, until: held.append(until) or real_hold(ports, server, owner, until)
+    t.c.evaluate(CANDIDATE, "h")
+    assert held and all(u >= at + life for u, (at, life) in zip(held, spawned))
+
+
+def test_ssh_input_is_sent_within_the_deadline():
+    import time as _time
+
+    class Slow(FakeChannel):
+        def send(self, b):
+            _time.sleep(0.02)
+            return 1  # one byte at a time
+
+    h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned",
+                   client_factory=fake_ssh_client([], channel=lambda: Slow()))
+    start = _time.monotonic()
+    with pytest.raises(vp.RemoteError, match="input not sent"):
+        h._exec("cat > /tmp/x", 0.3, stdin=b"x" * 10_000)
+    assert _time.monotonic() - start < 2
+    assert vp.put_timeout(12 * 1024 * 1024) > 120 + 60  # a binary gets a larger allowance
+
+
+@pytest.mark.parametrize("s, want", [("2026-12-18T01:02-00:00", 60.0), ("2026-12-18T01:02:03-00:00", 1.0),
+                                     ("2026-12-18T01:02:03+0000", 1.0)])
+def test_utc_intervals_with_any_utc_offset(s, want):
+    lo, hi = vp.utc_interval(s)
+    assert hi - lo == want
+
+
+@pytest.mark.parametrize("reported, unbounded", [("", True), (None, False)])
+def test_a_timeout_after_the_instance_runs_checks_its_release_time(tmp_path, reported, unbounded):
+    clock = Clock()
+    utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
+    ecs = FakeEcs(clock, polls=0)
+    ecs.no_ip, ecs.report_auto = True, reported  # running, no IP: the wait times out
+    v = vp.AlibabaVantage("x", {k: "x" for k in vp.AlibabaVantage.REQUIRED}, ecs,
+                          lambda ip, k, tf: FakeHost(ip, None, "v"), provision_timeout_s=30, clock=clock,
+                          sleep=clock.sleep, utcnow=utc)
+    with pytest.raises(vp.ProvisionError) as e:
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc))
+    assert e.value.unbounded is unbounded
+
+
+def test_put_gives_large_files_a_larger_allowance():
+    h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned",
+                   client_factory=fake_ssh_client([]))
+    seen = []
+    h._exec = lambda cmd, timeout, stdin=None: seen.append(timeout) or vp.CommandResult(0, "", "")
+    h.put("/tmp/small", b"x")
+    h.put("/tmp/glamour-loop", b"x" * (12 * 1024 * 1024))
+    assert seen[0] == pytest.approx(vp.put_timeout(1)) and seen[1] == pytest.approx(vp.put_timeout(12 * 1024 * 1024))
+    assert seen[1] > seen[0] + 60

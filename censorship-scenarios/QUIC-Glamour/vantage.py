@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shlex
 import time
 from abc import ABC, abstractmethod
@@ -89,8 +90,10 @@ class RemoteHost(ABC):
         stdout_path, and returns a handle for kill()."""
 
     @abstractmethod
-    def kill(self, handle: str) -> None:
-        """Stops what spawn() started; no error if it already ended."""
+    def kill(self, handle: str, force: bool = False) -> None:
+        """Signals what spawn() started, and its children (SIGTERM, or
+        SIGKILL when force); no error if it already ended. The process may
+        exit a moment later: the caller confirms."""
 
     def close(self) -> None:
         pass
@@ -102,6 +105,16 @@ def norm_key(line: str) -> str:
     if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-")):
         raise ValueError(f"not an SSH host key: {line!r}")
     return f"{parts[0]} {parts[1]}"
+
+
+# A put()'s allowance: a base, and enough for a slow link to carry the file
+# (the glamour-loop binary is megabytes).
+PUT_BASE_S = 120.0
+PUT_BYTES_PER_S = 128 * 1024
+
+
+def put_timeout(size: int) -> float:
+    return PUT_BASE_S + size / PUT_BYTES_PER_S
 
 
 class SSHHost(RemoteHost):
@@ -171,10 +184,19 @@ class SSHHost(RemoteHost):
             i, o, e = c.exec_command(command, timeout=timeout)
             ch = o.channel
             if stdin is not None:
-                i.write(stdin)
+                data = memoryview(stdin)
+                while data:
+                    if time.monotonic() >= deadline:
+                        ch.close()
+                        raise RemoteError(f"ssh {self.address}: {command[:80]}: input not sent within {timeout:.0f}s")
+                    n = ch.send(bytes(data[:32768]))
+                    data = data[n:]
                 ch.shutdown_write()
             out, err = bytearray(), bytearray()
             while True:
+                if time.monotonic() >= deadline:
+                    ch.close()
+                    raise RemoteError(f"ssh {self.address}: {command[:80]}: no exit within {timeout:.0f}s")
                 drained = False
                 if ch.recv_ready():
                     out += ch.recv(65536)
@@ -184,9 +206,6 @@ class SSHHost(RemoteHost):
                     drained = True
                 if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready():
                     break
-                if time.monotonic() >= deadline:
-                    ch.close()
-                    raise RemoteError(f"ssh {self.address}: {command[:80]}: no exit within {timeout:.0f}s")
                 if not drained:
                     time.sleep(0.05)
             code = ch.recv_exit_status()
@@ -204,7 +223,7 @@ class SSHHost(RemoteHost):
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
         d = posixpath.dirname(path)
         cmd = f"mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
-        r = self._exec(cmd, 120, stdin=data)
+        r = self._exec(cmd, put_timeout(len(data)), stdin=data)
         if r.code != 0:
             raise RemoteError(f"writing {path} on {self.address}: {r.stderr.strip()[-300:]}")
 
@@ -224,9 +243,12 @@ class SSHHost(RemoteHost):
             raise RemoteError(f"starting {argv[0]} on {self.address}: {r.stderr.strip()[-300:]}")
         return pid
 
-    def kill(self, handle: str) -> None:
+    def kill(self, handle: str, force: bool = False) -> None:
         if handle.isdigit():
-            self._exec(f"kill {handle} 2>/dev/null || true", 30)
+            # The handle is timeout's PID: its child, the server, is
+            # signalled too, rather than left to timeout's forwarding.
+            sig = "KILL" if force else "TERM"
+            self._exec(f"pkill -{sig} -P {handle} 2>/dev/null; kill -{sig} {handle} 2>/dev/null; true", 30)
 
     def close(self) -> None:
         if self._client is not None:
@@ -445,7 +467,7 @@ def utc_interval(s) -> Optional[tuple]:
     t = parse_utc(s)
     if t is None:
         return None
-    body = s.strip().rstrip("Zz").split("+")[0]
+    body = re.sub(r"(?:[Zz]|[+-]\d\d:?\d\d)$", "", s.strip())
     clock = body.split("T", 1)[1] if "T" in body else ""
     if clock.count(":") == 1:
         return (t, t + 60.0)
@@ -558,10 +580,27 @@ class AlibabaVantage(VantagePoint):
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
-            # Unverified, its release time is unknown: it may outlive its
-            # window, so it is unbounded, whether or not it said otherwise.
+            # Unbounded only when the provider says its release time is
+            # missing or not the one asked for. A failure before it said
+            # anything (a timeout waiting for an IP) keeps the requested
+            # window, which the request carried: looked up once more, and
+            # unbounded only if that shows the time wrong.
+            unbounded = isinstance(e, Unbounded) or (not verified and self._reports_bad_auto(iid, release_by))
             raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid),
-                                 unbounded=not verified) from e
+                                 unbounded=unbounded) from e
+
+    def _reports_bad_auto(self, iid: str, release_by: datetime) -> bool:
+        try:
+            got = [i for i in self.api.describe(self.region, ids=[iid]) if i.id == iid]
+        except Exception:
+            return False
+        if not got:
+            return False
+        at = parse_utc(got[0].auto_release)
+        if at is None:
+            # Missing: telling once it runs, not while it is being created.
+            return got[0].status == "Running"
+        return at > release_by.timestamp() + AUTO_RELEASE_SLACK_S
 
     def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
         while True:

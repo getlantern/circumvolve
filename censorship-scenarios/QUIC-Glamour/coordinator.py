@@ -101,6 +101,12 @@ LABELS = (NEGATIVE, POSITIVE, CANDIDATE)
 
 # How long the probes run after a run's first datagram (harness/main.go).
 PROBE_S = 10.0
+# How long spawn() may take on the test server (its SSH timeout).
+SPAWN_S = 30.0
+# How long a stopped test-server glamour-loop is polled for before SIGKILL,
+# and again after it.
+STOP_WAIT_S = 5.0
+STOP_POLL_S = 0.5
 # A test-server glamour-loop's lifetime beyond its batch's runs.
 SERVER_SLACK_S = 120
 # Starting the server and copying files, per spec of a batch.
@@ -109,6 +115,13 @@ SPEC_OVERHEAD_S = 30.0
 
 class LimitReached(Exception):
     """The run's approved live work doesn't cover what a spec needs."""
+
+
+def resend_used(r: Optional[dict]) -> bool:
+    """Whether a token's one resend is used: its entry was sent, or has been
+    closed (refunded, or spent). A closed entry is never charged again, so
+    resending under it would make an instance nothing covers."""
+    return r is not None and (bool(r.get("sent")) or r.get("refunded_s") is not None)
 
 
 class Abandoned(Exception):
@@ -194,6 +207,18 @@ class PortTable:
             if self.clock() >= until:
                 raise NoPorts(f"fewer than {n} server ports cooled down for {key} in time")
             self.sleep(min(5.0, max(0.1, until - self.clock())))
+
+    def hold(self, ports: List[int], server: str, owner: str, until: float) -> None:
+        """Extends this lease's holds on the server to until: timeout's
+        lifetime counts from the spawn, not the lease."""
+        with _flock(self.path):
+            table = _read(self.path, {})
+            active = table.setdefault(f"active|{server}", {})
+            for p in ports:
+                entry = active.get(str(p))
+                if isinstance(entry, dict) and entry.get("owner") == owner:
+                    entry["until"] = max(entry["until"], until)
+            live.write_json(self.path, table)
 
     def release(self, key: str, ports: List[int], server: str = "", owner: str = "",
                 keep_active: bool = False) -> None:
@@ -716,6 +741,10 @@ class Coordinator:
         # The next periodic sweep: (monotonic time, the wait before it).
         self._next_sweep = (0.0, 0.0)
         self._sweep_ok = True
+        # Why provisioning is blocked, while charges exceed the limit, and
+        # the highest approval seen: one below it is a cut, which stops.
+        self.blocked: Optional[str] = None
+        self._approval_max = float("-inf")
         # Every live run's directory, by run ID, for sweep_all.
         self.registry = registry or os.path.join(os.path.dirname(ports.path), "runs.json")
 
@@ -829,10 +858,10 @@ class Coordinator:
             budget.adopt(key, v.name, inst.region or getattr(v, "region", ""), inst.id,
                          vp.parse_utc(inst.created) or now, teardown if unbounded else at, unbounded, acct)
             if budget is self.budget and self.budget.vps_hours() > self.budget.limit()["vps_hours"]:
-                # It doesn't fit: stop now, not at the next tick.
-                with self._lock:
-                    detached = self._stop(f"an adopted instance ({inst.id}) took the run's charges past its limit")
-                self._finish(detached)
+                # It doesn't fit: no provisioning until its deletion, which
+                # follows at once, resolves (_release_by finds nothing left).
+                self.blocked = f"an adopted instance ({inst.id}) took the run's charges past its limit"
+                logger.error("%s", self.blocked)
             self._resolve(key, budget)
 
     def sweep_all(self) -> dict:
@@ -927,7 +956,7 @@ class Coordinator:
             if not e.get("tags"):
                 return False
             resend = f"{key}/resend"
-            if budget.state["instances"].get(resend, {}).get("sent"):
+            if resend_used(budget.state["instances"].get(resend)):
                 # One resend per entry: another, under a token whose record
                 # may have expired, could create a third instance. Until a
                 # sweep finds the first call's instance, or its auto-release
@@ -942,7 +971,7 @@ class Coordinator:
             with self._lock:
                 # Claimed under the lock, charge and marker together, so
                 # overlapping resolvers resend at most once.
-                if budget.state["instances"].get(resend, {}).get("sent"):
+                if resend_used(budget.state["instances"].get(resend)):
                     return False
                 if resend not in budget.state["instances"]:
                     try:
@@ -1046,11 +1075,20 @@ class Coordinator:
         and with backoff, the deletions and refunds."""
         now, mono = self.clock(), self.mono()
         with self._lock:
+            lim = self.budget.limit()["vps_hours"]
+            lowered = lim < self._approval_max
+            self._approval_max = max(self._approval_max, lim)
+            over = self.budget.vps_hours() > lim
+            # Over the limit through a charge raised while its deletion is
+            # pending (an unbounded or adopted instance), provisioning is
+            # blocked until it resolves (_release_by finds nothing left);
+            # only a lowered approval stops the run.
+            self.blocked = f"charges exceed the {lim:g} approved VPS-hours until pending deletions resolve" \
+                if over else None
             if self.teardown_at is not None and now >= self.teardown_at:
                 detached = self._stop("the run's teardown deadline passed")
-            elif self.budget.vps_hours() > self.budget.limit()["vps_hours"]:
-                detached = self._stop(f"the run's charges exceed its limit of {self.budget.limit()['vps_hours']:g} "
-                                      "VPS-hours")
+            elif over and lowered:
+                detached = self._stop(f"the approval was lowered to {lim:g} VPS-hours, below what is charged")
             else:
                 detached = []
                 for name, h in list(self.held.items()):
@@ -1063,6 +1101,9 @@ class Coordinator:
         self._finish(detached)
         self._resolve_unheld()
         self._periodic_sweep()
+        # Unblocked as soon as the pending deletions have resolved.
+        if self.blocked and self.budget.vps_hours() <= self.budget.limit()["vps_hours"]:
+            self.blocked = None
 
     def _resolve_unheld(self, force: bool = False) -> None:
         with self._lock:
@@ -1399,7 +1440,8 @@ class Coordinator:
                 cmdline = r.stdout.replace("\x00", " ")
                 if r.code == 0 and info["binary"] in cmdline and " server " in f" {cmdline} " \
                         and info["ports"] in cmdline:
-                    self.server.kill(pid)
+                    if not self._stop_server(pid):
+                        continue  # still tracked, for the next start
                     stopped.append(pid)
             except vp.RemoteError as e:
                 logger.error("checking survivor %s: %s", pid, e)
@@ -1471,7 +1513,9 @@ class Coordinator:
         # the upload and the start, for that whole lifetime.
         lifetime = int(run_s + SPEC_OVERHEAD_S + SERVER_SLACK_S)
         owner = uuid.uuid4().hex
-        ports = self.ports.lease(key, k, hold_s=lifetime + SPEC_OVERHEAD_S,
+        # Held through the spec's upload and the spawn first, each at its
+        # longest; once spawned, held for timeout's lifetime from then.
+        ports = self.ports.lease(key, k, hold_s=vp.put_timeout(len(data)) + SPAWN_S + lifetime,
                                  until=self.clock() + 2 * c.ls.cooldown(c.country), server=self.server.address,
                                  owner=owner)
         plist = ",".join(str(p) for p in ports)
@@ -1487,6 +1531,7 @@ class Coordinator:
                                         "--arrivals", arr_path], out_path)
             stopped = False
             try:
+                self.ports.hold(ports, server=self.server.address, owner=owner, until=self.clock() + lifetime)
                 self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
                                             "started": self.clock()})
                 self._wait_ready(out_path)
@@ -1515,9 +1560,21 @@ class Coordinator:
         """Kills a test-server glamour-loop and confirms it is gone (its
         /proc entry missing). Unconfirmed, it stays tracked, for a restart
         to stop, and its ports stay held for its lifetime."""
+        def gone_within(wait_s: float) -> bool:
+            until = self.mono() + wait_s
+            while True:
+                if self.server.run(["cat", f"/proc/{handle}/cmdline"], 30).code != 0:
+                    return True
+                if self.mono() >= until:
+                    return False
+                self.sleep(STOP_POLL_S)
+
         try:
             self.server.kill(handle)
-            gone = self.server.run(["cat", f"/proc/{handle}/cmdline"], 30).code != 0
+            gone = gone_within(STOP_WAIT_S)
+            if not gone:
+                self.server.kill(handle, force=True)
+                gone = gone_within(STOP_WAIT_S)
         except vp.RemoteError as e:
             logger.error("stopping test-server glamour-loop %s: %s", handle, e)
             return False
@@ -1554,6 +1611,7 @@ class Coordinator:
                                        if e.get("host_key_source")),
             "limit_reached": self.budget.state["limit_reached"],
             "stopped": self.stopped,
+            "blocked": self.blocked,
             "teardown_at": self.teardown_at,
         }
 
