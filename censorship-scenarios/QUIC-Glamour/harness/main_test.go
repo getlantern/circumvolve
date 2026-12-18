@@ -706,9 +706,24 @@ func TestTraceMatchesArrivals(t *testing.T) {
 	if int64(len(r.Trace)) != r.Attempted || r.Trace[0].TMS != 0 {
 		t.Fatalf("%d traced of %d attempted, first at %v", len(r.Trace), r.Attempted, r.Trace[0].TMS)
 	}
+	// The server logs a datagram when its read loop reads it, in its own
+	// goroutine, so the last probes can still be unread when the client
+	// returns: wait, bounded, until every datagram sent has been logged.
 	arrived := map[string]Arrival{}
-	for _, a := range buf.arrivals(t) {
-		arrived[a.ID] = a
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		for _, a := range buf.arrivals(t) {
+			arrived[a.ID] = a
+		}
+		missing := false
+		for _, s := range r.Trace {
+			if _, ok := arrived[s.ID]; s.OK && !ok {
+				missing = true
+				break
+			}
+		}
+		if !missing || time.Now().After(deadline) {
+			break
+		}
 	}
 	probes := 0
 	for i, s := range r.Trace {
