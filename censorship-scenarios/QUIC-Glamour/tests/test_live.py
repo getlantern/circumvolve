@@ -76,6 +76,15 @@ class FakeHost(vp.RemoteHost):
             raise vp.RemoteError(f"{self.address} is gone")
         if argv == ["true"]:
             return vp.CommandResult(0, "", "")
+        if argv[0] == "mv":
+            self.files[argv[3]] = self.files.pop(argv[2])
+            return vp.CommandResult(0, "", "")
+        if argv[0] == "cat" and argv[1].startswith("/proc/"):
+            pid = argv[1].split("/")[2]
+            srv = self.world.servers.get(pid)
+            if not srv or not srv["live"]:
+                return vp.CommandResult(1, "", "No such file or directory")
+            return vp.CommandResult(0, "\x00".join(srv["argv"]) + "\x00", "")
         assert argv[1] == "client", argv
         self.world.clients.append(argv)
         self.world.runs.append((self.world.clock(), self.address, argv))
@@ -123,11 +132,15 @@ class FakeHost(vp.RemoteHost):
         return self.files.get(path, b"")
 
     def spawn(self, argv, stdout_path):
+        full = argv
+        if argv[0] == "timeout":
+            argv = argv[2:]
         assert argv[1] == "server"
         a = dict(zip(argv[2::2], argv[3::2]))
         h = str(len(self.world.servers) + 1)
         self.world.servers[h] = {"ports": [int(p) for p in a["--ports"].split(",")], "arrivals": a["--arrivals"],
-                                 "spec": self.files[a["--spec"]], "host": self, "live": True, "sni": a["--sni"]}
+                                 "spec": self.files[a["--spec"]], "host": self, "live": True, "sni": a["--sni"],
+                                 "argv": full}
         self.files[stdout_path] = b"ready 0.0.0.0:1\n"
         return h
 
@@ -152,11 +165,17 @@ class FakeEcs(vp.EcsApi):
         self.undeletable = set()
         self.tokens = {}  # RunInstances is idempotent under its ClientToken
         self.report_auto = None  # what DescribeInstances reports as AutoReleaseTime, when set
+        self.report_created = True  # whether DescribeInstances reports CreationTime (by the provider's clock)
         self.acct = "acct-1"
         self.skew = 0.0  # the provider's clock minus ours
 
     def account(self):
         return self.acct
+
+    def expire(self, token):
+        """The token's idempotency record expires: RunInstances under it
+        creates a new instance."""
+        self.tokens.pop(token, None)
 
     def server_time(self, region):
         return self.clock() + self.skew
@@ -167,8 +186,10 @@ class FakeEcs(vp.EcsApi):
         self.n += 1
         iid = f"i-{self.n}"
         self.tokens[client_token] = iid
+        created = vp.auto_release_str(datetime.fromtimestamp(self.clock() + self.skew, timezone.utc)) \
+            if self.report_created else ""
         self.instances[iid] = {"region": region, "tags": dict(tags), "polls": self.polls, "auto": auto_release,
-                               "params": params, "created": "", "token": client_token}
+                               "params": params, "created": created, "token": client_token}
         self.calls.append(("run", iid))
         if self.on_run:
             self.on_run(iid)
@@ -1276,8 +1297,12 @@ def test_a_runinstances_error_is_found_by_token_deleted_and_charged(tmp_path):
     t.ecs.on_run = timeout
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and t.ecs.instances == {} and ("delete", ("i-1",)) in t.ecs.calls
-    (e,) = t.c.budget.state["instances"].values()
+    # The coordinator, not acquire(), asked again under the token, after
+    # charging a second window for what that might create.
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    e = t.c.budget.state["instances"][key]
     assert e["instance_id"] == "i-1" and e["refunded_s"] >= 20
+    assert f"{key}/resend" in t.c.budget.state["instances"]
 
 
 def test_one_deadline_covers_both_provisioning_waits(tmp_path):
@@ -1627,50 +1652,52 @@ def test_an_invisible_instance_after_a_runinstances_error_stays_charged(tmp_path
     t.ecs.on_run = on_run
     out = t.c.evaluate(CANDIDATE, "h0")
     assert "void" in out and hidden
-    (key,) = t.c.budget.open_keys()
-    e = t.c.budget.state["instances"][key]
-    # Recovered through the token; NotFound of a never-seen instance
-    # proves nothing, so it keeps its full window.
-    assert e["instance_id"] == "i-1" and t.c.budget.charge_s(key) == e["window_s"]
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    rkey = f"{key}/resend"
+    # The resend answered with i-1, whose creation time can't be read while
+    # it's invisible: it goes on the resend, and the original keeps its
+    # window. NotFound of a never-seen instance proves nothing.
+    assert t.c.budget.state["instances"][rkey]["instance_id"] == "i-1"
+    for k in (key, rkey):
+        assert k in t.c.budget.open_keys() and t.c.budget.charge_s(k) == t.c.budget.state["instances"][k]["window_s"]
     t.clock.t += 60
     t.c.tick()
-    assert t.c.budget.open_keys() == [key]
+    assert {key, rkey} <= set(t.c.budget.open_keys())
     t.ecs.instances.update(hidden)
     t.clock.t += 700
     t.c.tick()
-    assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
-    assert t.c.budget.charge_s(key) >= 120
+    assert rkey not in t.c.budget.open_keys() and t.ecs.instances == {}
+    assert t.c.budget.charge_s(rkey) >= 760
+    # The original has no instance of its own any more: spent at its
+    # auto-release, never refunded on a guess.
+    assert key in t.c.budget.open_keys()
+    t.clock.t = t.c.budget.state["instances"][key]["auto_release"] + 1
+    t.c.tick()
+    e = t.c.budget.state["instances"][key]
+    assert e["refunded_s"] == e["window_s"]
 
 
 def test_a_runinstances_that_never_answers_stays_open_until_it_does(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
-    down = {"on": True}
-    real = t.ecs.run_instance
-
-    def flaky(*a, **k):
-        if down["on"]:
-            raise TimeoutError("connect timeout")
-        return real(*a, **k)
-
-    t.ecs.run_instance = flaky
-    out = t.c.evaluate(CANDIDATE, "h")
-    assert "void" in out
-    (key,) = [k for k in t.c.budget.open_keys() if not k.endswith("/resend")]
+    key, down = _no_id_entry(t)
     e = t.c.budget.state["instances"][key]
-    assert e["instance_id"] is None and e["tags"][vp.TAG_RUN] == "r1"
-    # Before resending RunInstances, a second full window was charged.
-    assert t.c.budget.charge_s(key + "/resend") >= e["window_s"] - 60
+    rkey = f"{key}/resend"
+    assert e["instance_id"] is None and e["tags"][vp.TAG_RUN] == "r1" and e["sent"]
+    # Before resending RunInstances, a second window was charged, from the
+    # original's start.
+    r = t.c.budget.state["instances"][rkey]
+    assert r["sent"] and r["window_s"] >= e["window_s"] - 1 and r["tags"] == {vp.TAG_TOKEN: key}
     assert t.c.budget.charge_s(key) == e["window_s"]  # its cap, and no more
+    sends = len([c for c in t.ecs.calls if c[0] == "run"])
+    down["on"] = False
     t.clock.t += 6000
     t.c.tick()
-    assert key in t.c.budget.open_keys() and t.c.budget.charge_s(key) == e["window_s"]
-    down["on"] = False
-    t.clock.t += 700
-    t.c.tick()  # asks again under the token, gets the ID, deletes, confirms
-    assert key not in t.c.budget.open_keys() and t.ecs.instances == {}
-    # The token shows only the one instance after the settle delay: the
-    # resend made no second, and its charge is refunded.
-    assert t.c.budget.open_keys() == [] and t.c.budget.charge_s(key + "/resend") == 0
+    # One resend per entry: no third RunInstances under the token.
+    assert len([c for c in t.ecs.calls if c[0] == "run"]) == sends
+    assert t.c.budget.charge_s(key) == e["window_s"]
+    t.clock.t = e["auto_release"] + 1
+    t.c.tick()
+    assert t.c.budget.open_keys() == []
 
 
 def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_path):
@@ -1696,17 +1723,24 @@ def test_restart_with_the_provider_down_keeps_charges_open_and_committed(tmp_pat
 
 
 def test_restart_resolves_an_entry_with_no_id_through_its_token(tmp_path):
-    t = make(tmp_path, settings=ls(void_retries=0))
+    # One vantage point, whose window takes the whole approval: no room for
+    # a resend's second window.
+    t = make(tmp_path, approval=(1000, 1.0), settings=ls(void_retries=0), one_vantage=True)
     down = {"on": True}
     real = t.ecs.run_instance
     t.ecs.run_instance = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("x")) if down["on"] else real(*a, **k)
     t.c.evaluate(CANDIDATE, "h")
-    (key,) = [k for k in t.c.budget.open_keys() if not k.endswith("/resend")]
+    (key,) = t.c.budget.open_keys()
+    assert f"{key}/resend" not in t.c.budget.state["instances"]  # no room for a second window yet
     down["on"] = False
+    co.approve(t.run_dir, 1000, 5.0, "op")
     c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
                         mono=t.clock)
     c2.start()
-    assert key not in c2.budget.open_keys() and c2.budget.state["instances"][key]["instance_id"]
+    # The resend goes out on restart; what it made (created after it) is the
+    # resend's, deleted and refunded.
+    r = c2.budget.state["instances"][f"{key}/resend"]
+    assert r["instance_id"] == "i-1" and r["refunded_s"] is not None and t.ecs.instances == {}
 
 
 def _blocking_ecs(t, gate):
@@ -1810,25 +1844,22 @@ def test_an_accepted_deletion_isnt_gone_until_it_is(tmp_path):
     assert t.c.budget.open_keys() == []
 
 
-def test_acquire_recovers_the_id_under_its_token(tmp_path):
+def test_acquire_never_resends_runinstances_itself(tmp_path):
     clock = Clock()
     utc = lambda: datetime.fromtimestamp(clock(), timezone.utc)  # noqa: E731
     ecs = FakeEcs(clock, polls=0)
-    failed = []
-
-    def once(iid):
-        if not failed:
-            failed.append(iid)
-            raise TimeoutError("read timeout")
-
-    ecs.on_run = once
+    ecs.on_run = lambda iid: (_ for _ in ()).throw(TimeoutError("read timeout"))
     cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
-    got = []
     v = vp.AlibabaVantage("cn-primary", cfg, ecs, lambda ip, k, t: FakeHost(ip, None, "v"), clock=clock,
                           sleep=clock.sleep, utcnow=utc)
+    sends = []
+    real = ecs.run_instance
+    ecs.run_instance = lambda *a, **k: sends.append(a[-1]) or real(*a, **k)
     with pytest.raises(vp.ProvisionError) as e:
-        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc), token="tok", created=got.append)
-    assert e.value.instance_ids == ["i-1"] and got == ["i-1"] and e.value.deleted and ecs.instances == {}
+        v.acquire({}, datetime.fromtimestamp(clock() + 7200, timezone.utc), token="tok")
+    # One RunInstances only: a resend, which an expired token would turn
+    # into a second instance, is the coordinator's, after a second charge.
+    assert sends == ["tok"] and e.value.instance_ids == [] and not e.value.deleted
 
 
 def test_every_provision_is_charged_its_own_window(tmp_path):
@@ -1980,19 +2011,30 @@ class RealEcs(FakeEcs):
 
     def __init__(self, clock):
         super().__init__(clock)
-        self.life = {}  # id -> [created, ended or None, auto]
+        self.life = {}  # id -> [created, ended or None, auto], by our clock
         self.hidden = {}
+        self.report_created = True
+        self.used = set()  # tokens RunInstances has created an instance under
+        self.token_of = {}  # each instance's token
+        self.seconds = 0  # instances created under a token that had one
 
     def run_instance(self, region, params, tags, auto_release, name, client_token):
+        before = self.n
         try:
             return super().run_instance(region, params, tags, auto_release, name, client_token)
         finally:
-            # Registered whenever creation assigned an ID, even when the call
-            # then failed (on_run raising, as a timeout after creation does).
-            iid = self.tokens.get(client_token)
+            # Registered whenever the call created an instance, even when it
+            # then failed (on_run raising, and maybe expiring the token, as a
+            # timeout after creation does).
+            iid = f"i-{self.n}" if self.n > before else None
             if iid is not None and iid not in self.life:
-                auto = vp.parse_utc(auto_release) or float("inf")
+                # The provider releases it at AutoReleaseTime by its own
+                # clock: by ours, that is skew earlier.
+                auto = (vp.parse_utc(auto_release) or float("inf")) - self.skew
                 self.life[iid] = [self.clock(), None, auto]
+                self.token_of[iid] = client_token
+                self.seconds += client_token in self.used
+                self.used.add(client_token)
 
     def delete(self, region, ids):
         super().delete(region, ids)
@@ -2017,15 +2059,25 @@ stats = []
 
 
 @pytest.mark.parametrize("seed", range(100))
-def test_no_interleaving_spends_past_the_approval(tmp_path, seed):
+def test_no_interleaving_spends_past_the_approval(tmp_path, seed, monkeypatch):
     import random
 
     rng = random.Random(seed)
     clock = Clock()
     ecs = RealEcs(clock)
-    limit_h = 4.0
+    limit_h = rng.choice([4.0, 8.0])  # 8 leaves room for resends' second windows
+    ecs.skew = rng.uniform(-600, 600)
     t = make(tmp_path, clock=clock, ecs=ecs, approval=(10 ** 6, limit_h), settings=ls(void_retries=1))
     state = {"c": t.c, "down": False, "describe_down": False}
+    provider_refunds = [0]
+    real_refund = co.Budget.refund
+
+    def counting_refund(self, key, provider_elapsed=None):
+        if provider_elapsed is not None and key not in self._mono:
+            provider_refunds[0] += 1
+        return real_refund(self, key, provider_elapsed)
+
+    monkeypatch.setattr(co.Budget, "refund", counting_refund)
     real_run, real_describe = ecs.run_instance, ecs.describe
     ecs.run_instance = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("refused")) if state["down"] else real_run(*a, **k)
     ecs.describe = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down")) if state["describe_down"] \
@@ -2050,14 +2102,20 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed):
         assert spent <= limit_h * 3600 + 1e-6, f"spent {spent / 3600:.3f} h of {limit_h} h"
         b = state["c"].budget
         for iid in ecs.life:
-            key = b.key_for(iid) or ecs.instances.get(iid, ecs.hidden.get(iid, {})).get("token")
-            key = key or next((tok for tok, i in ecs.tokens.items() if i == iid), None)
+            key = b.key_for(iid)
+            if key is None:
+                tok = ecs.token_of[iid]
+                e = b.state["instances"].get(tok)
+                # A second instance under the token is the resend's to cover.
+                key = f"{tok}/resend" if e and e.get("instance_id") not in (None, iid) else tok
             assert key in b.state["instances"], f"{iid} has no charge"
-            assert b.charge_s(key) >= ecs.lived(iid) - 1e-6, f"{iid}: charge below its real cost"
+            assert b.charge_s(key) >= ecs.lived(iid) - 1e-6, \
+                f"{iid}: charge below its real cost: {b.state['instances'][key]}, life {ecs.life[iid]}, " \
+                f"skew {ecs.skew:.0f}, now {clock():.0f}"
 
     for step in range(40):
         ev = rng.choice(["evaluate", "evaluate", "ssh", "hide", "refuse", "describe", "reveal", "advance",
-                         "advance", "restart", "sweep", "tick"])
+                         "advance", "restart", "sweep", "tick", "expire", "hide_expire", "hide_expire"])
         if ev == "evaluate":
             state["c"].evaluate(CANDIDATE, f"h{step}")
         elif ev == "ssh":
@@ -2087,11 +2145,26 @@ def test_no_interleaving_spends_past_the_approval(tmp_path, seed):
             restart()
         elif ev == "sweep":
             state["c"].sweep(vp.sweep_tags("r1"))
+        elif ev == "expire":
+            if ecs.used:
+                ecs.expire(rng.choice(sorted(ecs.used)))
+        elif ev == "hide_expire":
+            # A RunInstances that created an instance, hid it and failed,
+            # and whose idempotency record then expired: the resend makes a
+            # second instance.
+            def on_run(iid):
+                ecs.hidden[iid] = ecs.instances.pop(iid)
+                ecs.expire(next(t for t, i in ecs.tokens.items() if i == iid))
+                ecs.on_run = None
+                raise TimeoutError("read timeout")
+            ecs.on_run = on_run
+            state["c"].evaluate(CANDIDATE, f"e{step}")
         else:
             state["c"].tick()
         check()
     stats.append((len(ecs.life), sum(1 for i in ecs.life if ecs.life[i][1] is None),
-                  len(state["c"].budget.open_keys()), state["c"].budget.vps_hours()))
+                  len(state["c"].budget.open_keys()), state["c"].budget.vps_hours(), ecs.seconds, ecs.skew,
+                  provider_refunds[0]))
     assert state["c"].budget.state["instances"], "nothing was ever charged"
 
 
@@ -2323,34 +2396,39 @@ def test_charges_are_never_negative(tmp_path):
 
 def test_a_second_instance_from_a_resend_is_charged_once_and_deleted(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
-    key, down = _no_id_entry(t)
+
+    def created_then_expired(iid):
+        t.ecs.expire(next(tok for tok, i in t.ecs.tokens.items() if i == iid))
+        t.ecs.on_run = None
+        t.clock.t += 5
+        raise TimeoutError("read timeout")
+
+    t.ecs.on_run = created_then_expired
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
     rkey = f"{key}/resend"
-    assert t.c.budget.state["instances"][rkey]["tags"] == {vp.TAG_TOKEN: key}
-    down["on"] = False
-    t.ecs.undeletable = {"i-1"}
-    t.clock.t += 700
-    t.c.tick()  # recovers i-1 under the token
-    # The resend made a second instance: the idempotency record had expired.
-    dup = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1", vp.TAG_TOKEN: key},
-                             vp.auto_release_str(datetime.fromtimestamp(t.clock() + 1800, timezone.utc)), "x", "dup")
-    t.c.sweep(vp.sweep_tags("r1"))
-    assert t.c.budget.state["instances"][rkey]["instance_id"] == dup
-    assert t.c.budget.key_for(dup) == rkey and f"{key}/{dup}" not in t.c.budget.state["instances"]
-    assert dup not in t.ecs.instances  # deleted
+    # The resend made i-2, created after it: the resend's, deleted.
+    assert t.c.budget.state["instances"][rkey]["instance_id"] == "i-2" and "i-2" not in t.ecs.instances
+    assert t.c.budget.state["instances"][key]["instance_id"] is None and "i-1" in t.ecs.instances
+    # The periodic sweep finds i-1 under the token: the original's.
+    t.clock.t += co.SWEEP_EVERY_S + 1
+    t.c._next_sweep = (0.0, 0.0)
+    t.c.tick()
+    assert t.c.budget.key_for("i-1") == key and "i-1" not in t.ecs.instances
+    assert not any(k.startswith(f"{key}/i-") for k in t.c.budget.state["instances"])
+    assert t.c.budget.open_keys() == []
 
 
-def test_a_resend_refunds_only_after_the_settle_delay(tmp_path):
+def test_an_empty_lookup_never_refunds_a_resend(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
     key, down = _no_id_entry(t)
     rkey = f"{key}/resend"
-    down["on"] = False
-    t.c._backoff.clear()
-    t.c.tick()  # the resend was charged under a second ago: too soon
-    assert rkey in t.c.budget.open_keys()
-    t.clock.t += co.RESEND_SETTLE_S + 1
-    t.c._backoff.clear()
-    t.c.tick()
-    assert rkey not in t.c.budget.open_keys() and t.c.budget.charge_s(rkey) == 0
+    for _ in range(3):
+        t.clock.t += 600
+        t.c._backoff.clear()
+        t.c.tick()
+    r = t.c.budget.state["instances"][rkey]
+    assert rkey in t.c.budget.open_keys() and t.c.budget.charge_s(rkey) == r["window_s"]
 
 
 def test_a_resend_past_the_auto_release_is_spent_and_stops(tmp_path):
@@ -2377,15 +2455,21 @@ def test_no_account_no_provision(tmp_path):
     assert t.ecs.calls == [] and t.c.budget.state["instances"] == {}
 
 
-def test_an_entry_without_an_account_is_never_resolved(tmp_path):
+def test_an_entry_without_an_account_is_resolved_under_the_current_one(tmp_path):
     t = make(tmp_path)
     t.c.evaluate(CANDIDATE, "h")
     for k in t.c.budget.open_keys():
-        t.c.budget.set(k, account=None)  # a ledger from before accounts were kept
-    calls = len(t.ecs.calls)
+        t.c.budget.set(k, account=None)  # a ledger from older code
+    t.ecs.acct = None  # while the account can't be read, nothing is resolved
+    t.c._next_sweep = (float("inf"), 0.0)  # _resolve's own path, not a sweep's adoption
     t.clock.t += 601
     t.c.tick()
-    assert len(t.c.budget.open_keys()) == 2 and len(t.ecs.calls) == calls
+    assert len(t.c.budget.open_keys()) == 2
+    t.ecs.acct = "acct-1"
+    t.clock.t += 700
+    t.c.tick()
+    assert t.c.budget.open_keys() == [] and t.ecs.instances == {}
+    assert all(e["account"] == "acct-1" for e in t.c.budget.state["instances"].values())
 
 
 def test_a_missing_sts_sdk_raises(tmp_path):
@@ -2428,23 +2512,6 @@ def test_an_unbounded_provision_is_charged_to_the_teardown_deadline(tmp_path):
     assert e["unbounded"] and e["window_s"] == pytest.approx(t.c.teardown_at - e["start"] + co.CHARGE_MARGIN_S, abs=1)
 
 
-def test_a_second_instance_seen_by_the_resend_check_is_attached_not_refunded(tmp_path):
-    t = make(tmp_path, settings=ls(void_retries=0))
-    key, down = _no_id_entry(t)
-    rkey = f"{key}/resend"
-    down["on"] = False
-    t.c._backoff.clear()
-    t.c.tick()  # recovers the original's ID
-    dup = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1", vp.TAG_TOKEN: key},
-                             vp.auto_release_str(datetime.fromtimestamp(t.clock() + 1800, timezone.utc)), "x", "dup")
-    t.ecs.undeletable = {dup}
-    t.clock.t += co.RESEND_SETTLE_S + 1
-    t.c._backoff.clear()
-    t.c.tick()
-    r = t.c.budget.state["instances"][rkey]
-    assert r["instance_id"] == dup and rkey in t.c.budget.open_keys() and t.c.budget.charge_s(rkey) == r["window_s"]
-
-
 # Copilot's review of #13.
 
 def test_a_restored_entry_refunds_by_the_provider_clock_or_not_at_all(tmp_path):
@@ -2465,6 +2532,7 @@ def test_a_restored_entry_refunds_by_the_provider_clock_or_not_at_all(tmp_path):
 
 def test_a_restored_entry_without_provider_times_keeps_its_window(tmp_path):
     t = make(tmp_path, approval=(1000, 3.0))
+    t.ecs.report_created = False
     t.c.evaluate(CANDIDATE, "h")
     stepped = lambda: t.clock() - 3600  # noqa: E731
     c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=stepped, sleep=t.clock.sleep,
@@ -2577,3 +2645,328 @@ def test_run_search_cleans_up_a_coordinator_that_never_answered(tmp_path):
                                         call=lambda argv: calls.append(argv[-2]), wait_s=0.05, sleep=lambda s: None)
     # Without the child's handle, cleanup would never tell it to stop.
     assert calls[-2:] == ["sweep", "report"] and "shutdown" in calls
+
+
+# Verification of 6f35f94.
+
+def test_a_provider_clock_behind_never_strands_a_charge(tmp_path):
+    # The reviewer's repro: the provider 5 minutes behind, and an approval
+    # just above two 31-minute windows by the earlier clock.
+    clock = Clock()
+    ecs = FakeEcs(clock)
+    ecs.skew = -300.0
+    floor = vp.MIN_AUTO_RELEASE.total_seconds()
+    t = make(tmp_path, clock=clock, ecs=ecs, approval=(1000, 2 * (floor + 100 + co.CHARGE_MARGIN_S) / 3600))
+    out = t.c.evaluate(CANDIDATE, "h1")  # a result, never an exception
+    assert isinstance(out, dict)
+    runs = [c for c in ecs.calls if c[0] == "run"]
+    clock.t += 10
+    t.c.tick()
+    # Nothing was sent that nobody asked for, and nothing is charged for it.
+    assert [c for c in ecs.calls if c[0] == "run"] == runs
+    for k, e in t.c.budget.state["instances"].items():
+        assert e["sent"] or t.c.budget.charge_s(k) == 0
+
+
+def test_a_failure_before_runinstances_is_a_void_refunded_to_nothing(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.c.primary.acquire = lambda *a, **k: (_ for _ in ()).throw(ValueError("a check before sending"))
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and "before RunInstances" in out["void"]
+    (e,) = t.c.budget.state["instances"].values()
+    assert not e["sent"] and e["refunded_s"] == 0 and t.ecs.calls == []
+    t.clock.t += 700
+    t.c.tick()
+    assert t.ecs.calls == [] and not any(k.endswith("/resend") for k in t.c.budget.state["instances"])
+
+
+def test_an_unsent_entry_is_never_recovered(tmp_path):
+    t = make(tmp_path)
+    v = t.c.primary
+    rb = t.c._release_by(v)
+    t.c.budget.charge("tok", v.name, v.region, rb, vp.run_tags("r1", v.name, t.c.deadline_utc()), account="acct-1")
+    assert t.c._resolve("tok") and t.c.budget.charge_s("tok") == 0 and t.ecs.calls == []
+    # A ledger from before the marker counts as sent: it is recovered.
+    t.c.budget.charge("old", v.name, v.region, rb, vp.run_tags("r1", v.name, t.c.deadline_utc()), account="acct-1")
+    del t.c.budget.state["instances"]["old"]["sent"]
+    t.c._resolve("old")
+    assert ("run", "i-1") in t.ecs.calls
+
+
+def test_the_floor_holds_by_the_later_clock(tmp_path):
+    t = make(tmp_path, approval=(1000, 1.2))
+    # A 36-minute share, sized from the earlier clock, is 26 minutes by the
+    # later one when they are ten minutes apart, either way.
+    for skew in (600, -600):
+        with pytest.raises(co.LimitReached, match="31-minute"):
+            t.c._release_by(t.c.primary, provider_now=t.clock() + skew)
+    assert t.c._release_by(t.c.primary, provider_now=t.clock())
+    t2 = make(tmp_path / "more", approval=(1000, 2.0))
+    for skew in (600, -600):
+        rb = t2.c._release_by(t2.c.primary, provider_now=t2.clock() + skew)
+        assert rb - max(t2.clock(), t2.clock() + skew) >= vp.MIN_AUTO_RELEASE.total_seconds()
+
+
+def test_no_adoption_without_an_account_and_a_later_tick_adopts(tmp_path):
+    t = make(tmp_path)
+    u = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, "", "x", "tu")
+    t.ecs.acct = None
+    t.c.tick()  # the first tick sweeps
+    assert t.c.budget.key_for(u) is None and u in t.ecs.instances
+    t.ecs.acct = "acct-1"
+    t.clock.t += co.SWEEP_MAX_S + 1
+    t.c.tick()
+    k = t.c.budget.key_for(u)
+    assert k and t.c.budget.state["instances"][k]["account"] == "acct-1" and u not in t.ecs.instances
+
+
+def test_tick_sweeps_periodically_with_backoff(tmp_path):
+    t = make(tmp_path)
+    t.c.tick()
+    late = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"},
+                              "2999-01-01T00:00:00Z", "x", "late")
+    t.clock.t += 10
+    t.c.tick()
+    assert late in t.ecs.instances  # not yet: the next sweep is minutes away
+    t.clock.t += co.SWEEP_EVERY_S
+    t.c.tick()
+    assert late not in t.ecs.instances  # unbounded: deleted without a restart
+    # While sweeps fail, they back off.
+    real = t.ecs.describe
+    t.ecs.describe = lambda region, ids=None, tags=None: (_ for _ in ()).throw(RuntimeError("down")) if tags \
+        else real(region, ids, tags)
+    t.clock.t += co.SWEEP_EVERY_S + 1
+    t.c.tick()
+    assert t.c._next_sweep[1] > co.SWEEP_EVERY_S
+
+
+def test_the_first_calls_instance_is_the_originals_by_creation_time(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+
+    def created_then_failed(iid):
+        t.ecs.on_run = None
+        t.clock.t += 5
+        raise TimeoutError("read timeout")
+
+    t.ecs.on_run = created_then_failed
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    # recover() answered idempotently with i-1, created before the resend:
+    # the original's; the resend created nothing.
+    assert t.c.budget.state["instances"][key]["instance_id"] == "i-1"
+    assert t.c.budget.charge_s(f"{key}/resend") == 0 and t.c.budget.open_keys() == []
+
+
+def test_one_resend_per_entry(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    sent = [c for c in t.ecs.calls if c[0] == "run"]
+    for _ in range(5):
+        t.clock.t += 700
+        t.c._backoff.clear()
+        t.c.tick()
+    assert [c for c in t.ecs.calls if c[0] == "run"] == sent
+
+
+# Copilot's round 2 on #13.
+
+def test_a_cut_approval_binds_an_earlier_reservation(tmp_path):
+    co.approve(str(tmp_path), 100, 1.0, "tester")
+    b = co.Budget(str(tmp_path))
+    r = b.reserve(18)
+    co.approve(str(tmp_path), 3, 1.0, "tester", "cut")
+    b.spend(r, 3)
+    with pytest.raises(co.LimitReached, match="current limit of 3"):
+        b.spend(r, 3)
+    assert b.state["runs_used"] == 3
+
+
+def test_a_cut_approval_voids_the_spec_mid_evaluation(tmp_path):
+    t = make(tmp_path, approval=(1000, 10.0))
+    real = t.world.policy
+
+    def cut_after_the_first_spec(spec):
+        if spec == co.EMPTY_SPEC:
+            co.approve(t.run_dir, t.c.budget.state["runs_used"], 10.0, "operator", "cut")
+        return real(spec)
+
+    t.world.policy = cut_after_the_first_spec
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out.get("limit_reached") and t.c.budget.state["runs_used"] <= t.c.budget.limit()["runs"]
+
+
+def test_servers_are_tracked_and_bounded(tmp_path):
+    t = make(tmp_path)
+    spawned, tracked = [], []
+    real_spawn, real_track = t.server.spawn, t.c._track_server
+    t.server.spawn = lambda argv, out: spawned.append(argv) or real_spawn(argv, out)
+    t.c._track_server = lambda h, info: tracked.append((h, info)) or real_track(h, info)
+    t.c.evaluate(CANDIDATE, "h")
+    argv = spawned[0]
+    assert argv[0] == "timeout" and argv[1].endswith("s") and argv[3] == "server"
+    # Each server is recorded once started and dropped once killed.
+    started = [h for h, info in tracked if info]
+    assert started and all(info["host"] == "192.0.2.1" for h, info in tracked if info)
+    assert sorted(h for h, info in tracked if info is None) == sorted(started)
+    assert json.load(open(t.c._servers_path)) == {}
+
+
+def test_a_restart_kills_survivors_whose_cmdline_still_matches(tmp_path):
+    t = make(tmp_path)
+    w = t.world
+    t.server.put("/s", b"{}")
+    # A batch's server left running by a crashed coordinator, and a record
+    # whose PID has since gone to another process.
+    live_h = t.server.spawn(["timeout", "300s", f"{t.c.root}/glamour-loop", "server", "--spec", "/s", "--ports",
+                             "20001,20002", "--sni", "b", "--arrivals", "/a"], "/o")
+    t.c._track_server(live_h, {"host": t.server.address, "binary": f"{t.c.root}/glamour-loop",
+                               "ports": "20001,20002", "started": 0})
+    other = t.server.spawn(["timeout", "300s", "/usr/bin/other", "server", "--spec", "/s", "--ports", "1",
+                            "--sni", "b", "--arrivals", "/a"], "/o2")
+    t.c._track_server(other, {"host": t.server.address, "binary": f"{t.c.root}/glamour-loop",
+                              "ports": "20005", "started": 0})
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert not w.servers[live_h]["live"] and w.servers[other]["live"]
+    assert json.load(open(c2._servers_path)) == {}
+
+
+def test_binaries_are_deployed_restart_safely(tmp_path):
+    t = make(tmp_path)
+    puts = []
+    real = t.server.put
+    t.server.put = lambda path, data, mode=0o644: puts.append(path) or real(path, data, mode)
+    t.c.evaluate(CANDIDATE, "h")
+    binary = f"{t.c.root}/glamour-loop"
+    assert binary not in puts and any(p.startswith(binary + ".") for p in puts)
+    assert t.server.files[binary] == b"ELF"
+
+
+class _Hung:
+    """A search that ignores SIGTERM, as OpenEvolve waiting on a hung pool."""
+
+    def __init__(self, dies_on_kill=True):
+        self.pid, self.terminated, self.killed, self.dies = 4242, False, False, dies_on_kill
+
+    def poll(self):
+        return -9 if self.killed and self.dies else None
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        if self.killed and self.dies:
+            return -9
+        raise __import__("subprocess").TimeoutExpired("openevolve", timeout)
+
+
+def test_a_search_that_ignores_sigterm_is_killed_with_its_group():
+    import signal
+
+    s = _Hung()
+    killed = []
+
+    def killpg(pid, sig):
+        killed.append((pid, sig))
+        s.killed = True
+
+    run_search.stop_search(s, wait_s=0.01, killpg=killpg)
+    assert s.terminated and killed == [(4242, signal.SIGKILL)]
+
+
+def test_shutdown_and_sweep_run_even_if_the_search_wont_exit(tmp_path):
+    calls = []
+
+    def stop(search):
+        raise RuntimeError("it won't die")
+
+    with mock.patch.object(co.Client, "call", lambda self, req, timeout: calls.append(req["op"]) or {"ok": True}):
+        code = run_search.with_coordinator(str(tmp_path), lambda: _Proc(polls=[None, 0]), popen=lambda argv: _Proc(),
+                                           call=lambda argv: calls.append(argv[-2]), sleep=lambda s: None, stop=stop)
+    assert code == 0 and calls[-3:] == ["shutdown", "sweep", "report"]
+
+
+def test_a_resend_is_charged_from_the_originals_window_start(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.ecs.skew = -300  # the provider behind: the original's window starts by its clock
+    hidden = {}
+
+    def on_run(iid):
+        hidden[iid] = t.ecs.instances.pop(iid)
+        t.ecs.on_run = None
+        t.clock.t += 600  # the call hangs ten minutes before failing
+        raise TimeoutError("read timeout")
+
+    t.ecs.on_run = on_run
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    e, r = t.c.budget.state["instances"][key], t.c.budget.state["instances"][f"{key}/resend"]
+    # The resend may hold the original call's instance, made back then.
+    assert r["window_start"] == pytest.approx(e["window_start"]) and r["window_s"] >= e["window_s"] - 1
+
+
+def test_a_resend_repeats_the_auto_release_first_asked_for(tmp_path):
+    t = make(tmp_path, approval=(1000, 10.0), settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    e = t.c.budget.state["instances"][key]
+    for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
+        del t.c.budget.state["instances"][k]  # as if the resend hadn't gone out yet
+    t.c.budget.set(key, auto_release=e["auto_release"] + 7200)  # raised since, as an adoption may
+    asked = []
+    inner = t.ecs.run_instance
+    t.ecs.run_instance = lambda region, params, tags, auto, name, token: asked.append(auto) or \
+        inner(region, params, tags, auto, name, token)
+    down["on"] = False
+    t.c._backoff.clear()
+    t.c.tick()
+    assert asked == [vp.auto_release_str(datetime.fromtimestamp(e["requested_auto"], timezone.utc))]
+    r = t.c.budget.state["instances"][f"{key}/resend"]
+    assert r["requested_auto"] == e["requested_auto"]
+
+
+def test_notfound_counts_past_the_auto_release_by_the_providers_clock(tmp_path):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    (iid, *_) = list(t.ecs.instances)
+    key = t.c.budget.key_for(iid)
+    t.ecs.instances.pop(iid)  # hidden from by-ID lookups: NotFound
+    t.ecs.skew = -900  # the provider 15 minutes behind
+    t.clock.t = t.c.budget.state["instances"][key]["auto_release"] + 60  # past it by our clock only
+    t.c._backoff.clear()
+    t.c.tick()
+    assert key in t.c.budget.open_keys()
+    t.clock.t += 900
+    t.c._backoff.clear()
+    t.c.tick()
+    assert key not in t.c.budget.open_keys()
+
+
+def test_a_duplicate_after_a_failed_resend_is_attached_to_the_resend(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    state = {"n": 0}
+    inner = t.ecs.run_instance
+
+    def first_creates_then_all_fail(*a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            iid = inner(*a, **k)  # created, then the call failed
+            raise TimeoutError(f"read timeout after creating {iid}")
+        raise TimeoutError("connect timeout")  # the resend: did it go out?
+
+    t.ecs.run_instance = first_creates_then_all_fail
+    t.c.evaluate(CANDIDATE, "h")
+    (key,) = [k for k in t.c.budget.state["instances"] if not k.endswith("/resend")]
+    rkey = f"{key}/resend"
+    assert t.c.budget.state["instances"][rkey]["sent"] and not t.c.budget.state["instances"][rkey]["instance_id"]
+    t.c.sweep(vp.sweep_tags("r1"))  # finds i-1: the original's
+    assert t.c.budget.key_for("i-1") == key
+    # The resend did create one after all: attached to it, not charged anew.
+    t.ecs.instances["i-9"] = {**t.ecs.instances.get("i-1", {}), "region": "cn-hangzhou",
+                              "tags": {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1", vp.TAG_TOKEN: key},
+                              "polls": 0, "auto": "", "created": "", "token": key}
+    t.c.sweep(vp.sweep_tags("r1"))
+    assert t.c.budget.key_for("i-9") == rkey and f"{key}/i-9" not in t.c.budget.state["instances"]

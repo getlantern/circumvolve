@@ -65,15 +65,45 @@ def main():
     print(json.dumps({"run": out, "command": cmd}))
     if a.fitness != "live":
         return subprocess.call(cmd, env=env)
-    return with_coordinator(out, lambda: subprocess.Popen(cmd, env=env))
+    # Its own process group, so a hung pool can be killed with it.
+    return with_coordinator(out, lambda: subprocess.Popen(cmd, env=env, start_new_session=True))
 
 
 # How often a dead coordinator is restarted before the search is stopped.
 MAX_RESTARTS = 3
+# How long the search may take to exit after SIGTERM before it and its
+# process group are killed, and how long the coordinator's shutdown may take.
+SEARCH_STOP_S = 60
+COORDINATOR_STOP_S = 900
+
+
+def stop_search(search, wait_s: float = SEARCH_STOP_S, killpg=None) -> None:
+    """SIGTERM, then after wait_s SIGKILL to the search and its process
+    group: OpenEvolve waits for its pool on SIGTERM, and a hung worker would
+    hold it forever."""
+    import signal
+
+    killpg = killpg or os.killpg
+    if search.poll() is not None:
+        return
+    search.terminate()
+    try:
+        search.wait(timeout=wait_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        killpg(search.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        search.kill()
+    try:
+        search.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        print("the search didn't exit after SIGKILL; going on with the coordinator's shutdown", file=sys.stderr)
 
 
 def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subprocess.call, wait_s: float = 30.0,
-                     poll_s: float = 2.0, max_restarts: int = MAX_RESTARTS, sleep=None) -> int:
+                     poll_s: float = 2.0, max_restarts: int = MAX_RESTARTS, sleep=None, stop=stop_search) -> int:
     """Runs the search (start_search() returns its process) with the live
     run's coordinator beside it (§19.10). A coordinator that dies is
     started again, which sweeps what it left; after max_restarts the search
@@ -121,31 +151,39 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
                 restarts += 1
                 if restarts > max_restarts:
                     print(f"the live coordinator died {restarts} times; stopping the search", file=sys.stderr)
-                    search.terminate()
-                    search.wait()
+                    stop(search)
                     return 1
                 print(f"the live coordinator died (exit {proc.poll()}); restarting it", file=sys.stderr)
                 start()
             sleep(poll_s)
         return search.returncode
     finally:
+        # Every step is bounded, and the coordinator's shutdown and the
+        # sweep run even if the search won't exit.
         try:
-            if search is not None and search.poll() is None:
-                search.terminate()
-                search.wait()
+            if search is not None:
+                try:
+                    stop(search)
+                except Exception as e:
+                    print(f"stopping the search: {e!r}", file=sys.stderr)
             proc = child.get("proc")
             if proc is not None:
                 try:
                     client.call({"op": "shutdown"}, 30)
-                    proc.wait(timeout=600)
+                    proc.wait(timeout=COORDINATOR_STOP_S)
                 except Exception:
                     proc.kill()
-                    proc.wait(timeout=60)
-            call(me + ["sweep", out])
-            call(me + ["report", out])
+                    try:
+                        proc.wait(timeout=60)
+                    except Exception:
+                        pass
         finally:
-            for sig, h in old.items():
-                signal.signal(sig, h)
+            try:
+                call(me + ["sweep", out])
+                call(me + ["report", out])
+            finally:
+                for sig, h in old.items():
+                    signal.signal(sig, h)
 
 
 def launch(out: str, iterations=None) -> tuple:

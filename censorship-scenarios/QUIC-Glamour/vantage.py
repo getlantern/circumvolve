@@ -246,11 +246,14 @@ class VantagePoint(ABC):
 
     @abstractmethod
     def acquire(self, tags: Dict[str, str], release_by: datetime, token: str = "",
-                created: Callable[[str], None] = lambda iid: None) -> Lease:
+                created: Callable[[str], None] = lambda iid: None, sending: Callable[[], None] = lambda: None,
+                now: Optional[datetime] = None) -> Lease:
         """A host to run a batch from. A provisioned vantage point creates
         an instance carrying tags, with token as RunInstances' idempotency
-        key, set to be released by the provider at release_by, calls
-        created(id) as soon as it has the instance's ID, and waits for it
+        key, set to be released by the provider at release_by (at least
+        MIN_AUTO_RELEASE after now, by default the local clock), calls
+        sending() just before RunInstances goes out and created(id) as
+        soon as it has the instance's ID, and waits for it
         to take commands within one deadline; on any failure it tries to
         delete what it created and raises ProvisionError."""
 
@@ -308,7 +311,8 @@ class StandingVantage(VantagePoint):
     def __init__(self, name: str, country: str, host: RemoteHost):
         self.name, self.country, self.host = name, country, host
 
-    def acquire(self, tags, release_by, token="", created=lambda iid: None) -> Lease:
+    def acquire(self, tags, release_by, token="", created=lambda iid: None, sending=lambda: None,
+                now=None) -> Lease:
         r = self.host.run(["true"], 30)
         if r.code != 0:
             raise RemoteError(f"{self.name}: the standing host {self.host.address} doesn't take commands")
@@ -450,9 +454,6 @@ class AlibabaVantage(VantagePoint):
     provisioned = True
     REQUIRED = ("region", "image_id", "instance_type", "security_group_id", "vswitch_id", "key_pair_name",
                 "ssh_user", "ssh_key_file")
-    # How often a RunInstances that failed is asked again, under its token,
-    # within acquire(); the coordinator keeps asking after.
-    RECOVER_TRIES = 3
 
     def __init__(self, name: str, cfg: dict, api: EcsApi,
                  host_factory: Callable[[str, Optional[str], bool], RemoteHost],
@@ -485,29 +486,20 @@ class AlibabaVantage(VantagePoint):
     def recover(self, token, tags, release_by) -> str:
         return self._run(token, tags, release_by)
 
-    def acquire(self, tags, release_by, token="", created=lambda iid: None) -> Lease:
-        if release_by < self.utcnow() + MIN_AUTO_RELEASE:
+    def acquire(self, tags, release_by, token="", created=lambda iid: None, sending=lambda: None,
+                now=None) -> Lease:
+        if release_by < (now or self.utcnow()) + MIN_AUTO_RELEASE:
             raise ValueError(f"{self.name}: an auto-release before {MIN_AUTO_RELEASE} from now isn't allowed")
         token = token or os.urandom(8).hex()
+        sending()  # from here on, an instance may exist under the token
         try:
             iid = self._run(token, tags, release_by)
         except Exception as e:
-            # The call may have created the instance before failing. Asking
-            # again under the same token is idempotent: it answers with that
-            # instance's ID, or creates the one the first call didn't.
-            iid = None
-            for _ in range(self.RECOVER_TRIES):
-                self.sleep(self.poll_s)
-                try:
-                    iid = self.recover(token, tags, release_by)
-                    break
-                except Exception:
-                    continue
-            if iid is None:
-                raise ProvisionError(f"{self.name}: RunInstances: {e}; no ID under token {token} yet", [],
-                                     False) from e
-            created(iid)
-            raise ProvisionError(f"{self.name}: RunInstances: {e}", [iid], self.delete_confirmed(iid)) from e
+            # The call may have created an instance before failing. It isn't
+            # asked again here: a resend can create a second instance if the
+            # token's idempotency record has expired, so only the
+            # coordinator resends, after charging a second window for it.
+            raise ProvisionError(f"{self.name}: RunInstances: {e}; no ID under token {token}", [], False) from e
         created(iid)
         until = self.clock() + self.timeout  # one deadline for both waits
         try:
