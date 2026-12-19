@@ -1288,10 +1288,7 @@ class Coordinator:
         entry. Returns the entries still open: each keeps its full charge,
         keyed by its RunInstances token, for the next start to resolve."""
         wait_s = self.cfg.ls.provision_timeout_s + 30 if wait_s is None else wait_s
-        with self._lock:
-            if self.stopped is None:
-                self.stopped = why
-                self.budget.note_stop(why)
+        self.halt(why)
         with self._inflight_cv:
             self._inflight_cv.wait_for(lambda: not self._inflight, timeout=wait_s)
         with self._lock:
@@ -1303,6 +1300,18 @@ class Coordinator:
             logger.error("shutdown leaves %d entries open at their full charge, for the next start: %s",
                          len(left), left)
         return left
+
+    def halt(self, why: str) -> None:
+        """Stops the run, provisioning and dispatch alike, and records the
+        stop if the ledger can still be written: a stop that can't be saved
+        still holds in this process."""
+        with self._lock:
+            if self.stopped is None:
+                self.stopped = why
+                try:
+                    self.budget.note_stop(why)
+                except Exception as e:
+                    logger.error("recording the stop (%s): %s", why, e)
 
     def _detach(self, name: str) -> Optional[_Held]:
         h = self.held.pop(name, None)
@@ -1886,10 +1895,18 @@ class _Handler(socketserver.StreamRequestHandler):
         try:
             req = json.loads(line)
             resp = self.server.dispatch(req, self.request)
+        except StateCorrupt as e:
+            self.server.fail(e)
+            resp = {"void": f"the coordinator stopped: {e}"}
         except Exception as e:
             logger.exception("coordinator request")
             resp = {"void": f"the coordinator failed: {e!r}"}
         self.wfile.write((json.dumps(resp) + "\n").encode())
+
+
+# serve's exit status when the run's state stopped parsing: run_search stops
+# the search rather than restart a coordinator that can't start.
+EXIT_FATAL = 3
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -1908,21 +1925,43 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.coord, self.tick_s = coord, tick_s
         self._stop = threading.Event()
         self._ticker = threading.Thread(target=self._tick, daemon=True)
+        self.fatal: Optional[str] = None
+        self._fatal_lock = threading.Lock()
 
     def _tick(self):
         while not self._stop.wait(self.tick_s):
             try:
                 self.coord.tick()
+            except StateCorrupt as e:
+                # Without the run's limit, no tick can enforce teardown, idle
+                # release or pending deletions: the run stops.
+                self.fail(e)
+                return
             except Exception:
                 logger.exception("tick")
 
-    def serve(self):
+    def fail(self, e: Exception) -> None:
+        """A state file the budget rests on stopped parsing: the run stops,
+        and the server shuts down, releasing and deleting what it holds,
+        then exits EXIT_FATAL."""
+        with self._fatal_lock:
+            if self.fatal is not None:
+                return
+            self.fatal = f"the run's state can't be read: {e}"
+        logger.critical("%s; stopping the run", self.fatal)
+        self.coord.halt(self.fatal)
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def serve(self) -> int:
+        """Serves until shut down; the process's exit status: EXIT_FATAL
+        when the run's state stopped parsing, else 0."""
         self._ticker.start()
         try:
             self.serve_forever(poll_interval=0.2)
         finally:
             self._stop.set()
-            self.coord.shutdown()
+            self.coord.shutdown(self.fatal or "the run ended")
+        return EXIT_FATAL if self.fatal else 0
 
     def install_signals(self) -> None:
         """SIGTERM and SIGHUP stop the server, so serve()'s finally runs
@@ -2070,8 +2109,7 @@ def main(argv=None):
         srv = Server(coord, socket_path(run_dir))
         srv.install_signals()
         logger.info("coordinator for %s on %s", run_dir, srv.server_address)
-        srv.serve()
-    return 0
+        return srv.serve()
 
 
 if __name__ == "__main__":

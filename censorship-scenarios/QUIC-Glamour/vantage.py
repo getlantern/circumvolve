@@ -554,7 +554,11 @@ class AlibabaVantage(VantagePoint):
             raise ValueError(f"vantage point {name}: missing {', '.join(missing)}")
         self.name, self.country, self.cfg, self.api = name, country, cfg, api
         self.region = cfg["region"]
-        self.allow_tofu = bool(cfg.get("allow_first_use_host_key", False))
+        self.allow_tofu = cfg.get("allow_first_use_host_key", False)
+        if not isinstance(self.allow_tofu, bool):
+            # A quoted "false" or a 0 must not turn first-use trust on.
+            raise ValueError(f"vantage point {name}: allow_first_use_host_key must be true or false, "
+                             f"not {self.allow_tofu!r}")
         self.host_factory = host_factory
         self.timeout, self.poll_s, self.clock, self.sleep, self.utcnow = \
             provision_timeout_s, poll_s, clock, sleep, utcnow

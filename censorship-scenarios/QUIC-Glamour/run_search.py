@@ -148,6 +148,13 @@ def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subpro
         restarts = 0
         while search.poll() is None:
             proc = child["proc"]
+            if proc.poll() == coordinator.EXIT_FATAL:
+                # Its state stopped parsing: a restart would refuse it too.
+                print("the live coordinator stopped: the run's state can't be read; stopping the search",
+                      file=sys.stderr)
+                stop(search)
+                code = 1
+                break
             if proc.poll() is not None:
                 restarts += 1
                 if restarts > max_restarts:

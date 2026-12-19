@@ -4191,3 +4191,86 @@ def test_nothing_is_dispatched_after_a_stop_during_a_control(tmp_path, how):  # 
     assert t.c.budget.state["runs_used"] == used + 3
     if how != "released":
         assert out.get("limit_reached")
+
+
+def test_corrupt_approvals_mid_run_stop_it_and_release_everything(tmp_path, monkeypatch):  # 4988948733
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: "/tmp")
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    assert len(t.ecs.instances) == 2 and t.c.held
+    srv = co.Server(t.c, co.socket_path(t.run_dir), tick_s=0.05)
+    got = []
+    th = threading.Thread(target=lambda: got.append(srv.serve()), daemon=True)
+    try:
+        with open(co.approvals_path(t.run_dir), "a") as f:
+            f.write("not json\n")
+        th.start()
+        th.join(10)
+        assert not th.is_alive() and got == [co.EXIT_FATAL]
+    finally:
+        srv.server_close()
+    assert t.ecs.instances == {} and t.c.held == {} and t.c.budget.open_keys() == []
+    assert "can't be read" in t.c.stopped
+    assert "can't be read" in json.load(open(t.c.budget.path))["stops"][-1]["why"]
+
+
+def test_a_corrupt_state_seen_by_a_request_stops_the_server_too(tmp_path, monkeypatch):  # 4988948733
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: "/tmp")
+    t = make(tmp_path)
+    path = co.socket_path(t.run_dir)
+    srv = co.Server(t.c, path, tick_s=3600)
+    got = []
+    th = threading.Thread(target=lambda: got.append(srv.serve()), daemon=True)
+    th.start()
+    try:
+        with open(co.approvals_path(t.run_dir), "a") as f:
+            f.write("not json\n")
+        out = co.Client(path).evaluate(CANDIDATE, "h", deadline=__import__("time").time() + 600)
+        assert "stopped" in out["void"]
+        th.join(10)
+        assert not th.is_alive() and got == [co.EXIT_FATAL] and t.ecs.n == 0
+    finally:
+        srv.server_close()
+
+
+def test_serve_exits_with_the_servers_status(tmp_path, monkeypatch):  # 4988948733
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: "/tmp")
+    t = make(tmp_path)
+    with mock.patch.object(co, "from_snapshot", lambda run_dir: t.c), \
+            mock.patch.object(co.Server, "install_signals", lambda self: None), \
+            mock.patch.object(co.Server, "serve", lambda self: (self.server_close(), co.EXIT_FATAL)[1]):
+        assert co.main(["serve", t.run_dir]) == co.EXIT_FATAL
+
+
+def test_run_search_stops_on_a_fatal_coordinator_exit(tmp_path):  # 4988948733
+    search = _Proc(polls=[None] * 5 + [0])  # it would end on its own, later
+    code, calls = _run_search(tmp_path, [_Proc(polls=[co.EXIT_FATAL] * 5), _Proc()], search)
+    assert code == 1 and search.terminated and calls.count("serve") == 1 and calls[-2:] == ["sweep", "report"]
+
+
+@pytest.mark.parametrize("value", ["false", "0", 1, 0, "yes", "true", None])
+def test_first_use_trust_takes_only_a_real_bool(value):  # 4988948748
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    with pytest.raises(ValueError, match="allow_first_use_host_key"):
+        vp.AlibabaVantage("cn-primary", {**cfg, "allow_first_use_host_key": value}, FakeEcs(Clock()), None)
+
+
+def test_first_use_trust_true_enables_and_false_or_missing_disables():  # 4988948748
+    cfg = {k: "x" for k in vp.AlibabaVantage.REQUIRED}
+    v = lambda **kw: vp.AlibabaVantage("cn-primary", {**cfg, **kw}, FakeEcs(Clock()), None)  # noqa: E731
+    assert v(allow_first_use_host_key=True).allow_tofu is True
+    assert v(allow_first_use_host_key=False).allow_tofu is False and v().allow_tofu is False
+
+
+def test_a_fatal_state_stops_the_run_at_once(tmp_path, monkeypatch):  # 4988948733
+    monkeypatch.setattr(co.tempfile, "gettempdir", lambda: "/tmp")
+    t = make(tmp_path)
+    srv = co.Server(t.c, co.socket_path(t.run_dir), tick_s=3600)
+    try:
+        # Not serving: the shutdown it asks for can't finish yet, and an
+        # evaluation racing it must still dispatch nothing.
+        srv.fail(co.StateCorrupt("approvals.jsonl doesn't parse"))
+        assert t.c.stopped and "can't be read" in t.c.stopped
+        assert t.c.evaluate(CANDIDATE, "h").get("limit_reached") and t.ecs.n == 0
+    finally:
+        srv.server_close()
