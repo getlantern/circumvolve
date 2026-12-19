@@ -264,11 +264,16 @@ MAX_APPROVED_RUNS = 1_000_000
 MAX_APPROVED_VPS_HOURS = 1000.0
 
 
+def _number(v) -> bool:
+    """A finite int or float, and not a bool."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def check_approval(runs, vps_hours, approver) -> None:
     """ValueError unless an approval's limits and approver are valid."""
     if not isinstance(runs, int) or isinstance(runs, bool) or not 1 <= runs <= MAX_APPROVED_RUNS:
         raise ValueError(f"an approval's runs must be a whole number from 1 to {MAX_APPROVED_RUNS}")
-    if not (isinstance(vps_hours, (int, float)) and math.isfinite(vps_hours) and 0 <= vps_hours <= MAX_APPROVED_VPS_HOURS):
+    if not (_number(vps_hours) and 0 <= vps_hours <= MAX_APPROVED_VPS_HOURS):
         raise ValueError(f"an approval's VPS-hours must be finite, from 0 (a standing-host run) to "
                          f"{MAX_APPROVED_VPS_HOURS}")
     if not str(approver or "").strip():
@@ -328,7 +333,41 @@ def negative_charges(state: dict) -> List[str]:
             v = e.get(f)
             if f == "refunded_s" and v is None:
                 continue
-            if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            if not _number(v) or v < 0:
+                bad.append(f"{k}.{f}={v!r}")
+    return bad
+
+
+# An entry's times: start always, the others when set.
+ENTRY_TIMES = ("start", "window_start", "requested_auto", "auto_release", "provider_created")
+
+
+def ledger_problems(state: dict) -> List[str]:
+    """Every numeric field a loaded ledger's limits and charges rest on
+    that isn't a finite number (NaN, an infinity and a bool included):
+    each would turn the budget's comparisons. Negative charges too."""
+    bad = negative_charges(state)
+    r = state.get("runs_used")
+    if not isinstance(r, int) or isinstance(r, bool) or r < 0:
+        bad.append(f"runs_used={r!r}")
+    for f in ("teardown_at", "approval_seen"):
+        v = state.get(f)
+        if v is not None and (not _number(v) or (f == "approval_seen" and v < 0)):
+            bad.append(f"{f}={v!r}")
+    cut = state.get("cut")
+    if cut:
+        a = cut.get("approval") if isinstance(cut, dict) else None
+        try:
+            check_approval(a.get("runs"), a.get("vps_hours"), a.get("approver"))
+        except (AttributeError, ValueError) as e:
+            bad.append(f"cut.approval: {e}")
+    for k, e in state["instances"].items():
+        if not isinstance(e, dict):
+            bad.append(f"{k}={e!r}")
+            continue
+        for f in ENTRY_TIMES:
+            v = e.get(f)
+            if (v is not None or f == "start") and not _number(v):
                 bad.append(f"{k}.{f}={v!r}")
     return bad
 
@@ -345,9 +384,9 @@ def _read_state(path: str) -> Optional[dict]:
         got = json.loads(text)
         if not isinstance(got, dict) or not isinstance(got.get("instances"), dict):
             raise ValueError("not a ledger")
-        bad = negative_charges(got)
+        bad = ledger_problems(got)
         if bad:
-            raise ValueError(f"negative or invalid charges: {', '.join(bad)}")
+            raise ValueError(f"negative or invalid numbers: {', '.join(bad)}")
         return got
     except ValueError as e:
         raise StateCorrupt(f"{path} doesn't parse ({e}); fix or restore it rather than reset the run's charges") from e
@@ -412,7 +451,10 @@ class Budget:
         its instance doesn't report the auto-release it asked for."""
         with self._lock:
             e = self.state["instances"][key]
-            e["window_s"] = max(e["window_s"], max(0.0, window_end - e["start"]) + CHARGE_MARGIN_S)
+            # From where its window was charged: the provider's clock may be
+            # behind ours, and start is ours.
+            base = e.get("window_start", e["start"])
+            e["window_s"] = max(e["window_s"], max(0.0, window_end - base) + CHARGE_MARGIN_S)
             e["unbounded"], e["refunded_s"] = True, None
             self._save()
 
@@ -531,7 +573,11 @@ class Budget:
                     "seen": True, "unbounded": unbounded, "account": account}
             else:
                 e["unbounded"] = e.get("unbounded", False) or unbounded
-                e["window_s"] = max(self.charge_s(key), max(0.0, window_end - e["start"]) + CHARGE_MARGIN_S)
+                # From the earlier of where its window was charged and the
+                # creation the provider reports.
+                base = min(e.get("window_start", e["start"]), created)
+                e["window_start"] = base
+                e["window_s"] = max(self.charge_s(key), max(0.0, window_end - base) + CHARGE_MARGIN_S)
                 e["account"] = e.get("account") or account
                 e["refunded_s"] = None
                 e["auto_release"] = max(e.get("auto_release") or 0.0, window_end)
@@ -807,7 +853,10 @@ class Coordinator:
             if self._approval_seen is not None and lim < self._approval_seen and self.budget.vps_hours() > lim:
                 why = self._cut_why(lim)
                 self._stop(why, cut={"why": why, "approval": approval}, approval_seen=lim)
-                self._approval_seen = lim
+            # The baseline, saved before anything is charged or refunded: a
+            # crash before the first tick still leaves one to judge a cut by.
+            self._approval_seen = lim
+            self.budget.put(approval_seen=lim)
         register_run(self.registry, self.cfg.run_id, self.cfg.run_dir)
         try:
             stopped = self.kill_survivors()
@@ -1659,7 +1708,16 @@ class Coordinator:
                 if probe:
                     argv.append("--probe")
                 check(run_s)
-                self.budget.spend(res, k)
+                with self._lock:
+                    # A stop, the deadline or a release during the earlier
+                    # specs: a held host has no _acquire() to refuse it.
+                    if self.stopped:
+                        raise LimitReached(self.stopped)
+                    if self.teardown_at is not None and self.clock() >= self.teardown_at:
+                        raise LimitReached("the run's teardown deadline passed")
+                    if h.released:
+                        raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
+                    self.budget.spend(res, k)
                 r = h.lease.host.run(argv, run_s)
             finally:
                 stopped = self._stop_server(handle)

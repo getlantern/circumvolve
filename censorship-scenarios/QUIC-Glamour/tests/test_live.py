@@ -4088,3 +4088,106 @@ def test_ssh_deadline_bounds_connect_and_sends():  # 4981595543
     with pytest.raises(vp.RemoteError):
         host(100, Stalls(), seen).put("/tmp/qg/x", data)
     assert clock() - start <= vp.put_timeout(len(data)) + 1e-6
+
+
+def _ledger(tmp_path, **over):
+    run_dir = str(tmp_path / "run")
+    co.approve(run_dir, 100, 1.0, "tester")
+    entry = {"vantage": "cn-primary", "region": "cn-hangzhou", "instance_id": "i-1", "start": 1000.0,
+             "window_start": 990.0, "window_s": 3600.0, "refunded_s": None, "auto_release": 4600.0,
+             "requested_auto": 4600.0, "provider_created": None}
+    state = {"runs_used": 3, "instances": {"k": entry}, "limit_reached": [], "teardown_at": 50000.0, "stops": [],
+             "approval_seen": 1.0}
+    for f, v in over.items():
+        if f.startswith("k."):
+            entry[f[2:]] = v
+        else:
+            state[f] = v
+    os.makedirs(os.path.join(run_dir, "live"), exist_ok=True)
+    with open(os.path.join(run_dir, "live", "ledger.json"), "w") as f:
+        f.write(json.dumps(state))  # NaN and Infinity as Python's json writes them
+    return run_dir
+
+
+@pytest.mark.parametrize("field,value", [
+    ("runs_used", float("nan")), ("runs_used", float("inf")), ("runs_used", True), ("runs_used", 2.5),
+    ("runs_used", -1), ("teardown_at", float("nan")), ("teardown_at", float("inf")), ("teardown_at", True),
+    ("approval_seen", float("nan")), ("approval_seen", float("-inf")), ("approval_seen", False),
+    ("k.window_s", float("nan")), ("k.window_s", True), ("k.refunded_s", float("inf")), ("k.refunded_s", True),
+    ("k.start", float("nan")), ("k.start", None), ("k.window_start", float("inf")), ("k.auto_release", True),
+    ("k.requested_auto", float("nan")), ("k.provider_created", float("-inf")),
+    ("cut", {"why": "x", "approval": {"runs": 100, "vps_hours": float("nan"), "approver": "op"}}),
+    ("cut", {"why": "x", "approval": {"runs": 100, "vps_hours": True, "approver": "op"}}),
+])
+def test_a_ledger_with_a_non_finite_or_bool_number_is_refused(tmp_path, field, value):  # 4986059315
+    assert co.Budget(_ledger(tmp_path / "ok")).state["runs_used"] == 3
+    with pytest.raises(co.StateCorrupt):
+        co.Budget(_ledger(tmp_path / "bad", **{field: value}))
+
+
+def test_a_bool_approval_is_refused(tmp_path):  # 4986059315
+    with pytest.raises(ValueError):
+        co.check_approval(10, True, "op")
+
+
+def test_extend_and_adopt_charge_from_the_window_start(tmp_path):  # 4986059337
+    clock = Clock()
+    co.approve(str(tmp_path), 100, 10.0, "tester")
+    b = co.Budget(str(tmp_path), clock, clock)
+    now = clock()
+    # The provider's clock is 600 s behind ours: the window starts there.
+    b.charge("k", "cn-primary", "cn-hangzhou", now + 3600, {}, provider_now=now - 600, account="a")
+    e = b.state["instances"]["k"]
+    assert e["start"] == now and e["window_start"] == now - 600
+    b.extend("k", now + 7200)
+    assert e["window_s"] == pytest.approx(7200 + 600 + co.CHARGE_MARGIN_S)
+    # A legacy entry, with no window_start, from its start.
+    b.charge("old", "cn-primary", "cn-hangzhou", now + 3600, {}, account="a")
+    del b.state["instances"]["old"]["window_start"]
+    b.extend("old", now + 7200)
+    assert b.state["instances"]["old"]["window_s"] == pytest.approx(7200 + co.CHARGE_MARGIN_S)
+    # Adopted: from the earlier of the window's start and the creation.
+    b.adopt("k", "cn-primary", "cn-hangzhou", "i-1", now - 300, now + 9000)
+    assert e["window_s"] == pytest.approx(9000 + 600 + co.CHARGE_MARGIN_S)
+    b.adopt("k", "cn-primary", "cn-hangzhou", "i-1", now - 900, now + 9000)
+    assert e["window_s"] == pytest.approx(9000 + 900 + co.CHARGE_MARGIN_S)
+
+
+def test_a_cut_before_the_first_tick_is_still_a_cut(tmp_path):  # 4986059354
+    t = make(tmp_path, approval=(1000, 3.0))
+    assert t.c.budget.state["approval_seen"] == 3.0  # saved by start(), before any tick
+    t.c.evaluate(CANDIDATE, "h")
+    assert t.c.budget.vps_hours() > 2.5
+    # The coordinator dies before its first tick; the approval is cut.
+    co.approve(t.run_dir, 1000, 2.5, "operator", "cut")
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock,
+                        sleep=t.clock.sleep, mono=t.clock)
+    c2.start()
+    assert c2.stopped and "lowered" in c2.stopped
+    n = t.ecs.n
+    assert c2.evaluate(CANDIDATE, "h2").get("limit_reached") and t.ecs.n == n
+
+
+@pytest.mark.parametrize("how", ["stopped", "deadline", "released"])
+def test_nothing_is_dispatched_after_a_stop_during_a_control(tmp_path, how):  # 4986059363
+    t = make(tmp_path, country="ru", one_vantage=True, settings=ls(void_retries=0))
+    policy = t.world.policy
+
+    def during_the_control(spec):
+        if spec == co.EMPTY_SPEC:
+            if how == "stopped":
+                t.c.stopped = "stopped by its operator"  # the holder not yet detached
+            elif how == "deadline":
+                t.clock.t = t.c.teardown_at + 1  # no tick yet
+            else:
+                with t.c._lock:
+                    t.c._detach("ru-primary")
+        return policy(spec)
+
+    t.world.policy = during_the_control
+    used = t.c.budget.state["runs_used"]
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and len(t.world.clients) == 1  # the control alone
+    assert t.c.budget.state["runs_used"] == used + 3
+    if how != "released":
+        assert out.get("limit_reached")
