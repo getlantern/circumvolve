@@ -6,9 +6,9 @@
 // so the unshaped baseline is unshaped.
 //
 //	glamour-loop loopback --spec spec.json [--bytes N] [--sni NAME]
-//	glamour-loop server   --spec spec.json --listen ADDR [--ports P,P,...] [--sni NAME]
+//	glamour-loop server   --spec spec.json --listen ADDR [--ports P,P,...] [--sni NAME] [--arrivals FILE]
 //	glamour-loop client   --spec spec.json --server ADDR [--ports P,P,...] [--bytes N] [--runs K] [--sni NAME]
-//	                      [--late-after D --late-timeout D]
+//	                      [--late-after D --late-timeout D] [--trace] [--probe]
 //
 // With --ports, the server listens on each of the ports at --listen's host,
 // and the client makes one run to each, in order, in place of --runs runs
@@ -16,6 +16,17 @@
 // (DESIGN.md §19.9). With --late-after, each run that completes its
 // transfer waits that long and then makes one last exchange on the same
 // connection, which it must complete too (§19.4's late exchange).
+//
+// For the in-country stage's onset measurement (§19.4, §19.10), --trace
+// adds to each run's result a timestamped record of every datagram the
+// client sent, each named by a digest of its bytes, and --probe (which
+// implies --trace) sends numbered probe datagrams on the run's socket after
+// its first datagram, every 250 ms for 10 s, so a drop shows even when the
+// handshake stalls and QUIC stops sending. The server's --arrivals appends
+// one JSON line per datagram it receives, with the same digest, and drops
+// the probes before glamour sees them. A QUIC datagram can't carry a number
+// in its payload without breaking it, so its digest stands for the number:
+// encryption under fresh keys makes every one distinct.
 //
 // Each run prints one JSON Result line on stdout.
 package main
@@ -26,8 +37,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -121,6 +135,47 @@ type Result struct {
 	ServerAddr  string `json:"server_addr,omitempty"`
 	ElapsedMS   int64  `json:"elapsed_ms"`
 	Error       string `json:"error,omitempty"`
+	Trace       []Sent `json:"trace,omitempty"`
+}
+
+// Sent is one datagram the client tried to send, in a traced run: its
+// number in the run, when it was admitted (milliseconds since the run's
+// first datagram), its digest, its size, whether it was a probe, and
+// whether the socket accepted it.
+type Sent struct {
+	N     int     `json:"n"`
+	TMS   float64 `json:"t_ms"`
+	ID    string  `json:"id"`
+	Len   int     `json:"len"`
+	Probe bool    `json:"probe,omitempty"`
+	OK    bool    `json:"ok"`
+}
+
+// Trace asks Dial for a traced run, with probes or without.
+type Trace struct {
+	On    bool
+	Probe bool
+}
+
+// Probes: after a run's first datagram, one every probeEvery for probeFor
+// (§19.4). Tests shorten them.
+var (
+	probeEvery = 250 * time.Millisecond
+	probeFor   = 10 * time.Second
+)
+
+// probeMagic starts every probe datagram, followed by the run's 8-byte
+// nonce and the probe's 4-byte number. No QUIC packet starts with it: its
+// first byte has the long-header bit clear and the fixed bit set, as a
+// short-header packet does, but no connection uses the ID that follows.
+var probeMagic = []byte("QGPROBE1")
+
+func isProbe(b []byte) bool { return bytes.HasPrefix(b, probeMagic) }
+
+// datagramID names a datagram by the first 8 bytes of its SHA-256, in hex.
+func datagramID(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:8])
 }
 
 func main() {
@@ -139,6 +194,9 @@ func main() {
 	timeout := fs.Duration("timeout", 20*time.Second, "per run, before the late exchange")
 	lateAfter := fs.Duration("late-after", 0, "client: wait this long after the transfer, then make a late exchange")
 	lateTimeout := fs.Duration("late-timeout", 5*time.Second, "client: how long the late exchange may take")
+	traced := fs.Bool("trace", false, "client: record every datagram sent in each run's result")
+	probe := fs.Bool("probe", false, "client: send numbered probes after the first datagram (implies --trace)")
+	arrivalsPath := fs.String("arrivals", "", "server: append a JSON line per datagram received to this file")
 	fs.Parse(os.Args[2:])
 	if *spec == "" {
 		usage()
@@ -182,11 +240,23 @@ func main() {
 				addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(p)))
 			}
 		}
+		var log *ArrivalLog
+		if *arrivalsPath != "" {
+			f, err := os.OpenFile(*arrivalsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if err != nil {
+				fail(err)
+			}
+			log = &ArrivalLog{w: f}
+		}
 		var bound []string
 		for _, a := range addrs {
+			var pc net.PacketConn
 			pc, err := net.ListenPacket("udp", a)
 			if err != nil {
 				fail(err)
+			}
+			if log != nil {
+				pc = log.Wrap(pc)
 			}
 			ln, err := Serve(prog, pc, *sni)
 			if err != nil {
@@ -216,8 +286,9 @@ func main() {
 			}
 		}
 		bad := false
+		tr := Trace{On: *traced || *probe, Probe: *probe}
 		for _, t := range targets {
-			r := Dial(prog, t, *sni, *n, *timeout, late)
+			r := DialTraced(prog, t, *sni, *n, *timeout, late, tr)
 			enc.Encode(r)
 			bad = bad || r.Stage != StageDone
 		}
@@ -310,7 +381,13 @@ const serverIdle = 5 * time.Minute
 
 // Dial runs one transfer: a handshake, then n random bytes echoed back and
 // compared, then the late exchange if late asks for one.
-func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout time.Duration, late Late) (r Result) {
+func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout time.Duration, late Late) Result {
+	return DialTraced(prog, srv, sni, n, timeout, late, Trace{})
+}
+
+// DialTraced is Dial, recording the run's datagrams when tr asks, and
+// sending probes too when tr.Probe.
+func DialTraced(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout time.Duration, late Late, tr Trace) (r Result) {
 	if err := checkBytes(n); err != nil {
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
@@ -319,9 +396,14 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 	if err != nil {
 		return Result{Stage: StageDial, Error: err.Error()}
 	}
-	wire := &counter{Conn: wrapSocket(raw)}
+	wire := &counter{Conn: wrapSocket(raw), trace: tr.On || tr.Probe, first: make(chan struct{})}
 	local := raw.LocalAddr().String()
+	stopProbes := make(chan struct{})
+	if tr.Probe {
+		go wire.probe(stopProbes)
+	}
 	defer func() {
+		close(stopProbes)
 		r.LocalAddr, r.ServerAddr = local, srv.String()
 		// Close first: it releases any write blocked on the socket, and
 		// totals then holds every write admitted before it.
@@ -331,6 +413,7 @@ func Dial(prog *glamour.Program, srv *net.UDPAddr, sni string, n int, timeout ti
 		r.Attempted, r.MaxDatagram = t.attempted, t.maxAttempt
 		r.WireBytes = r.WireOut + r.WireIn
 		r.ElapsedMS = time.Since(start).Milliseconds()
+		r.Trace = t.sent
 	}()
 	gc, err := prog.WrapConn(wire, glamour.Env{Key: Secret, Role: glamour.RoleClient})
 	if err != nil {
@@ -519,11 +602,17 @@ type counter struct {
 	inflight int
 	closed   bool
 	t        totals
+	// With trace, every admitted write is recorded in t.sent, timed from
+	// the first, and first is closed when the first is admitted.
+	trace bool
+	first chan struct{}
+	t0    time.Time
 }
 
 type totals struct {
 	out, in, dgs          int64
 	attempted, maxAttempt int64
+	sent                  []Sent
 }
 
 func (c *counter) cond() *sync.Cond {
@@ -533,7 +622,9 @@ func (c *counter) cond() *sync.Cond {
 	return &c.idle
 }
 
-func (c *counter) Write(b []byte) (int, error) {
+func (c *counter) Write(b []byte) (int, error) { return c.write(b, false) }
+
+func (c *counter) write(b []byte, probe bool) (int, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -543,6 +634,19 @@ func (c *counter) Write(b []byte) (int, error) {
 	if int64(len(b)) > c.t.maxAttempt {
 		c.t.maxAttempt = int64(len(b))
 	}
+	idx := -1
+	if c.trace {
+		now := time.Now()
+		if len(c.t.sent) == 0 {
+			c.t0 = now
+			if c.first != nil {
+				close(c.first)
+			}
+		}
+		idx = len(c.t.sent)
+		c.t.sent = append(c.t.sent, Sent{N: idx, TMS: float64(now.Sub(c.t0).Microseconds()) / 1000,
+			ID: datagramID(b), Len: len(b), Probe: probe})
+	}
 	c.inflight++
 	c.mu.Unlock()
 	n, err := c.Conn.Write(b)
@@ -550,6 +654,9 @@ func (c *counter) Write(b []byte) (int, error) {
 	c.t.out += int64(n)
 	if err == nil {
 		c.t.dgs++
+		if idx >= 0 {
+			c.t.sent[idx].OK = true
+		}
 	}
 	c.inflight--
 	c.cond().Broadcast()
@@ -586,7 +693,96 @@ func (c *counter) totals() totals {
 	for c.inflight > 0 {
 		c.cond().Wait()
 	}
-	return c.t
+	t := c.t
+	t.sent = append([]Sent(nil), c.t.sent...)
+	return t
+}
+
+// probe waits for the run's first datagram, then sends a numbered probe
+// every probeEvery until probeFor has passed since it, the socket closes,
+// or stop is closed. Probes go on the run's own socket, beneath glamour,
+// so a censor's block on the flow drops them too.
+func (c *counter) probe(stop <-chan struct{}) {
+	select {
+	case <-c.first:
+	case <-stop:
+		return
+	}
+	nonce := make([]byte, 8)
+	rand.Read(nonce)
+	t := time.NewTicker(probeEvery)
+	defer t.Stop()
+	until := time.After(probeFor)
+	for seq := uint32(0); ; seq++ {
+		select {
+		case <-t.C:
+		case <-until:
+			return
+		case <-stop:
+			return
+		}
+		b := make([]byte, 0, len(probeMagic)+12)
+		b = append(b, probeMagic...)
+		b = append(b, nonce...)
+		b = binary.BigEndian.AppendUint32(b, seq)
+		if _, err := c.write(b, true); errors.Is(err, net.ErrClosed) {
+			return
+		}
+	}
+}
+
+// ArrivalLog records every datagram a server receives, one JSON line each,
+// for the coordinator's onset measurement (§19.4).
+type ArrivalLog struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+// Arrival is one line of the log.
+type Arrival struct {
+	ID    string `json:"arrival"`
+	Len   int    `json:"len"`
+	Port  int    `json:"port"`
+	From  string `json:"from"`
+	Probe bool   `json:"probe,omitempty"`
+	TMS   int64  `json:"t_unix_ms"`
+}
+
+func (l *ArrivalLog) record(b []byte, from net.Addr, port int) {
+	line, _ := json.Marshal(Arrival{ID: datagramID(b), Len: len(b), Port: port, From: from.String(),
+		Probe: isProbe(b), TMS: time.Now().UnixMilli()})
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.w.Write(append(line, '\n'))
+}
+
+// Wrap logs every datagram read from pc, and keeps the probes from the
+// reader.
+func (l *ArrivalLog) Wrap(pc net.PacketConn) net.PacketConn {
+	port := 0
+	if a, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+		port = a.Port
+	}
+	return &arrivalConn{PacketConn: pc, log: l, port: port}
+}
+
+type arrivalConn struct {
+	net.PacketConn
+	log  *ArrivalLog
+	port int
+}
+
+func (a *arrivalConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, from, err := a.PacketConn.ReadFrom(b)
+		if err != nil {
+			return n, from, err
+		}
+		a.log.record(b[:n], from, a.port)
+		if !isProbe(b[:n]) {
+			return n, from, nil
+		}
+	}
 }
 
 // connPacketConn presents a connected glamour.Conn to quic-go as the

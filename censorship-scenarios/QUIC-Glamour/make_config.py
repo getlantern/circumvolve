@@ -16,6 +16,7 @@ import glob
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ sys.path.insert(0, HERE)
 
 from families import NUM_FAMILIES  # noqa: E402
 from ladder import LADDER_BINS, RUNGS  # noqa: E402
+from live import GATE_RUNG  # noqa: E402
 
 FITNESS = {
     "ladder": (
@@ -40,6 +42,15 @@ FITNESS = {
         "for real censors; nothing it scores is deployed."
     ),
     "loopback": "This run has no censor: a candidate that passes loopback scores 1. It tests the pipeline only.",
+    "live": (
+        "Its fitness is measured against the real censor, in country: the share of {live_runs} transfers from a "
+        "vantage point inside the country that complete, each followed by a last exchange made after the "
+        "censor's measured block onset. A candidate runs in country only if it passes `{gate}`, the docker rung "
+        "modelling this country, apart from a small random sample; one it stops scores zero, and its artifact "
+        "names the rung. The rungs it runs against first:\n{rungs}\nA candidate at a success rate of at least "
+        "one half is confirmed at a second vantage point, and scores the lower of the two. A datagram larger "
+        "than a {mtu}-byte path allows fails."
+    ),
 }
 
 # OpenEvolve's evaluator timeout exceeds the scenario's own deadline by
@@ -116,10 +127,12 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
     with open(os.path.join(HERE, "prompt_template.md"), encoding="utf-8") as f:
         t = f.read()
     rungs = ""
-    if sc["fitness"] == "ladder":
+    if sc["fitness"] in ("ladder", "live"):
         rungs = "\n".join(f"- `{n}`: {RUNGS[n].models}" for n in sc.get("rungs", []))
     fitness = FITNESS[sc["fitness"]].format(runs=sc.get("ladder_runs", 3), rungs=rungs,
-                                            mtu=f"{sc.get('path_mtu', 1500):,}")
+                                            mtu=f"{sc.get('path_mtu', 1500):,}",
+                                            live_runs=(sc.get("live") or {}).get("runs", 3),
+                                            gate=GATE_RUNG.get(sc.get("country", ""), ""))
     for k, v in {
         "{scenario}": sc["scenario"],
         "{base}": json.dumps(base, indent=2),
@@ -135,7 +148,8 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
 
 
 # The modules the evaluator OpenEvolve loads needs; a run holds copies.
-CODE = ("evaluator.py", "glamour_spec.py", "ladder.py", "middlebox.py", "snapshot.py", "families.py")
+CODE = ("evaluator.py", "glamour_spec.py", "ladder.py", "middlebox.py", "snapshot.py", "families.py",
+        "live.py", "coordinator.py", "vantage.py")
 
 
 def freeze_run_files(out: str, seeds: list) -> list:
@@ -169,6 +183,10 @@ def freeze_prompts(out: str) -> str:
 
 
 def build(args) -> tuple:
+    if args.fitness == "live" and getattr(args, "score_seeds", False):
+        raise SystemExit("--score-seeds can't score a live run's seeds: they would run in country before "
+                         "run_search starts the coordinator, and come back void. Score them in a ladder run "
+                         "and pass --seed-results")
     out = getattr(args, "out", None)
     if out and os.path.exists(out) and os.listdir(out):
         raise SystemExit(f"{os.path.abspath(out)} isn't empty: a run is created once, in a new directory")
@@ -178,13 +196,20 @@ def build(args) -> tuple:
     sc.update(scenario=args.scenario, country=args.country, max_level=args.max_level, fitness=args.fitness,
               run_id=args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}")
     if getattr(args, "rungs", None):
-        if args.fitness != "ladder":
-            raise SystemExit("--rungs applies only to a ladder run")
+        if args.fitness not in ("ladder", "live"):
+            raise SystemExit("--rungs applies only to a ladder or live run")
         sc["rungs"] = [r.strip() for r in args.rungs.split(",") if r.strip()]
     if args.fitness not in FITNESS:
         raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")
     import evaluator
 
+    approval = None
+    if args.fitness == "live":
+        approval = live_approval(args)
+        sc["live"] = dict(sc.get("live") or {})
+        if not sc["live"].get("sample_seed"):
+            # The sample's seed, recorded in the run's frozen settings.
+            sc["live"]["sample_seed"] = random.SystemRandom().randrange(1, 2 ** 62)
     try:
         settings = evaluator.settings_from_dict(sc)
     except ValueError as e:
@@ -209,7 +234,11 @@ def build(args) -> tuple:
         import snapshot
 
         sc["run_dir"] = out = os.path.abspath(args.out)
-        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness == "ladder")
+        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness in ("ladder", "live"))
+        if approval is not None:
+            import coordinator
+
+            coordinator.approve(out, *approval, note="the run's first approval, at its creation")
         glamour_bin = snap.glamour
         paths = freeze_run_files(out, paths)
         cfg["prompt"]["template_dir"] = freeze_prompts(out)
@@ -221,6 +250,7 @@ def build(args) -> tuple:
     elif args.score_seeds:
         if not out:
             raise SystemExit("--score-seeds needs a run: give --out")
+
         results = score_seeds(out, paths)
 
     cfg["prompt"]["system_message"] = system_message(sc, base, censor, vocab(glamour_bin, args.max_level), seeds_section(results))
@@ -232,12 +262,34 @@ def build(args) -> tuple:
     return cfg, paths[0], results
 
 
+def live_approval(args) -> tuple:
+    """A live run starts only with an approved limit on its live work
+    (§19.10): in-country runs, VPS-hours, and who approved them."""
+    runs, hours, who = (getattr(args, "approve_runs", None), getattr(args, "approve_vps_hours", None),
+                        getattr(args, "approver", None))
+    if runs is None or hours is None or not who:
+        raise SystemExit("a live run needs an approved limit: --approve-runs, --approve-vps-hours and --approver")
+    import coordinator
+
+    try:
+        # The same check approve() makes, before the snapshot exists.
+        coordinator.check_approval(runs, hours, who)
+    except ValueError as e:
+        raise SystemExit(f"the approval: {e}")
+    if not getattr(args, "out", None):
+        raise SystemExit("a live run needs --out: its approval and records live in the run's directory")
+    return runs, hours, who
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Write the OpenEvolve config for one QUIC-Glamour search")
     ap.add_argument("--scenario", default="rules-only", help="a base in scenarios/")
     ap.add_argument("--country", default="cn", help="a censor model in censors/")
     ap.add_argument("--max-level", type=int, default=6, help="the target clients' glamour level")
-    ap.add_argument("--fitness", default="ladder", help="ladder, or loopback to test the pipeline")
+    ap.add_argument("--fitness", default="ladder", help="ladder, live (in country, §19.10), or loopback to test the pipeline")
+    ap.add_argument("--approve-runs", type=int, help="live: the approved limit of in-country runs")
+    ap.add_argument("--approve-vps-hours", type=float, help="live: the approved limit of VPS-hours")
+    ap.add_argument("--approver", help="live: who approved the limit")
     ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
     ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")

@@ -14,6 +14,9 @@ else
 	(cd "$here/harness" && go build -o "$here/bin/glamour" github.com/getlantern/glamour/cmd/glamour)
 fi
 (cd "$here/harness" && go build -o "$here/bin/glamour-loop" .)
+# glamour-loop for a live run's vantage points and test server, which are
+# linux/amd64 VPSes (DESIGN.md §19.10).
+(cd "$here/harness" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$here/bin/glamour-loop-linux-amd64" .)
 if [ "${SKIP_DOCKER:-}" = 1 ]; then
 	exit 0
 fi

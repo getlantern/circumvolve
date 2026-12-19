@@ -1534,7 +1534,10 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
     lines = log.read_text().splitlines() if log.exists() else []
     builds = [l.split(" [")[1:] for l in lines if l.startswith("docker")]
     builds = [[a.rstrip("]") for a in b] for b in builds]
-    goarch = [l.split("GOARCH=")[1].split()[0] for l in lines if l.startswith("go GOOS=linux")]
+    # The docker harness's build; the live run's linux/amd64 remote build
+    # is checked apart.
+    goarch = [l.split("GOARCH=")[1].split()[0] for l in lines
+              if l.startswith("go GOOS=linux") and not l.endswith("glamour-loop-linux-amd64")]
     return p, builds, goarch, co, og
 
 
@@ -1548,6 +1551,8 @@ def test_build_sh_builds_the_harness_for_one_platform(tmp_path, daemon, platform
     p, builds, goarch, co, og = _run_build_sh(tmp_path, daemon, platform)
     assert p.returncode == 0, p.stderr
     assert goarch == [want_arch]
+    remote = [l for l in (tmp_path / "log").read_text().splitlines() if l.endswith("glamour-loop-linux-amd64")]
+    assert remote and all("GOOS=linux GOARCH=amd64" in l for l in remote)
     harness = next(b for b in builds if "quic-glamour-harness:latest" in b)
     assert harness[harness.index("--platform") + 1] == want_platform
 
@@ -2559,7 +2564,7 @@ def test_the_prompt_names_the_configured_mtu():
 
 
 def test_loopback_runs_take_no_rungs(tmp_path):
-    with pytest.raises(SystemExit, match="only to a ladder run"):
+    with pytest.raises(SystemExit, match="only to a ladder or live run"):
         make_config.build(SimpleNamespace(scenario="rules-only", country="cn", max_level=6, fitness="loopback",
                                           run_id="r", score_seeds=False, seed_results=None, rungs="gfw-2027",
                                           out=str(tmp_path / "out")))
