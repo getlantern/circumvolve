@@ -376,6 +376,11 @@ class VantagePoint(ABC):
         """Every instance carrying all of tags, without deleting any."""
         return []
 
+    def reported_auto(self, instance_id: str) -> Optional[float]:
+        """The AutoReleaseTime a describe by the ID returns, or None when it
+        returns none or fails."""
+        return None
+
 
 class StandingVantage(VantagePoint):
     """A machine we already have (Russia's): acquired and released without
@@ -451,8 +456,13 @@ class EcsError(Exception):
 
 # DeleteInstances' error for an ID the account has no instance under.
 NOT_FOUND_CODE = "InvalidInstanceId.NotFound"
-# How far the reported AutoReleaseTime may lag the requested one.
+# How far the reported AutoReleaseTime may differ from the requested one.
 AUTO_RELEASE_SLACK_S = 60.0
+
+
+def auto_matches(at: Optional[float], requested: float) -> bool:
+    """Whether a reported AutoReleaseTime verifies the requested one."""
+    return at is not None and abs(at - requested) <= AUTO_RELEASE_SLACK_S
 
 
 def error_code(e: Exception) -> Optional[str]:
@@ -595,52 +605,49 @@ class AlibabaVantage(VantagePoint):
             # token's idempotency record has expired, so only the
             # coordinator resends, after charging a second window for it.
             raise ProvisionError(f"{self.name}: RunInstances: {e}; no ID under token {token}", [], False) from e
-        verified = []  # set once the instance reports the auto-release it asked for
+        verified = []  # set once a describe returns the auto-release it asked for
         try:
             created(iid)
             until = self.clock() + self.timeout  # one deadline for both waits
-            ip = self._wait_running(iid, until, release_by)
-            verified.append(True)
+            ip = self._wait_running(iid, until, release_by, verified)
             host, key, source = self._wait_commands(iid, ip, until)
             return Lease(self.name, host, iid, self.region, provisioned=True, host_key=key or "",
                          host_key_source=source)
         except BaseException as e:
-            # Unbounded only when the provider says its release time is
-            # missing or not the one asked for. A failure before it said
-            # anything (a timeout waiting for an IP) keeps the requested
-            # window, which the request carried: looked up once more, and
-            # unbounded only if that shows the time wrong.
-            unbounded = isinstance(e, Unbounded) or (not verified and self._reports_bad_auto(iid, release_by))
+            # Bounded only once a describe has returned the release time it
+            # asked for: a timeout, a pending instance, a failed lookup, a
+            # missing or a mismatched time all leave it unbounded, unless one
+            # more lookup now shows the time.
+            unbounded = isinstance(e, Unbounded) or not (verified or auto_matches(
+                self.reported_auto(iid), release_by.timestamp()))
             raise ProvisionError(f"{self.name}: {e}", [iid], self.delete_confirmed(iid),
                                  unbounded=unbounded) from e
 
-    def _reports_bad_auto(self, iid: str, release_by: datetime) -> bool:
+    def reported_auto(self, instance_id: str) -> Optional[float]:
         try:
-            got = [i for i in self.api.describe(self.region, ids=[iid]) if i.id == iid]
+            got = [i for i in self.api.describe(self.region, ids=[instance_id]) if i.id == instance_id]
         except Exception:
-            return False
-        if not got:
-            return False
-        at = parse_utc(got[0].auto_release)
-        if at is None:
-            # Missing: telling once it runs, not while it is being created.
-            return got[0].status == "Running"
-        return at > release_by.timestamp() + AUTO_RELEASE_SLACK_S
+            return None
+        return parse_utc(got[0].auto_release) if got else None
 
-    def _wait_running(self, iid: str, until: float, release_by: datetime) -> str:
+    def _wait_running(self, iid: str, until: float, release_by: datetime, verified: list) -> str:
         while True:
             got = self.api.describe(self.region, ids=[iid])
             if got:
                 # The run's whole VPS-hour bound rests on the provider
                 # releasing the instance when asked: it must report that,
                 # checked in every lookup, IP or not, so a bad report isn't
-                # lost to a later lookup that fails. A later time is wrong in
-                # any status; a missing one only once it runs.
+                # lost to a later lookup that fails. A mismatched time is
+                # wrong in any status; a missing one only once it runs.
                 at = parse_utc(got[0].auto_release)
-                later = at is not None and at > release_by.timestamp() + AUTO_RELEASE_SLACK_S
-                if later or (at is None and got[0].status == "Running"):
-                    raise Unbounded(f"instance {iid} reports auto-release {got[0].auto_release or 'unset'}, not "
+                if at is not None and not auto_matches(at, release_by.timestamp()):
+                    raise Unbounded(f"instance {iid} reports auto-release {got[0].auto_release}, not "
                                     f"{auto_release_str(release_by)}: its cost isn't bounded")
+                if at is None and got[0].status == "Running":
+                    raise Unbounded(f"instance {iid} reports no auto-release, not "
+                                    f"{auto_release_str(release_by)}: its cost isn't bounded")
+                if at is not None and not verified:
+                    verified.append(True)
             if got and got[0].status == "Running" and got[0].public_ip:
                 return got[0].public_ip
             if self.clock() >= until:

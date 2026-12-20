@@ -598,9 +598,12 @@ class Budget:
                     "vantage": vantage, "region": region, "instance_id": instance_id, "start": created,
                     "window_s": max(0.0, window_end - created) + CHARGE_MARGIN_S, "refunded_s": None,
                     "auto_release": window_end, "tags": {}, "delete_accepted": False, "not_found": False,
-                    "seen": True, "unbounded": unbounded, "account": account}
+                    "seen": True, "unbounded": unbounded, "verified": not unbounded, "account": account}
             else:
                 e["unbounded"] = e.get("unbounded", False) or unbounded
+                # A reported release time no later than its window_end, now
+                # charged through: verified.
+                e["verified"] = e.get("verified", False) or not unbounded
                 # From the earlier of where its window was charged and the
                 # creation the provider reports.
                 base = min(e.get("window_start", e["start"]), created)
@@ -1193,6 +1196,15 @@ class Coordinator:
         return False
 
     def _delete_and_refund(self, key: str, budget: "Budget", v: vp.VantagePoint, iid: str) -> bool:
+        e = budget.state["instances"][key]
+        if not e.get("verified") and not e.get("unbounded"):
+            # Its release time was never seen (a crash before verification,
+            # a resend's instance, an older ledger): verified now, or charged
+            # through the teardown deadline until its deletion is confirmed.
+            if vp.auto_matches(v.reported_auto(iid), e.get("requested_auto") or e["auto_release"]):
+                budget.set(key, verified=True)
+            else:
+                budget.extend(key, max(e["auto_release"], budget.state.get("teardown_at") or 0.0))
         gone = v.confirm_gone(iid)
         if gone is None:
             return False
@@ -1464,6 +1476,8 @@ class Coordinator:
                         # It may outlive its window: charged to the teardown
                         # deadline until its deletion is confirmed.
                         self.budget.extend(key, self.teardown_at)
+                    else:
+                        self.budget.set(key, verified=True)
                     if e.deleted:
                         self.budget.set(key, delete_accepted=True, seen=True)
                     self._resolve(key)
@@ -1493,7 +1507,7 @@ class Coordinator:
         if key:
             # The local expiry, kept across a restart as our wall clock with
             # the offset it was measured at.
-            self.budget.set(key, host_key_source=lease.host_key_source, seen=True,
+            self.budget.set(key, host_key_source=lease.host_key_source, seen=True, verified=True,
                             local_expiry=wall0 + (release_by - provider_now), clock_offset=provider_now - wall0)
         if stopped:
             # Stopped while it was being provisioned.

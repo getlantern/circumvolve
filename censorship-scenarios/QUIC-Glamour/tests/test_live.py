@@ -1974,8 +1974,11 @@ def _crash_with_open(tmp_path):
     return m, c, key, iid, rb
 
 
-def test_an_auto_released_instance_is_refunded_not_stuck(tmp_path):
+@pytest.mark.parametrize("verified", [True, False])
+def test_an_auto_released_instance_is_refunded_not_stuck(tmp_path, verified):  # 4993352906
     m, c, key, iid, rb = _crash_with_open(tmp_path)
+    if verified:
+        c.budget.set(key, verified=True)  # its release time was seen before the crash
     window = c.budget.charge_s(key)
     m.ecs.instances.pop(iid)  # the provider auto-released it while the coordinator was down
     m.clock.t = rb + 10
@@ -1983,6 +1986,12 @@ def test_an_auto_released_instance_is_refunded_not_stuck(tmp_path):
                         mono=m.clock)
     c2.start()
     e = c2.budget.state["instances"][key]
+    if not verified:
+        # Its release time never seen: unbounded, charged through the
+        # teardown deadline, and a NotFound is no evidence it is gone.
+        assert e["unbounded"] and e["refunded_s"] is None
+        assert e["window_s"] >= c2.teardown_at - e["window_start"]
+        return
     # NotFound past its auto-release, then gone by ID: confirmed. Restored
     # after a restart, with no baseline a clock step can't shrink, it keeps
     # its whole window.
@@ -3363,16 +3372,54 @@ def test_an_instance_reporting_no_release_time_once_running_is_unbounded(tmp_pat
     assert e["unbounded"] and e["window_s"] >= t.c.teardown_at - e["start"]
 
 
-def test_a_timeout_before_any_report_keeps_the_requested_window(tmp_path):
+def _unverified_provision(tmp_path, how):
+    """A provision that fails before any describe returns its
+    AutoReleaseTime, its deletion slow to take."""
     t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
-    t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline: no report yet
-    t.ecs.report_auto = ""  # and no AutoReleaseTime while Pending
-    t.ecs.undeletable = {"i-1"}  # and DeleteInstances slow to take
+    t.ecs.undeletable = {"i-1"}
+    if how == "timeout":
+        real = t.ecs.describe
+        t.ecs.describe = lambda region, ids=None, tags=None: [] if ids else real(region, ids, tags)  # never listed
+    elif how == "pending":
+        t.ecs.polls = 10 ** 6  # Pending past the provisioning deadline
+        t.ecs.report_auto = ""  # with no AutoReleaseTime while Pending
+    else:
+        t.ecs.describe = lambda region, ids=None, tags=None: (_ for _ in ()).throw(RuntimeError("API down"))
     t.c.evaluate(CANDIDATE, "h")
-    e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
-    assert not e.get("unbounded") and e["window_s"] <= 2 * 3600 + co.CHARGE_MARGIN_S
+    return t, next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
+
+
+@pytest.mark.parametrize("how", ["timeout", "pending", "failed lookup"])
+def test_a_provision_never_verified_is_charged_through_teardown(tmp_path, how):  # 4993352906
+    t, e = _unverified_provision(tmp_path, how)
+    assert e["unbounded"] and not e.get("verified") and e["refunded_s"] is None
+    assert e["window_s"] == pytest.approx(t.c.teardown_at - e["window_start"] + co.CHARGE_MARGIN_S, abs=1)
     t.c.tick()
     assert t.c.stopped is None  # one slow provision doesn't end the run
+
+
+def test_a_provision_verified_while_pending_keeps_its_window(tmp_path):  # 4993352906
+    t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
+    t.ecs.polls = 10 ** 6  # Pending throughout, but reporting the AutoReleaseTime it asked for
+    t.ecs.undeletable = {"i-1"}
+    t.c.primary.reported_auto = lambda iid: None  # any later lookup of it fails
+    t.c.evaluate(CANDIDATE, "h")
+    e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
+    assert not e.get("unbounded") and e["verified"] and e["window_s"] <= 2 * 3600 + co.CHARGE_MARGIN_S
+    # Verified when it was: a lookup failing later doesn't unbound it.
+    t.ecs.describe = lambda region, ids=None, tags=None: (_ for _ in ()).throw(RuntimeError("API down"))
+    t.clock.t += 600
+    t.c.tick()
+    assert not e.get("unbounded") and e["window_s"] <= 2 * 3600 + co.CHARGE_MARGIN_S
+
+
+def test_an_earlier_release_time_than_asked_is_unbounded_too(tmp_path):  # 4993352906
+    t = make(tmp_path, approval=(1000, 20.0), settings=ls(void_retries=0))
+    t.ecs.report_auto = "1970-01-01T00:00:00Z"  # not the time it asked for
+    t.ecs.undeletable = {"i-1"}
+    t.c.evaluate(CANDIDATE, "h")
+    e = next(e for e in t.c.budget.state["instances"].values() if e.get("instance_id") == "i-1")
+    assert e["unbounded"] and e["refunded_s"] is None
 
 
 @pytest.mark.parametrize("s, want", [
@@ -4397,3 +4444,23 @@ def test_a_failed_arrival_log_voids_the_batch(tmp_path):  # 4993215982
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and "couldn't log arrivals" in out["void"] and "success_rate" not in out
     assert "no space left" in out["void"]
+
+
+def test_a_swept_instance_with_a_reported_release_is_verified(tmp_path):  # 4993352906
+    # Found by a sweep, never in the ledger: its reported release time,
+    # charged through, verifies it, though every later lookup fails.
+    t = make(tmp_path, approval=(1000, 20.0))
+    at = datetime.fromtimestamp(t.clock() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    iid = t.ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "r1"}, at, "x", "s1")
+    t.ecs.undeletable = {iid}
+    t.c.primary.reported_auto = lambda i: None
+    t.c.sweep(vp.sweep_tags("r1"))
+    e = t.c.budget.state["instances"][t.c.budget.key_for(iid)]
+    assert e["verified"] and not e["unbounded"] and e["window_s"] <= 3600 + 600 + co.CHARGE_MARGIN_S
+    # Left by a crash before verification, then found by a sweep: the same.
+    m, c, key, iid2, rb = _crash_with_open(tmp_path / "crash")
+    m.ecs.undeletable = {iid2}
+    c.primary.reported_auto = lambda i: None
+    c.sweep(vp.sweep_tags("r1"))
+    e = c.budget.state["instances"][key]
+    assert e["verified"] and not e.get("unbounded") and e["window_s"] < c.teardown_at - e["window_start"]
