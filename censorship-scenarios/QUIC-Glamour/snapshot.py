@@ -18,6 +18,10 @@ and a new run scores every candidate again.
   manifest.json        the SHA-256 of every file, each rung's backend and
                        script hash, and the image IDs
   baseline.json        the empty spec's loopback wire bytes, measured once
+  live/                a live run's hosts file (hosts.yaml), framing
+                       builtin for the passing control (positive.json), and
+                       glamour-loop for the vantage points and the test
+                       server (glamour-loop)
 
 The snapshot is built in a temporary directory, image IDs included for a
 ladder run, and renamed into place with its manifest complete, under a
@@ -101,6 +105,9 @@ class Snapshot:
         with open(os.path.join(self.dir, "scenario.json"), encoding="utf-8") as f:
             self.base = json.load(f)
 
+    def live_file(self, name: str) -> str:
+        return os.path.join(self.dir, "live", name)
+
     def manifest(self) -> dict:
         with open(os.path.join(self.dir, "manifest.json"), encoding="utf-8") as f:
             return json.load(f)
@@ -152,8 +159,8 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         shutil.copy2(s.path(src), os.path.join(dst, "bin", name))
         os.chmod(os.path.join(dst, "bin", name), 0o755)
     shutil.copyfile(os.path.join(HERE, "scenarios", s.scenario + ".json"), os.path.join(dst, "scenario.json"))
-    # Only a ladder run has rungs; a loopback run freezes none.
-    enabled = [ladder.RUNGS[n] for n in s.rungs] if s.fitness == "ladder" else []
+    # Only a ladder or live run has rungs; a loopback run freezes none.
+    enabled = [ladder.RUNGS[n] for n in s.rungs] if s.fitness in ("ladder", "live") else []
     scripts = {}
     for rung in enabled:
         if rung.backend == "opengfw":
@@ -164,6 +171,8 @@ def _build(dst: str, s, freeze_images: bool) -> None:
         with open(path, "w", encoding="utf-8") as f:
             f.write(ladder.render_script(rung, s.forbidden_domain))
         scripts[rung.name] = _sha256(path)
+    if s.fitness == "live":
+        _freeze_live(dst, s)
     _write_json(os.path.join(dst, "settings.json"), asdict(s))
     images = None
     if freeze_images:
@@ -206,6 +215,35 @@ def _build(dst: str, s, freeze_images: bool) -> None:
     })
 
 
+def _freeze_live(dst: str, s) -> None:
+    """A live run's hosts file, its passing control and its remote
+    glamour-loop, copied so nothing outside the run changes under it."""
+    import glob
+
+    import live
+
+    ls = live.live_settings(s.live)
+    d = os.path.join(dst, "live")
+    os.makedirs(d)
+    hosts = s.path(ls.hosts_file)
+    if not os.path.exists(hosts):
+        raise NoRun(f"a live run needs its hosts file {hosts} (see live-hosts.example.yaml)")
+    shutil.copyfile(hosts, os.path.join(d, "hosts.yaml"))
+    seeds = sorted(glob.glob(os.path.join(HERE, "seeds", ls.positive_control, "*.json")))
+    if len(seeds) != 1:
+        raise NoRun(f"the passing control {ls.positive_control!r} must name one framing builtin's seed")
+    with open(seeds[0], encoding="utf-8") as f:
+        text = f.read()
+    if not gs.load_candidate(text).get("framing"):
+        raise NoRun(f"the passing control {ls.positive_control!r} isn't a framing spec (§19.4)")
+    with open(os.path.join(d, "positive.json"), "w", encoding="utf-8") as f:
+        f.write(gs.strip_markers(text))
+    remote = s.path(ls.remote_bin)
+    if not os.path.exists(remote):
+        raise NoRun(f"no remote glamour-loop at {remote}; run build.sh")
+    shutil.copy2(remote, os.path.join(d, "glamour-loop"))
+
+
 def _publish(directory: str, s, freeze_images: bool) -> None:
     tmp = tempfile.mkdtemp(dir=directory, prefix=".snapshot-")
     try:
@@ -235,7 +273,7 @@ def ensure(s) -> Snapshot:
     directory = run_dir(s)
     with _locked(directory):
         if not os.path.exists(os.path.join(directory, "snapshot", "manifest.json")):
-            _publish(directory, s, s.fitness == "ladder")
+            _publish(directory, s, s.fitness in ("ladder", "live"))
     return Snapshot(directory)
 
 

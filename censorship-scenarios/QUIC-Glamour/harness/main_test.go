@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -635,5 +636,228 @@ func TestClientRunsFlag(t *testing.T) {
 	got, _ := cl.Output()
 	if n := len(strings.Split(strings.TrimSpace(string(got)), "\n")); n != 2 {
 		t.Fatalf("%d results for 2 ports: %s", n, got)
+	}
+}
+
+// syncBuffer is an io.Writer safe for the server's concurrent writes.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b = append(s.b, p...)
+	return len(p), nil
+}
+
+func (s *syncBuffer) arrivals(t *testing.T) []Arrival {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Arrival
+	for _, l := range strings.Split(strings.TrimSpace(string(s.b)), "\n") {
+		if l == "" {
+			continue
+		}
+		var a Arrival
+		if err := json.Unmarshal([]byte(l), &a); err != nil {
+			t.Fatalf("%q: %v", l, err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func shortProbes(t *testing.T, every, total time.Duration) {
+	t.Helper()
+	oe, of := probeEvery, probeFor
+	probeEvery, probeFor = every, total
+	t.Cleanup(func() { probeEvery, probeFor = oe, of })
+}
+
+func tracedServer(t *testing.T, p *glamour.Program) (*net.UDPAddr, *syncBuffer) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuffer{}
+	ln, err := Serve(p, (&ArrivalLog{w: buf}).Wrap(pc), "blocked.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return pc.LocalAddr().(*net.UDPAddr), buf
+}
+
+// A traced run names every datagram it sent by the digest the server's
+// arrival log names it by; probes are numbered in the trace, logged at the
+// server and kept from QUIC, so the transfer still completes.
+func TestTraceMatchesArrivals(t *testing.T) {
+	shortProbes(t, 20*time.Millisecond, 300*time.Millisecond)
+	p := compile(t, `{"shaping":1}`)
+	srv, buf := tracedServer(t, p)
+	r := DialTraced(p, srv, "blocked.example", MinBytes, 10*time.Second,
+		Late{After: 400 * time.Millisecond, Timeout: 2 * time.Second}, Trace{On: true, Probe: true})
+	if r.Stage != StageDone {
+		t.Fatalf("%+v", r)
+	}
+	if int64(len(r.Trace)) != r.Attempted || r.Trace[0].TMS != 0 {
+		t.Fatalf("%d traced of %d attempted, first at %v", len(r.Trace), r.Attempted, r.Trace[0].TMS)
+	}
+	// The server logs a datagram when its read loop reads it, in its own
+	// goroutine, so the last probes can still be unread when the client
+	// returns: wait, bounded, until every datagram sent has been logged.
+	arrived := map[string]Arrival{}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		for _, a := range buf.arrivals(t) {
+			arrived[a.ID] = a
+		}
+		missing := false
+		for _, s := range r.Trace {
+			if _, ok := arrived[s.ID]; s.OK && !ok {
+				missing = true
+				break
+			}
+		}
+		if !missing || time.Now().After(deadline) {
+			break
+		}
+	}
+	probes := 0
+	for i, s := range r.Trace {
+		if s.N != i || (i > 0 && s.TMS < r.Trace[i-1].TMS) {
+			t.Fatalf("entry %d out of order: %+v", i, s)
+		}
+		a, ok := arrived[s.ID]
+		if s.OK && !ok {
+			t.Fatalf("datagram %d (%s) never arrived", i, s.ID)
+		}
+		if s.Probe {
+			probes++
+			if !a.Probe || s.Len != len(probeMagic)+12 {
+				t.Fatalf("probe %d: %+v / %+v", i, s, a)
+			}
+		}
+	}
+	if probes < 5 || probes > 20 {
+		t.Fatalf("%d probes in 300 ms at one per 20 ms", probes)
+	}
+
+	// Untraced runs carry no trace and send no probes.
+	if r := Dial(p, srv, "blocked.example", MinBytes, 10*time.Second, Late{}); r.Stage != StageDone || r.Trace != nil {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// Behind a path that starts dropping everything, the probes keep going
+// after the handshake stalls, so the trace ends in datagrams that never
+// arrived, starting near when the drop began.
+func TestProbesShowWhenADropBegins(t *testing.T) {
+	shortProbes(t, 25*time.Millisecond, 1500*time.Millisecond)
+	p := compile(t, `{"shaping":1}`)
+	srv, buf := tracedServer(t, p)
+	stop := make(chan struct{})
+	proxy := dropAfter(t, srv, stop)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		close(stop)
+	}()
+	r := DialTraced(p, proxy, "blocked.example", MinBytes, 3*time.Second,
+		Late{After: 600 * time.Millisecond, Timeout: 500 * time.Millisecond}, Trace{Probe: true})
+	if r.Stage == StageDone {
+		t.Fatalf("passed a path that drops everything: %+v", r)
+	}
+	arrived := map[string]bool{}
+	for _, a := range buf.arrivals(t) {
+		arrived[a.ID] = true
+	}
+	onset := -1
+	for i := len(r.Trace) - 1; i >= 0 && !arrived[r.Trace[i].ID]; i-- {
+		onset = i
+	}
+	if onset <= 0 {
+		t.Fatalf("no lost suffix after a delivered prefix (onset %d of %d)", onset, len(r.Trace))
+	}
+	if at := r.Trace[onset].TMS; at < 200 || at > 600 {
+		t.Fatalf("loss begins at %v ms, want about 300", at)
+	}
+	if n := len(r.Trace) - onset; n < 10 {
+		t.Fatalf("only %d datagrams after the drop began", n)
+	}
+}
+
+// The command's flags: --probe on the client traces each run, and
+// --arrivals on the server appends to the file.
+func TestTraceFlags(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec.json")
+	log := filepath.Join(dir, "arrivals.jsonl")
+	os.WriteFile(spec, []byte(`{"shaping":1}`), 0o600)
+	srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--arrivals", log)
+	srv.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	out, _ := srv.StdoutPipe()
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Process.Kill()
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	addr, ok := strings.CutPrefix(strings.TrimSpace(line), "ready ")
+	if !ok {
+		t.Fatalf("ready line %q", line)
+	}
+	cl := exec.Command(os.Args[0], "client", "--spec", spec, "--server", addr, "--probe")
+	cl.Env = append(os.Environ(), "GLAMOUR_LOOP_CHILD=1")
+	got, err := cl.Output()
+	if err != nil {
+		t.Fatalf("%v: %s", err, got)
+	}
+	var r Result
+	if err := json.Unmarshal(got, &r); err != nil || r.Stage != StageDone || len(r.Trace) == 0 {
+		t.Fatalf("%v %+v", err, r)
+	}
+	b, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(b), `"arrival":"`+r.Trace[0].ID+`"`) {
+		t.Fatalf("the first datagram isn't in the arrival log: %v %s", err, b)
+	}
+}
+
+type failingWriter struct{ short bool }
+
+func (w failingWriter) Write(b []byte) (int, error) {
+	if w.short {
+		return len(b) - 1, nil
+	}
+	return 0, errors.New("no space left on device")
+}
+
+// A failed or short arrival-log write is kept and reported once, so the
+// coordinator voids the batch rather than read the loss as the censor's.
+func TestArrivalLogReportsWriteFailures(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		report := &syncBuffer{}
+		l := &ArrivalLog{w: failingWriter{short: short}, report: report}
+		from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
+		l.record([]byte("one"), from, 1)
+		l.record([]byte("two"), from, 1)
+		if l.Err() == nil {
+			t.Fatalf("short=%v: no error kept", short)
+		}
+		if short && !errors.Is(l.Err(), io.ErrShortWrite) {
+			t.Fatalf("short write kept as %v", l.Err())
+		}
+		report.mu.Lock()
+		got := string(report.b)
+		report.mu.Unlock()
+		if strings.Count(got, ArrivalsErrorPrefix) != 1 || !strings.HasPrefix(got, ArrivalsErrorPrefix) {
+			t.Fatalf("short=%v: reported %q", short, got)
+		}
+	}
+	ok := &ArrivalLog{w: &syncBuffer{}, report: &syncBuffer{}}
+	ok.record([]byte("x"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, 1)
+	if ok.Err() != nil {
+		t.Fatal(ok.Err())
 	}
 }
