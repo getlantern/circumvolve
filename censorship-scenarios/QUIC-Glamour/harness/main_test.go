@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -820,5 +821,43 @@ func TestTraceFlags(t *testing.T) {
 	b, err := os.ReadFile(log)
 	if err != nil || !strings.Contains(string(b), `"arrival":"`+r.Trace[0].ID+`"`) {
 		t.Fatalf("the first datagram isn't in the arrival log: %v %s", err, b)
+	}
+}
+
+type failingWriter struct{ short bool }
+
+func (w failingWriter) Write(b []byte) (int, error) {
+	if w.short {
+		return len(b) - 1, nil
+	}
+	return 0, errors.New("no space left on device")
+}
+
+// A failed or short arrival-log write is kept and reported once, so the
+// coordinator voids the batch rather than read the loss as the censor's.
+func TestArrivalLogReportsWriteFailures(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		report := &syncBuffer{}
+		l := &ArrivalLog{w: failingWriter{short: short}, report: report}
+		from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
+		l.record([]byte("one"), from, 1)
+		l.record([]byte("two"), from, 1)
+		if l.Err() == nil {
+			t.Fatalf("short=%v: no error kept", short)
+		}
+		if short && !errors.Is(l.Err(), io.ErrShortWrite) {
+			t.Fatalf("short write kept as %v", l.Err())
+		}
+		report.mu.Lock()
+		got := string(report.b)
+		report.mu.Unlock()
+		if strings.Count(got, ArrivalsErrorPrefix) != 1 || !strings.HasPrefix(got, ArrivalsErrorPrefix) {
+			t.Fatalf("short=%v: reported %q", short, got)
+		}
+	}
+	ok := &ArrivalLog{w: &syncBuffer{}, report: &syncBuffer{}}
+	ok.record([]byte("x"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, 1)
+	if ok.Err() != nil {
+		t.Fatal(ok.Err())
 	}
 }

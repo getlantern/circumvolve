@@ -1413,8 +1413,8 @@ def test_an_instance_is_let_go_before_its_auto_release(tmp_path):
     t = make(tmp_path, approval=(1000, 3.0))
     t.c.evaluate(CANDIDATE, "h")
     now = t.clock()
-    t.c.held["cn-primary"].auto_release = now + 30
-    t.c.held["cn-confirm"].auto_release = now + 3600
+    t.c.held["cn-primary"].expires = now + 30  # the monotonic expiry (the fake clocks are one)
+    t.c.held["cn-confirm"].expires = now + 3600
     for h in t.c.held.values():
         h.last_used = t.clock()
     t.c.tick()
@@ -2979,6 +2979,8 @@ def test_a_search_that_ignores_sigterm_is_killed_with_its_group():
     killed = []
 
     def killpg(pid, sig):
+        if sig == 0:
+            raise ProcessLookupError  # the group has emptied
         killed.append((pid, sig))
         s.killed = True
 
@@ -4274,3 +4276,124 @@ def test_a_fatal_state_stops_the_run_at_once(tmp_path, monkeypatch):  # 49889487
         assert t.c.evaluate(CANDIDATE, "h").get("limit_reached") and t.ecs.n == 0
     finally:
         srv.server_close()
+
+
+@pytest.mark.parametrize("parent", ["exits at once", "exits on SIGTERM"])
+def test_stopping_the_search_kills_its_workers_after_the_parent_exits(tmp_path, parent):  # 4993216010
+    import subprocess
+    import time
+
+    # A pool worker that ignores SIGTERM, left behind by a parent that has
+    # already exited, or exits on the signal.
+    worker = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+    code = ("import subprocess, sys, time\n"
+            f"w = subprocess.Popen([sys.executable, '-c', {worker!r}])\n"
+            "print(w.pid, flush=True)\n"
+            + ("" if parent == "exits at once" else "time.sleep(120)\n"))
+    search = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                              start_new_session=True)
+    wpid = int(search.stdout.readline())
+    try:
+        if parent == "exits at once":
+            search.wait(10)
+        run_search.stop_search(search, wait_s=10)
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            try:
+                os.kill(wpid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(wpid, 0)
+    finally:
+        try:
+            os.kill(wpid, 9)
+        except ProcessLookupError:
+            pass
+
+
+def test_an_approval_is_published_whole_or_not_at_all(tmp_path):  # 4993215911
+    run_dir = str(tmp_path)
+    co.approve(run_dir, 10, 1.0, "op")
+    path = co.approvals_path(run_dir)
+    before, ino = open(path).read(), os.stat(path).st_ino
+    # A crash mid-write: the published file is the old one, whole.
+    with mock.patch.object(co.os, "fsync", side_effect=OSError("crash")), pytest.raises(OSError):
+        co.approve(run_dir, 20, 2.0, "op")
+    assert open(path).read() == before and co.current_approval(run_dir)["runs"] == 10
+    assert [n for n in os.listdir(os.path.dirname(path)) if n.endswith(".tmp")] == []
+    # A reader never sees a file being written: it is replaced, not extended.
+    seen = []
+    real_replace = os.replace
+
+    def replace(src, dst):
+        seen.append(co.current_approval(run_dir)["runs"])  # the old file, whole, until the rename
+        real_replace(src, dst)
+
+    with mock.patch.object(co.os, "replace", side_effect=replace):
+        co.approve(run_dir, 30, 3.0, "op")
+    assert seen == [10] and os.stat(path).st_ino != ino
+    assert [a["runs"] for a in map(json.loads, open(path))] == [10, 30]
+
+
+def test_an_unbounded_entry_isnt_refunded_on_notfound(tmp_path):  # 4993215936
+    def gone_past_its_release(unbounded):
+        t = make(tmp_path / str(unbounded), settings=ls(void_retries=0))
+        t.c.evaluate(CANDIDATE, "h")
+        h = t.c.held["cn-primary"]
+        key, iid = h.key, h.lease.instance_id
+        with t.c._lock:
+            t.c._detach("cn-primary")
+        t.ecs.instances.pop(iid)  # DeleteInstances will say NotFound
+        e = t.c.budget.state["instances"][key]
+        if unbounded:
+            t.c.budget.set(key, unbounded=True)
+        t.clock.t = e["auto_release"] + 60  # past the requested release by both clocks
+        return t.c._resolve(key), t.c.budget.state["instances"][key]
+
+    ok, e = gone_past_its_release(False)
+    assert ok and e["refunded_s"] is not None  # bounded: NotFound past its release is evidence
+    ok, e = gone_past_its_release(True)
+    assert not ok and e["refunded_s"] is None and e["not_found"]  # unbounded: it keeps its window
+
+
+def test_a_provider_clock_ahead_doesnt_extend_a_holders_reuse(tmp_path):  # 4993215958
+    t = make(tmp_path, settings=ls(idle_release_s=10 ** 6))
+    skew = t.c.cfg.batch_s(t.c.onsets.largest("cn-primary") + t.c.cfg.ls.late_margin_s) + 600
+    t.ecs.skew = skew  # the provider's clock runs ahead of ours
+    t.c.evaluate(CANDIDATE, "h")
+    h = t.c.held["cn-primary"]
+    e = t.c.budget.state["instances"][h.key]
+    # Released by the provider when its clock reaches auto_release: on ours,
+    # skew earlier. That is the expiry kept, and persisted.
+    assert h.expires <= h.auto_release - skew + 1
+    assert e["local_expiry"] <= h.auto_release - skew + 1 and e["clock_offset"] == pytest.approx(skew, abs=1)
+    n = t.ecs.n
+    # Short of auto_release by our clock, past the provider's release: a new
+    # instance, not the released one.
+    t.clock.t = h.auto_release - skew + 10
+    t.c.evaluate(CANDIDATE, "h2")
+    assert t.ecs.n > n and t.c.held["cn-primary"] is not h
+    # And tick lets an idle holder go by the same expiry.
+    h2 = t.c.held["cn-primary"]
+    h2.busy = 0
+    t.clock.t = h2.expires - co.AUTO_RELEASE_MARGIN_S + 1
+    assert h2.auto_release - t.clock() > co.AUTO_RELEASE_MARGIN_S  # by auto_release it would stay
+    t.c.tick()
+    assert "cn-primary" not in t.c.held
+
+
+def test_a_failed_arrival_log_voids_the_batch(tmp_path):  # 4993215982
+    t = make(tmp_path, settings=ls(void_retries=0))
+    real = t.server.spawn
+
+    def full_disk(argv, out):
+        h = real(argv, out)
+        t.server.files[out] += b"arrivals-error write /tmp/qg/a.arrivals: no space left on device\n"
+        return h
+
+    t.server.spawn = full_disk
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "void" in out and "couldn't log arrivals" in out["void"] and "success_rate" not in out
+    assert "no space left" in out["void"]

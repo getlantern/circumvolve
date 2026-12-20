@@ -246,7 +246,7 @@ func main() {
 			if err != nil {
 				fail(err)
 			}
-			log = &ArrivalLog{w: f}
+			log = &ArrivalLog{w: f, report: os.Stdout}
 		}
 		var bound []string
 		for _, a := range addrs {
@@ -732,10 +732,25 @@ func (c *counter) probe(stop <-chan struct{}) {
 }
 
 // ArrivalLog records every datagram a server receives, one JSON line each,
-// for the coordinator's onset measurement (§19.4).
+// for the coordinator's onset measurement (§19.4). A lost line would read
+// as a lost datagram, so the first failed or short write is kept (Err) and
+// reported on report as an ArrivalsErrorPrefix line, which voids the batch.
 type ArrivalLog struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu     sync.Mutex
+	w      io.Writer
+	report io.Writer
+	err    error
+}
+
+// ArrivalsErrorPrefix starts the line a server prints when its arrival log
+// fails (coordinator.ARRIVALS_ERROR).
+const ArrivalsErrorPrefix = "arrivals-error "
+
+// Err is the log's first write failure, or nil.
+func (l *ArrivalLog) Err() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.err
 }
 
 // Arrival is one line of the log.
@@ -751,9 +766,19 @@ type Arrival struct {
 func (l *ArrivalLog) record(b []byte, from net.Addr, port int) {
 	line, _ := json.Marshal(Arrival{ID: datagramID(b), Len: len(b), Port: port, From: from.String(),
 		Probe: isProbe(b), TMS: time.Now().UnixMilli()})
+	line = append(line, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.w.Write(append(line, '\n'))
+	n, err := l.w.Write(line)
+	if err == nil && n < len(line) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && l.err == nil {
+		l.err = err
+		if l.report != nil {
+			fmt.Fprintf(l.report, "%s%v\n", ArrivalsErrorPrefix, err)
+		}
+	}
 }
 
 // Wrap logs every datagram read from pc, and keeps the probes from the

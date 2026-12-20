@@ -115,6 +115,9 @@ STOP_POLL_S = 0.5
 STOP_CHECK_MIN_S = 2.0
 # A test-server glamour-loop's lifetime beyond its batch's runs.
 SERVER_SLACK_S = 120
+# The line a test-server glamour-loop prints when its arrival log fails
+# (harness ArrivalsErrorPrefix).
+ARRIVALS_ERROR = "arrivals-error "
 # Starting the server and copying files, per spec of a batch.
 SPEC_OVERHEAD_S = 30.0
 
@@ -290,13 +293,37 @@ def approve(run_dir: str, runs: int, vps_hours: float, approver: str, note: str 
            "note": note}
     path = approvals_path(run_dir)
     with _flock(path):
-        current_approval(run_dir)  # refuses to append to a file that doesn't parse
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, sort_keys=True) + "\n")
+        current_approval(run_dir)  # refuses to extend a file that doesn't parse
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        if old and not old.endswith("\n"):
+            old += "\n"
+        # The whole file, published at once: a reader without the lock, or
+        # a crash mid-write, sees the old file or the new one.
+        _write_atomic(path, old + json.dumps(rec, sort_keys=True) + "\n")
+    return rec
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """text to path as live.write_json writes JSON: a temporary file,
+    fsynced, renamed over path, and the directory fsynced."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        live.fsync_dir(os.path.dirname(path))
-    return rec
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    live.fsync_dir(d)
 
 
 class StateCorrupt(Exception):
@@ -339,7 +366,8 @@ def negative_charges(state: dict) -> List[str]:
 
 
 # An entry's times: start always, the others when set.
-ENTRY_TIMES = ("start", "window_start", "requested_auto", "auto_release", "provider_created")
+ENTRY_TIMES = ("start", "window_start", "requested_auto", "auto_release", "provider_created", "local_expiry",
+               "clock_offset")
 
 
 def ledger_problems(state: dict) -> List[str]:
@@ -770,7 +798,11 @@ class _Held:
     started: float  # monotonic
     last_used: float  # monotonic
     key: str = ""  # its ledger entry, for a provisioned instance
-    auto_release: float = float("inf")  # wall clock, the provider's
+    auto_release: float = float("inf")  # wall clock, the provider's: for accounting
+    # When the provider releases it, on our monotonic clock: the provider's
+    # window from the request, counted from our clock before it. Reuse and
+    # release are judged by this, never by auto_release.
+    expires: float = float("inf")
     busy: int = 0
     released: bool = False
     prepared: bool = False
@@ -1184,7 +1216,10 @@ class Coordinator:
         # clocks, where it can no longer run. An empty describe alone never
         # refunds.
         trusted = e.get("delete_accepted")
-        if not trusted and e.get("not_found"):
+        if not trusted and e.get("not_found") and not e.get("unbounded"):
+            # Not for an unbounded entry: the provider never confirmed its
+            # release time, so past it the instance may still run, and a
+            # NotFound is no evidence it is gone.
             # Past the auto-release by the provider's clock, which is the
             # one it releases by; without it, not trusted.
             pnow = v.server_now()
@@ -1239,7 +1274,7 @@ class Coordinator:
                 for name, h in list(self.held.items()):
                     if h.released:
                         continue
-                    if now >= h.auto_release or (h.busy == 0 and now >= h.auto_release - AUTO_RELEASE_MARGIN_S):
+                    if mono >= h.expires or (h.busy == 0 and mono >= h.expires - AUTO_RELEASE_MARGIN_S):
                         detached.append(self._detach(name))
                     elif h.busy == 0 and mono - h.last_used >= self.cfg.ls.idle_release_s:
                         detached.append(self._detach(name))
@@ -1379,7 +1414,7 @@ class Coordinator:
         with self._lock:
             h = self.held.get(v.name)
             if h is not None and not h.released:
-                if h.auto_release - self.clock() >= self.cfg.batch_s(self.onsets.largest(v.name)) + AUTO_RELEASE_MARGIN_S:
+                if h.expires - self.mono() >= self.cfg.batch_s(self.onsets.largest(v.name)) + AUTO_RELEASE_MARGIN_S:
                     h.busy += 1
                     return h
                 stale = self._detach(v.name)
@@ -1390,7 +1425,10 @@ class Coordinator:
             past = self.teardown_at is not None and self.clock() >= self.teardown_at
             detached = self._stop("the run's teardown deadline passed") if past else []
         self._finish(detached)
-        # Read before taking the lock: both are API calls.
+        # Read before taking the lock: both are API calls. Our clocks first:
+        # the window the provider counts from provider_now runs out, on our
+        # clock, no later than from here.
+        mono0, wall0 = self.mono(), self.clock()
         provider_now = v.server_now() if v.provisioned else None
         account = v.account() if v.provisioned else None
         if v.provisioned and account is None:
@@ -1447,12 +1485,16 @@ class Coordinator:
         # tick or shutdown sees it as neither.
         now = self.mono()
         with self._lock:
-            h = _Held(lease, now, now, key=key, auto_release=release_by or float("inf"), busy=1)
+            expires = mono0 + (release_by - provider_now) if release_by else float("inf")
+            h = _Held(lease, now, now, key=key, auto_release=release_by or float("inf"), busy=1, expires=expires)
             self.held[v.name] = h
             self._not_inflight(key)
             stopped = self.stopped
         if key:
-            self.budget.set(key, host_key_source=lease.host_key_source, seen=True)
+            # The local expiry, kept across a restart as our wall clock with
+            # the offset it was measured at.
+            self.budget.set(key, host_key_source=lease.host_key_source, seen=True,
+                            local_expiry=wall0 + (release_by - provider_now), clock_offset=provider_now - wall0)
         if stopped:
             # Stopped while it was being provisioned.
             self._release(v.name)
@@ -1731,8 +1773,15 @@ class Coordinator:
             finally:
                 stopped = self._stop_server(handle)
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
+            log_errors = [l for l in self.server.read(out_path).decode("utf-8", "replace").splitlines()
+                          if l.startswith(ARRIVALS_ERROR)]
         finally:
             self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
+        if log_errors:
+            # A line the log lost would read as a datagram the censor
+            # dropped, and the onset as earlier than it is: void, not scored.
+            raise vp.RemoteError(f"{label}: the test server couldn't log arrivals "
+                                 f"({log_errors[0][len(ARRIVALS_ERROR):].strip()[:200]})")
         runs = parse_runs(r.stdout)
         if r.code not in (0, 1) or len(runs) != k:
             raise vp.RemoteError(f"{label}: the client exited {r.code} after {len(runs)} of {k} runs: "

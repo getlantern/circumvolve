@@ -77,29 +77,50 @@ SEARCH_STOP_S = 60
 COORDINATOR_STOP_S = 900
 
 
-def stop_search(search, wait_s: float = SEARCH_STOP_S, killpg=None) -> None:
-    """SIGTERM, then after wait_s SIGKILL to the search and its process
-    group: OpenEvolve waits for its pool on SIGTERM, and a hung worker would
-    hold it forever."""
+def stop_search(search, wait_s: float = SEARCH_STOP_S, killpg=None, sleep=None) -> None:
+    """SIGTERM to the search, then SIGKILL to whatever is left of its
+    process group, and a wait for it to empty: OpenEvolve waits for its pool
+    on SIGTERM, a hung worker would hold it forever, and a parent that
+    crashed or exited on the signal leaves its workers evaluating."""
     import signal
+    import time
 
     killpg = killpg or os.killpg
-    if search.poll() is not None:
-        return
-    search.terminate()
+    sleep = sleep or time.sleep
+    if search.poll() is None:
+        search.terminate()
+        try:
+            search.wait(timeout=wait_s)
+        except subprocess.TimeoutExpired:
+            pass
+    # Always, whether the parent exited before, on SIGTERM or not at all: its
+    # group (the search's own session) may still hold pool workers.
+    pgid = getattr(search, "pid", None)
     try:
-        search.wait(timeout=wait_s)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        killpg(search.pid, signal.SIGKILL)
-    except (OSError, AttributeError):
-        search.kill()
+        killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return  # nothing left in the group
+    except (OSError, TypeError):
+        if search.poll() is None:
+            search.kill()
     try:
         search.wait(timeout=wait_s)
     except subprocess.TimeoutExpired:
         print("the search didn't exit after SIGKILL; going on with the coordinator's shutdown", file=sys.stderr)
+        return
+    until = time.monotonic() + wait_s
+    while True:
+        try:
+            killpg(pgid, 0)
+        except ProcessLookupError:
+            return  # every member has exited
+        except (OSError, TypeError):
+            return
+        if time.monotonic() >= until:
+            print(f"the search's process group {pgid} still has members after SIGKILL; going on with the "
+                  "coordinator's shutdown", file=sys.stderr)
+            return
+        sleep(0.1)
 
 
 def with_coordinator(out: str, start_search, popen=subprocess.Popen, call=subprocess.call, wait_s: float = 30.0,
