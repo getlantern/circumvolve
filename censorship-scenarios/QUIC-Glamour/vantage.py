@@ -77,12 +77,12 @@ class RemoteHost(ABC):
         be run, doesn't finish, or its exit code never arrives."""
 
     @abstractmethod
-    def put(self, path: str, data: bytes, mode: int = 0o600) -> None:
+    def put(self, path: str, data: bytes, mode: int = 0o600, timeout: Optional[float] = None) -> None:
         """Writes data to path, creating its directory, for this user
-        alone."""
+        alone, within timeout (put_timeout by default)."""
 
     @abstractmethod
-    def read(self, path: str) -> bytes:
+    def read(self, path: str, timeout: float = 60.0) -> bytes:
         """The file's bytes, or b"" when it doesn't exist."""
 
     @abstractmethod
@@ -247,15 +247,15 @@ class SSHHost(RemoteHost):
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         return self._exec(shlex.join(argv), timeout)
 
-    def put(self, path: str, data: bytes, mode: int = 0o600) -> None:
+    def put(self, path: str, data: bytes, mode: int = 0o600, timeout: Optional[float] = None) -> None:
         d = posixpath.dirname(path)
         cmd = f"umask 077; mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
-        r = self._exec(cmd, put_timeout(len(data)), stdin=data)
+        r = self._exec(cmd, put_timeout(len(data)) if timeout is None else timeout, stdin=data)
         if r.code != 0:
             raise RemoteError(f"writing {path} on {self.address}: {r.stderr.strip()[-300:]}")
 
-    def read(self, path: str) -> bytes:
-        r = self._exec(f"cat {shlex.quote(path)} 2>/dev/null || true", 60)
+    def read(self, path: str, timeout: float = 60.0) -> bytes:
+        r = self._exec(f"cat {shlex.quote(path)} 2>/dev/null || true", timeout)
         return r.stdout.encode("utf-8")
 
     def spawn(self, argv: List[str], stdout_path: str) -> str:

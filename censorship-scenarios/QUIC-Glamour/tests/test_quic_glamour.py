@@ -2851,6 +2851,28 @@ def test_a_harness_fault_is_void_not_a_refusal(tmp_path, refused, why):
     assert r.artifacts["stage"] == "void" and why in r.artifacts["error"] and r.metrics[evaluator.VOID]
 
 
+@pytest.mark.parametrize("broken, why", [
+    (compile_refusal(), "refuses even the empty spec"), (loop_run(1, "handshake"), "fails even the empty spec"),
+])
+def test_a_harness_that_breaks_mid_run_is_void_whatever_the_baseline(tmp_path, broken, why):
+    # The baseline was measured while it worked. A refusal later is checked
+    # against the harness as it is now.
+    s = eval_settings(tmp_path)
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+        assert evaluator.evaluate(candidate(tmp_path), s).artifacts["stage"] == "ladder"
+    assert os.path.exists(tmp_path / "run" / "snapshot" / "baseline.json")
+    path = candidate(tmp_path, rules=RULES + RULES)
+    fake = EvalFake(lambda spec: compile_refusal() if spec.get("rules") else broken)
+    with mock.patch("subprocess.run", fake):
+        r = evaluator.evaluate(path, s)
+        assert r.metrics.get(evaluator.VOID) and why in r.artifacts["error"], r.artifacts
+        with pytest.raises(evaluator.InfraError, match=why):
+            evaluator.why_not_run(s, "x", json.dumps({"shaping": 1, "rules": RULES}).encode())
+    # With the harness working, it is the spec's own, and the baseline stays.
+    with mock.patch("subprocess.run", EvalFake(lambda spec: compile_refusal() if spec.get("rules") else None)):
+        assert evaluator.evaluate(path, s).artifacts["stage"] == "refused"
+
+
 @pytest.mark.parametrize("code, why", [(3, "couldn't write its output"), (2, "bad arguments")])
 def test_loopback_exit_codes_are_infrastructure(tmp_path, code, why):
     def run(argv, **kw):

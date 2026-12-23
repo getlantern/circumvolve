@@ -208,7 +208,7 @@ def live_s(s: Settings) -> float:
     same vantage point."""
     ls = live.live_settings(s.live)
     per_run = ls.run_timeout_s + LIVE_ONSET_PLAN_S + ls.late_margin_s + ls.late_timeout_s + coordinator.PROBE_S + 5
-    batch = 3 * (coordinator.SPEC_OVERHEAD_S + ls.runs * per_run)
+    batch = 3 * (coordinator.STARTUP_S + coordinator.SPEC_OVERHEAD_S + ls.runs * per_run)
     # The harness is uploaded to each fresh vantage point, and once to the
     # test server.
     deploy = coordinator.deploy_s(harnesses.get(s.harness).max_remote_bytes)
@@ -409,19 +409,21 @@ def why_not_run(s: Settings, binary: str, data: bytes, must_pass: bool = False) 
         if must_pass and not passed([run]):
             return f"its transfer fails with no censor ({_summary([run])})"
     except SpecRefused as e:
-        _check_harness(lambda: _with_spec(EMPTY_SPEC, lambda p: loopback_run(s, binary, p)))
+        _check_harness(s, binary)
         return str(e)
     return None
 
 
-def _check_harness(run_empty):
-    """run_empty(), a run of the empty spec. A refusal of any other spec is
-    that spec's own only when the harness runs this one: a harness that
-    refuses it is broken."""
+def _check_harness(s: Settings, binary: str, deadline: Optional[float] = None) -> None:
+    """Runs the empty spec now, and raises InfraError unless it passes. A
+    refusal of any other spec is that spec's own only when the harness runs
+    this one: one that worked earlier in the run may have broken since."""
     try:
-        return run_empty()
+        run = _with_spec(EMPTY_SPEC, lambda p: loopback_run(s, binary, p, deadline))
     except SpecRefused as e:
         raise InfraError(f"the harness refuses even the empty spec: {e}") from e
+    if not passed([run]):
+        raise InfraError(f"the harness fails even the empty spec: {_summary([run])}")
 
 
 def passed(runs: list) -> bool:
@@ -447,7 +449,10 @@ def baseline_wire(snap: snapshot.Snapshot, deadline: Optional[float] = None) -> 
     under its lock, and stored in its snapshot."""
 
     def measure():
-        runs = _check_harness(lambda: _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline)))
+        try:
+            runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline))
+        except SpecRefused as e:
+            raise InfraError(f"the harness refuses even the empty spec: {e}") from e
         if not passed(runs):
             raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
         return {"wire_bytes": median_wire(runs), "runs": runs}
@@ -624,7 +629,7 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
     try:
         runs = loopback(snap, path, deadline)
     except SpecRefused as e:
-        _check_harness(lambda: baseline_wire(snap, deadline))
+        _check_harness(s, snap.harness, deadline)
         return _zero("refused", f"{h.name}, this run's harness, can't run this spec: {e}", fam, harness=h.name, **info)
     if not passed(runs):
         return _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam,

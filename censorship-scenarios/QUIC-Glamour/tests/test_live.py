@@ -87,6 +87,7 @@ class FakeHost(vp.RemoteHost):
         self.home, self.uid = "/home/qg", "1000"
         # What stat says of each directory: type, owner and mode.
         self.stats = {self.home: ["directory", self.uid, "755"]}
+        self.real = None  # the home with its symlinks resolved, when it has any
 
     def run(self, argv, timeout):
         if not self.alive:
@@ -99,13 +100,14 @@ class FakeHost(vp.RemoteHost):
         if argv[:2] == ["sh", "-c"]:
             script, paths = argv[2], argv[4:]
             if script == co.HOME_CMD:
-                return vp.CommandResult(0, f"{self.home}\n{self.uid}\n", "")
+                return vp.CommandResult(0, f"{self.home}\n{self.uid}\n{self.real or self.home}\n", "")
             if script == co.DIRS_CMD:
                 for p in paths:
                     self.stats.setdefault(p, ["directory", self.uid, "700"])
             else:
                 assert script == co.HOME_STAT_CMD
-            return vp.CommandResult(0, "".join("|".join(self.stats[p]) + "\n" for p in paths), "")
+            above = ["directory", "0", "755"]  # what an admin made
+            return vp.CommandResult(0, "".join("|".join(self.stats.get(p, above)) + "\n" for p in paths), "")
         if argv[0] == "sha256sum":
             if argv[1] not in self.files:
                 return vp.CommandResult(1, "", "No such file or directory")
@@ -178,14 +180,14 @@ class FakeHost(vp.RemoteHost):
         code = 0 if all(r["stage"] == "done" for r in out) else 1
         return vp.CommandResult(code, "\n".join(json.dumps(r) for r in out) + "\n", "")
 
-    def put(self, path, data, mode=0o600):
+    def put(self, path, data, mode=0o600, **kw):
         if not self.alive:
             raise vp.RemoteError(f"{self.address} is gone")
         self.ever.append((path, data))
         self.modes[path] = mode
         self.files[path] = data
 
-    def read(self, path):
+    def read(self, path, timeout=60.0):
         return self.files.get(path, b"")
 
     def spawn(self, argv, stdout_path):
@@ -3088,7 +3090,7 @@ def test_a_truncated_upload_is_never_run(tmp_path):
     t = make(tmp_path, country="ru", settings=ls(void_retries=0))
     host = t.c.primary.host
     real = host.put
-    host.put = lambda path, data, mode=0o600: real(path, data[:1] if path.startswith(binary_of(t.c)) else data, mode)
+    host.put = lambda path, data, mode=0o600, **kw: real(path, data[:1] if path.startswith(binary_of(t.c)) else data, mode)
     out = t.c.evaluate(CANDIDATE, "h")
     assert "SHA-256" in out["void"] and t.world.clients == []
     assert not [p for p in host.files if p.startswith(binary_of(t.c))], "the partial upload is removed"
@@ -3267,6 +3269,131 @@ def test_a_home_that_isnt_an_absolute_path_is_refused(tmp_path, home):
     assert "isn't an absolute path" in out["void"] and t.c.primary.host.ever == [] and t.world.clients == []
 
 
+@pytest.mark.parametrize("stat, why", [
+    (["directory", "0", "777"], "writable by its group or others"),
+    (["directory", "0", "775"], "writable by its group or others"),
+    (["directory", "1001", "755"], "belongs to uid 1001"),
+    (["directory", "1001", "1777"], "belongs to uid 1001"),
+    (["directory", "0", "1777"], None),  # sticky, as /tmp: what is ours stays
+    (["directory", "1000", "700"], None),
+])
+@pytest.mark.parametrize("home, real, parent", [
+    ("/data/u/qg", None, "/data/u"), ("/data/u/qg", None, "/data"), ("/data/u/qg", None, "/"),
+    # A symlinked home: the way to the link, and the way to what it names.
+    ("/home/qg", "/data/u/qg", "/home"), ("/home/qg", "/data/u/qg", "/data"), ("/home/qg", "/data/u/qg", "/data/u"),
+])
+def test_a_home_another_user_could_replace_is_refused(tmp_path, home, real, parent, stat, why):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.server
+    host.home, host.real = home, real
+    host.stats = {real or home: ["directory", "1000", "700"], parent: stat}
+    out = t.c.evaluate(CANDIDATE, "h")
+    if why:
+        assert why in out["void"] and f": {parent} " in out["void"]
+        assert host.ever == [] and t.world.servers == {} and not [p for p in host.stats if ".quic" in p]
+    else:
+        assert out["success_rate"] == 1.0
+        # The resolved home is what is used.
+        assert host.ever and all(p.startswith("/data/u/qg/.quic-glamour/") for p, _ in host.ever)
+
+
+def test_preparing_a_host_takes_the_calls_its_allowance_counts(tmp_path):
+    t = make(tmp_path)
+    calls, real = [], t.server.run
+    t.server.run = lambda argv, timeout: calls.append(timeout) or real(argv, timeout)
+    t.c._dirs(t.server)
+    assert calls == [co.SETUP_S] * co.SETUP_CALLS
+
+
+# A slow startup.
+
+def _slow(host, name, by, clock, when=lambda *a: True):
+    real, seen = getattr(host, name), []
+
+    def slow(*a, **kw):
+        if when(*a):
+            seen.append(kw.get("timeout"))
+            clock.t += by
+        return real(*a, **kw)
+
+    setattr(host, name, slow)
+    return seen
+
+
+def test_a_slow_startup_never_uses_up_the_runs_time(tmp_path):
+    # Every step slow, but within the allowance: the server outlives runs that
+    # take their whole time.
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.c.primary.host
+    small = lambda p, *a: "/runs/" in p  # noqa: E731
+    for h, name in ((t.server, "put"), (host, "put")):
+        _slow(h, name, 10, t.clock, small)
+    _slow(t.server, "read", 10, t.clock, lambda p: p.endswith(".crt"))
+    real_run, real_spawn, up = host.run, t.server.spawn, {}
+
+    def spawn(argv, out):
+        t.clock.t += 5
+        up["s"] = int(argv[1].rstrip("s"))
+        up["ends"] = t.clock() + up["s"]
+        return real_spawn(argv, out)
+
+    def run(argv, timeout):
+        if argv[1:2] == ["client"]:
+            t.world.run_s = timeout
+            r = real_run(argv, timeout)
+            assert t.clock() + 30 <= up["ends"], "the server's lifetime ran out during its runs"
+            assert up["s"] == int(co.STARTUP_S + timeout + co.SPEC_OVERHEAD_S + co.SERVER_SLACK_S)
+            return r
+        return real_run(argv, timeout)
+
+    t.server.spawn, host.run = spawn, run
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+
+
+@pytest.mark.parametrize("step", ["spec", "spawn", "copy", "cert read", "cert copy"])
+def test_a_startup_past_its_allowance_never_runs_the_client(tmp_path, step):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.c.primary.host
+    if step == "spawn":
+        real = t.server.spawn
+        t.server.spawn = lambda argv, out: (real(argv, out), setattr(t.clock, "t", t.clock.t + co.STARTUP_S))[0]
+    else:
+        h, name, end = {"spec": (t.server, "put", ".json"), "copy": (host, "put", ".json"),
+                        "cert read": (t.server, "read", ".crt"), "cert copy": (host, "put", ".crt")}[step]
+        _slow(h, name, co.STARTUP_S, t.clock, lambda p, *a: p.endswith(end))
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "took too long to be ready" in out["void"] and t.world.clients == []
+    assert t.c.budget.state["runs_used"] == 0 and not any(s["live"] for s in t.world.servers.values())
+    assert _records(t) == [{}, {}]
+
+
+def test_no_server_starts_whose_spawn_might_not_fit(tmp_path):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    _slow(t.server, "put", co.STARTUP_S - co.SPAWN_S + 1, t.clock, lambda p, *a: p.endswith(".json"))
+    assert "took too long" in t.c.evaluate(CANDIDATE, "h")["void"] and t.world.servers == {}
+
+
+def test_each_startup_step_gets_what_is_left(tmp_path):
+    t = make(tmp_path, country="ru")
+    host = t.c.primary.host
+    small = lambda p, *a: "/runs/" in p  # noqa: E731
+    first = _slow(t.server, "put", 10, t.clock, small)
+    then = _slow(host, "put", 10, t.clock, small)
+    t.c.evaluate(CANDIDATE, "h")
+    assert first[0] == co.STARTUP_S and then[:2] == [co.STARTUP_S - 10, co.STARTUP_S - 20]
+
+
+def test_every_budget_counts_the_startup(tmp_path):
+    t = make(tmp_path)
+    c, v = t.c.cfg, t.c.primary
+    live_ = evaluator.settings_from_dict(LIVE)
+    with mock.patch.object(co, "STARTUP_S", 0.0):
+        batch, work, stage = c.batch_s(3.0), t.c._work_s(v, None), evaluator.live_s(live_)
+    assert c.batch_s(3.0) - batch == t.c._work_s(v, None) - work == 3 * co.STARTUP_S
+    # Two vantage points, each batch retried, twice over for a queue.
+    assert evaluator.live_s(live_) - stage == 4 * (live.live_settings(live_.live).void_retries + 1) * 3 * co.STARTUP_S
+
+
 @pytest.mark.parametrize("run_id", ["", "..", "a/b", "../x"])
 def test_a_run_id_that_leaves_its_directory_is_refused(run_id):
     with pytest.raises(ValueError, match="names a directory"):
@@ -3309,6 +3436,28 @@ def test_the_directory_checks_on_real_linux(tmp_path, image):
         assert t.c._dirs(Box()) == co.HostDirs(BASE + "/bin", BASE + "/runs/r1")
         assert sh(f"stat -c '%u %a' {BASE} {BASE}/bin {BASE}/runs {BASE}/runs/r1").splitlines() == ["1000 700"] * 4
         t.c._dirs(Box())  # and again, as after a restart
+        # A symlinked home, and one in a sticky directory, are used by their
+        # real path.
+        env = {"home": "/srv/link"}
+
+        class Moved(Box):
+            def run(self, argv, timeout):
+                code, (out, err) = box.exec_run(argv, demux=True, user="1000", environment={"HOME": env["home"]})
+                return vp.CommandResult(code, (out or b"").decode(), (err or b"").decode())
+
+        sh(f"{reset}; rm -rf /srv/link /tmp/qg; mkdir -p /srv /tmp/qg; chown 1000 /tmp/qg; ln -s /home/qg /srv/link")
+        assert t.c._dirs(Moved()).bin == BASE + "/bin"
+        env["home"] = "/tmp/qg"
+        assert t.c._dirs(Moved()).bin == "/tmp/qg/.quic-glamour/bin"
+        sh("mkdir -p /srv/open/qg /srv/ok; chown 1000 /srv/open/qg; chmod 777 /srv/open; ln -s /srv/open/qg /srv/ok/link; "
+           "ln -s /home/qg /srv/open/link")
+        for home in ("/srv/open/qg", "/srv/ok/link", "/srv/open/link"):
+            env["home"] = home
+            with pytest.raises(vp.RemoteError, match="/srv/open is writable"):
+                t.c._dirs(Moved())
+        env["home"] = "/nonexistent/qg"
+        with pytest.raises(vp.RemoteError):
+            t.c._dirs(Moved())
         for setup, why in ((f"ln -s /tmp/evil {BASE}", "symbolic link"),
                            (f"mkdir {BASE}", "belongs to uid 0"),
                            (f"mkdir {BASE}; chown 1000 {BASE}; chmod 777 {BASE}", "writable"),
@@ -3777,7 +3926,7 @@ class LocalHost(vp.RemoteHost):
     def run(self, argv, timeout):
         if argv[:2] == ["sh", "-c"]:
             if argv[2] == co.HOME_CMD:
-                return vp.CommandResult(0, f"{self.home}\n{os.getuid()}\n", "")
+                return vp.CommandResult(0, f"{self.home}\n{os.getuid()}\n{os.path.realpath(self.home)}\n", "")
             out = ""
             for p in argv[4:]:
                 if argv[2] == co.DIRS_CMD and not os.path.exists(p):
@@ -3797,13 +3946,13 @@ class LocalHost(vp.RemoteHost):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
         return vp.CommandResult(p.returncode, p.stdout, p.stderr)
 
-    def put(self, path, data, mode=0o600):
+    def put(self, path, data, mode=0o600, **kw):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
         os.chmod(path, mode)
 
-    def read(self, path):
+    def read(self, path, timeout=60.0):
         if not os.path.exists(path):
             return b""
         with open(path, "rb") as f:
@@ -4510,8 +4659,8 @@ def test_port_holds_count_from_the_spawn(tmp_path):
     real_put, real_spawn, real_hold = t.server.put, t.server.spawn, t.c.ports.hold
     spawned, held = [], []
 
-    def slow_put(path, data, mode=0o600):
-        t.clock.t += 100  # a slow upload before the spawn
+    def slow_put(path, data, mode=0o600, **kw):
+        t.clock.t += 20  # a slow upload before the spawn
         return real_put(path, data, mode)
 
     def spawn(argv, out):
@@ -4638,7 +4787,7 @@ def test_a_lost_spawn_reply_keeps_the_ports_held(tmp_path):  # 4974974276
 def test_a_failed_upload_frees_the_ports(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
     real = t.server.put
-    t.server.put = lambda path, data, mode=0o600: (_ for _ in ()).throw(vp.RemoteError("disk full")) \
+    t.server.put = lambda path, data, mode=0o600, **kw: (_ for _ in ()).throw(vp.RemoteError("disk full")) \
         if path.endswith(".json") else real(path, data, mode)
     t.c.evaluate(CANDIDATE, "h")
     assert not json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
@@ -4688,7 +4837,7 @@ def test_a_stalled_lease_is_not_spawned_on(tmp_path):  # 4975911321
     real_put = t.server.put
     stolen = []
 
-    def stall(path, data, mode=0o600):
+    def stall(path, data, mode=0o600, **kw):
         real_put(path, data, mode)
         if path.endswith(".json") and not stolen:
             t.clock.t += 10_000  # the coordinator stalls past its hold, and another run takes the ports

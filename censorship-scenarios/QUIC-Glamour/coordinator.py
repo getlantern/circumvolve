@@ -132,8 +132,14 @@ SERVER_SLACK_S = 120
 # The line a test-server harness prints when its arrival log fails (its
 # ArrivalsErrorPrefix).
 ARRIVALS_ERROR = "arrivals-error "
-# Starting the server, copying files, its certificate among them, checking
-# it and cleaning up, per spec of a batch: a dozen round trips.
+# The most a spec's startup may take: its upload, its server's start and
+# ready line, and its copy and the certificate's to the vantage point. Small
+# files all; a startup that takes longer fails before the client runs.
+STARTUP_S = 60.0
+# How long a server may take of that to be ready.
+READY_S = 15.0
+# Checking the server, stopping it, reading its logs and cleaning up, after a
+# spec's runs: half a dozen round trips.
 SPEC_OVERHEAD_S = 30.0
 # How long removing a server's directory from a host may take.
 CLEANUP_S = 10.0
@@ -149,14 +155,16 @@ DRAIN_S = 60.0
 # The coordinator's directory on a host, in the SSH user's home: bin/ holds
 # the harnesses, under their hashes, and runs/<run_id>/ the run's files.
 HOST_DIR = ".quic-glamour"
-# The SSH user's home and uid, a line each. The paths under it are absolute:
-# every argument is quoted, so ~ wouldn't expand.
-HOME_CMD = 'printf "%s\\n" "$HOME" && id -u'
+# The SSH user's home, uid and home with every symlink resolved, a line each.
+# The paths under it are absolute: every argument is quoted, so ~ wouldn't
+# expand.
+HOME_CMD = 'printf "%s\\n" "$HOME" && id -u && readlink -f "$HOME"'
 # Makes each directory for this user alone, unless it exists, and reports
 # what is there, never following a symlink: type, owner and mode.
 DIRS_CMD = 'umask 077; for d do mkdir "$d" 2>/dev/null; LC_ALL=C stat -c "%F|%u|%a" "$d" || exit 1; done'
-# The same report on the home itself, which may be a symlink an admin made.
-HOME_STAT_CMD = 'LC_ALL=C stat -L -c "%F|%u|%a" "$1"'
+# The same report on the home and the directories above it, through any
+# symlink.
+HOME_STAT_CMD = 'for d do LC_ALL=C stat -L -c "%F|%u|%a" "$d" || exit 1; done'
 
 
 @dataclass(frozen=True)
@@ -167,10 +175,20 @@ class HostDirs:
     run: str
 
 
-def not_private(report: str, *owners: str, home: bool = False) -> Optional[str]:
+def above(path: str) -> List[str]:
+    """The directories above an absolute path, up to /."""
+    out = []
+    while path != "/":
+        path = posixpath.dirname(path)
+        out.append(path)
+    return out
+
+
+def not_private(report: str, *owners: str, home: bool = False, parent: bool = False) -> Optional[str]:
     """Why a directory, as DIRS_CMD reports it, isn't its owners' (uids)
     alone, 0700, or None. The SSH user's home need only be one no other user
-    can write to."""
+    can write to, and so its parents, where a sticky one will do: no other
+    user can rename in it what isn't theirs."""
     kind, _, rest = report.partition("|")
     owner, _, mode = rest.partition("|")
     if kind != "directory":
@@ -178,9 +196,9 @@ def not_private(report: str, *owners: str, home: bool = False) -> Optional[str]:
     if owner not in owners:
         return f"belongs to uid {owner}, not {owners[0]}"
     bits = int(mode, 8) & 0o777 if re.fullmatch(r"[0-7]+", mode) else 0o777
-    if bits & 0o022:
+    if bits & 0o022 and not (parent and int(mode, 8) & 0o1000):
         return f"is writable by its group or others (mode {mode})"
-    if bits != 0o700 and not home:
+    if bits != 0o700 and not (home or parent):
         return f"isn't private (mode {mode}, not 700)"
     return None
 
@@ -878,7 +896,8 @@ class Config:
         """A batch's three specs: the failing control, whose late exchange
         waits out its probes (Coordinator._batch), then two at late_after."""
         neg = max(late_after, PROBE_S + self.ls.late_margin_s)
-        return (SPEC_OVERHEAD_S + self.k * self.per_run_s(neg)) + 2 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
+        runs_s = self.k * (self.per_run_s(neg) + 2 * self.per_run_s(late_after))
+        return 3 * (STARTUP_S + SPEC_OVERHEAD_S) + runs_s
 
     def deploy_s(self) -> float:
         return deploy_s(len(self.remote_bin))
@@ -1802,9 +1821,9 @@ class Coordinator:
         before anything is written or run there. One that exists but is a
         symlink, another user's or open to others is refused, never
         repaired: whoever can change it could swap the harness between its
-        check and its run, or read the test server's key. So is a home
-        another user, root aside, could replace it in, as sshd's StrictModes
-        has it."""
+        check and its run, or read the test server's key. So is a home that
+        another user, root aside, could write to, or put another in the place
+        of, at any directory on its path."""
         with self._lock:
             got = self._host_dirs.get(host)
         if got is not None:
@@ -1816,19 +1835,25 @@ class Coordinator:
                 raise vp.RemoteError(f"preparing {host.address}: {r.stderr.strip()[-300:] or f'exit {r.code}'}")
             return r.stdout.splitlines()
 
-        def check(paths: List[str], reports: List[str], *owners: str) -> None:
+        def check(paths: List[str], reports: List[str], *owners: str, **kind: bool) -> None:
             for i, path in enumerate(paths):
-                why = not_private(reports[i] if i < len(reports) else "", *owners, home=path == home)
+                why = not_private(reports[i] if i < len(reports) else "", *owners, **kind)
                 if why:
                     raise vp.RemoteError(f"{host.address}: {path} {why}; nothing is written or run there")
 
         lines = sh(HOME_CMD)
-        home, uid = lines if len(lines) == 2 else ("", "")
-        if not home.startswith("/") or not posixpath.normpath(home).strip("/") or not uid.isdigit():
+        home, uid, real = lines if len(lines) == 3 else ("", "", "")
+        if not home.startswith("/") or not real.startswith("/") or not posixpath.normpath(real).strip("/") \
+                or not uid.isdigit():
             raise vp.RemoteError(f"{host.address}: the SSH user's home {home!r} (uid {uid!r}) isn't an absolute "
                                  "path to keep files under")
-        home = posixpath.normpath(home)
-        check([home], sh(HOME_STAT_CMD, home), uid, "0")
+        # Used by its real path from here on, so no symlink on it can be
+        # changed under the run.
+        named, home = posixpath.normpath("/" + home.lstrip("/")), posixpath.normpath(real)
+        parents = list(dict.fromkeys(above(home) + above(named)))
+        reports = sh(HOME_STAT_CMD, home, *parents)
+        check([home], reports[:1], uid, "0", home=True)
+        check(parents, reports[1:], uid, "0", parent=True)
         base = f"{home}/{HOST_DIR}"
         run = f"{base}/runs/{self.cfg.run_id}"
         # Each directory is checked before anything is made in it.
@@ -1930,14 +1955,16 @@ class Coordinator:
                 logger.warning("%s: the directories left there wait for the next pass: %s", e["host"], err)
                 down.add(e["host"])
 
-    def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost, to: str) -> None:
+    def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost, to: str,
+                   left: Callable[[], float]) -> None:
         """Copies the certificate a ready server wrote, from the test server
-        to a path on the vantage point. Its key stays where it is."""
-        cert = self.server.read(cert_path)
+        to a path on the vantage point, each step within what left() gives.
+        Its key stays where it is."""
+        cert = self.server.read(cert_path, timeout=left())
         why = check_cert(cert)
         if why:
             raise vp.RemoteError(f"{label}: the test server's certificate {why}")
-        host.put(to, cert)
+        host.put(to, cert, timeout=left())
 
     @property
     def _servers_path(self) -> str:
@@ -2056,13 +2083,14 @@ class Coordinator:
         k = c.k
         run_s = k * c.per_run_s(late_after) + 30
         # A bounded lifetime is the backstop for a server whose coordinator
-        # dies before killing it. Its ports are held from the lease through
-        # the upload and the start, for that whole lifetime.
-        lifetime = int(run_s + SPEC_OVERHEAD_S + SERVER_SLACK_S)
+        # dies before killing it. It covers the startup, which is bounded, so
+        # a slow one can't use up the runs' time. Its ports are held from the
+        # lease through the upload and the start, for that whole lifetime.
+        lifetime = int(STARTUP_S + run_s + SPEC_OVERHEAD_S + SERVER_SLACK_S)
         owner = uuid.uuid4().hex
         # Held through the spec's upload and the spawn first, each at its
         # longest; once spawned, held for timeout's lifetime from then.
-        ports = self.ports.lease(key, k, hold_s=vp.put_timeout(len(data)) + SPAWN_S + lifetime,
+        ports = self.ports.lease(key, k, hold_s=STARTUP_S + SPAWN_S + lifetime,
                                  until=self.clock() + 2 * c.ls.cooldown(c.country), server=self.server.address,
                                  owner=owner)
         plist = ",".join(str(p) for p in ports)
@@ -2078,9 +2106,18 @@ class Coordinator:
         binary = f"{self._dirs(self.server).bin}/{self.bin_name}"
         copied = kept = False
         stopped = True  # no server, nothing to stop
+        begun = self.mono()
+
+        def left(need_s: float = 0.0) -> float:
+            got = STARTUP_S - (self.mono() - begun)
+            if got <= need_s:
+                raise vp.RemoteError(f"{label}: its files and server took too long to be ready, over "
+                                     f"{STARTUP_S - need_s:.0f}s: the client wasn't run")
+            return got
+
         try:
             self._note_dir(self.server, d)
-            self.server.put(spec_path, data)
+            self.server.put(spec_path, data, timeout=left())
             # Still this lease's ports, held through the spawn and the
             # server's lifetime: a stall may have let them go to another.
             if not self.ports.hold(ports, server=self.server.address, owner=owner,
@@ -2093,6 +2130,7 @@ class Coordinator:
                 # after it.
                 if self.stopped:
                     raise LimitReached(self.stopped)
+            left(SPAWN_S)  # the spawn's own timeout must fit too
             stopped = False
             info = {"host": self.server.address, "binary": binary, "ports": plist, "dir": d, "started": self.clock()}
             handle = self.server.spawn(["timeout", f"{lifetime}s", binary, "server", "--spec", spec_path,
@@ -2107,13 +2145,13 @@ class Coordinator:
                 if not self.ports.hold(ports, server=self.server.address, owner=owner,
                                        until=self.clock() + lifetime):
                     raise vp.RemoteError(f"{label}: the server ports' lease was lost during the spawn")
-                self._wait_ready(out_path)
+                self._wait_ready(out_path, min(READY_S, left()))
                 copied = True
                 if not h.lease.provisioned:  # an instance's go with it
                     self._note_dir(host, vd)
-                host.put(v_spec, data)
+                host.put(v_spec, data, timeout=left())
                 if needs_cert:
-                    self._copy_cert(cert_path, label, host, v_cert)
+                    self._copy_cert(cert_path, label, host, v_cert, left)
                 argv = [f"{self._dirs(host).bin}/{self.bin_name}", "client", "--spec", v_spec,
                         "--server", f"{self.server.address}:{ports[0]}", "--ports", plist, "--sni",
                         c.forbidden_domain, "--bytes", str(c.transfer_bytes),
@@ -2123,6 +2161,7 @@ class Coordinator:
                     argv += ["--cert", v_cert]
                 if probe:
                     argv.append("--probe")
+                left()
                 check(run_s)
                 with self._lock:
                     # A stop, the deadline or a release during the earlier
@@ -2212,10 +2251,10 @@ class Coordinator:
             self._track_server(handle, None)
         return gone
 
-    def _wait_ready(self, out_path: str, timeout_s: float = 15.0) -> None:
+    def _wait_ready(self, out_path: str, timeout_s: float = READY_S) -> None:
         until = self.clock() + timeout_s
         while True:
-            text = self.server.read(out_path).decode("utf-8", "replace")
+            text = self.server.read(out_path, timeout=max(1.0, until - self.clock())).decode("utf-8", "replace")
             if any(l.startswith("ready ") for l in text.splitlines()):
                 return
             if self.clock() >= until:
