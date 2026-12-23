@@ -133,13 +133,10 @@ def last_failure(runs) -> str:
 # glamour-eval's error when a run's connection closed before its late
 # exchange: it refuses to dial a second flow (lantern-box's errOneFlow).
 ONE_FLOW = "a run is one flow"
-# hysteria2 closes a connection that has heard nothing for its idle timeout,
-# counted from its last keepalive sent, at most a keepalive period after it
-# last heard anything.
-HY2_IDLE_S, HY2_KEEPALIVE_S = 30.0, 10.0
-
-
-def idled_out(late_after_s: float) -> bool:
-    """Whether a connection that was cut before a late wait this long must
-    have idled out by the wait's end."""
-    return late_after_s >= HY2_IDLE_S + HY2_KEEPALIVE_S
+# glamour-eval's "closed": why a run's working connection closed, as its
+# client saw it (lantern-box's Closed constants). CUT is what a censor's
+# block looks like while the server lives: silence, a reset from a server
+# that idled out behind a block since lifted, or a middlebox's ICMP reject.
+# ENDED is one end closing it.
+CUT = ("idle", "reset", "unreachable")
+ENDED = ("peer", "local")

@@ -499,7 +499,7 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
         if bad:
             infra.append(f"{name}, {label}: {harness.name} failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
             return False
-        why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu, late_after_s)
+        why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu)
         if why:
             voids.append(f"{name}: {why}")
         return why is None
@@ -519,10 +519,10 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
         return {"void": voids[0]}
     if CANDIDATE not in batch.results:
         return {"void": f"{name}: the batch stopped before the candidate ran"}
-    early = [r for r in batch.results[CANDIDATE]["runs"] if ladder.closed_early(r, late_after_s)]
-    if early:
-        return {"void": f"{name}: a candidate's connection closed, not by a drop ({_summary(early[:1])})"}
-    return ladder.judge(rung, batch.results[CANDIDATE], batch.verdicts, s.ladder_runs, s.path_mtu, uses, late_after_s)
+    unexplained = [r for r in batch.results[CANDIDATE]["runs"] if ladder.closed_unexplained(r)]
+    if unexplained:
+        return {"void": f"{name}: a candidate's connection closed for an unknown cause ({_summary(unexplained[:1])})"}
+    return ladder.judge(rung, batch.results[CANDIDATE], batch.verdicts, s.ladder_runs, s.path_mtu, uses)
 
 
 def run_rung(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports: middlebox.PortPool,

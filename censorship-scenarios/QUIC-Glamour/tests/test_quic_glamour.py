@@ -186,7 +186,7 @@ def test_ladder_positions():
 @pytest.mark.parametrize("rate, passed", [(0.0, False), (1 / 3, False), (0.5, True), (2 / 3, True), (1.0, True)])
 def test_a_rung_is_passed_by_half_its_runs(rate, passed):
     k = 6 if rate == 0.5 else 3
-    got = ladder.judge(ladder.RUNGS["tspu-2026"], og_result(rate, k=k), [], k, 1500, [], 2.0)
+    got = ladder.judge(ladder.RUNGS["tspu-2026"], og_result(rate, k=k), [], k, 1500, [])
     assert got["passed"] is passed and got["success_rate"] == pytest.approx(rate)
 
 
@@ -903,27 +903,34 @@ def test_allowed_control_must_pass(tmp_path):
 
 
 def test_drop_failure():
-    assert ladder.drop_failure(CUT, 2.0)
-    assert ladder.drop_failure({**CUT, "error": "context deadline exceeded"}, 2.0)
-    assert ladder.drop_failure({**CUT, "stage": "transfer"}, 2.0)
-    assert ladder.drop_failure(LATE_CUT, 2.0)
-    assert not ladder.drop_failure({**CUT, "stage": "dial"}, 2.0)
-    assert not ladder.drop_failure({**CUT, "stage": "done"}, 2.0)
-    assert not ladder.drop_failure({**CUT, "wire_bytes_out": 0}, 2.0)
-    assert not ladder.drop_failure({**CUT, "error": "connection refused"}, 2.0)
-    assert not ladder.drop_failure({**CUT, "error": "timeout: port unreachable"}, 2.0)
-    assert not ladder.drop_failure({**CUT, "error": ""}, 2.0)
+    assert ladder.drop_failure(CUT)
+    assert ladder.drop_failure({**CUT, "error": "context deadline exceeded"})
+    assert ladder.drop_failure({**CUT, "stage": "transfer"})
+    assert ladder.drop_failure(LATE_CUT)
+    assert not ladder.drop_failure({**CUT, "stage": "dial"})
+    assert not ladder.drop_failure({**CUT, "stage": "done"})
+    assert not ladder.drop_failure({**CUT, "wire_bytes_out": 0})
+    assert not ladder.drop_failure({**CUT, "error": "connection refused"})
+    assert not ladder.drop_failure({**CUT, "error": "timeout: port unreachable"})
+    assert not ladder.drop_failure({**CUT, "error": ""})
+    # Closed, when the harness says it, decides over the error's wording.
+    for closed in ("idle", "reset", "unreachable"):
+        for stage in ("transfer", "late"):
+            assert ladder.drop_failure({**CUT, "stage": stage, "error": "refused", "closed": closed}), (closed, stage)
+        assert not ladder.drop_failure({**CUT, "stage": "late", "wire_bytes_out": 0, "closed": closed})
+    for closed in ("peer", "local", "new"):
+        assert not ladder.drop_failure({**CUT, "stage": "late", "closed": closed}), closed
 
 
 def test_blocked_by_needs_the_rungs_own_block_on_the_flow():
     run = {**CUT, "local_addr": "10.0.0.9:40001", "server_addr": "10.0.0.8:20001"}
     block = middlebox.Verdict(middlebox.BLOCK, "10.0.0.9:40001", "10.0.0.8:20001", middlebox.MEASURED, "trigger")
-    assert ladder.blocked_by(run, ladder.by_flow([block]), 2.0)
+    assert ladder.blocked_by(run, ladder.by_flow([block]))
     # Another flow's block, or a pass on this one, isn't this run's block.
     other = block._replace(dst="10.0.0.8:20002")
-    assert not ladder.blocked_by(run, ladder.by_flow([other]), 2.0)
-    assert not ladder.blocked_by(run, ladder.by_flow([block._replace(kind=middlebox.PASS)]), 2.0)
-    assert not ladder.blocked_by({**run, "error": "connection refused"}, ladder.by_flow([block]), 2.0)
+    assert not ladder.blocked_by(run, ladder.by_flow([other]))
+    assert not ladder.blocked_by(run, ladder.by_flow([block._replace(kind=middlebox.PASS)]))
+    assert not ladder.blocked_by({**run, "error": "connection refused"}, ladder.by_flow([block]))
 
 
 def test_evaluate_compile_error_scores_zero(tmp_path):
@@ -2139,7 +2146,7 @@ def test_gfw_blocks_of_strategies_its_parser_sees_through_are_approximations(tmp
 
 def test_a_strategy_that_passes_is_no_approximation():
     runs = og_result(1.0)
-    got = ladder.judge(ladder.RUNGS["gfw-2025"], runs, [], 3, 1500, ["ack", "before_crypto", "insert", "quic.initial"], 2.0)
+    got = ladder.judge(ladder.RUNGS["gfw-2025"], runs, [], 3, 1500, ["ack", "before_crypto", "insert", "quic.initial"])
     assert got["passed"] and "approximation" not in got
 
 
@@ -2153,7 +2160,7 @@ def test_assumed_verdicts_are_labeled_in_the_rungs_result(tmp_path):
     # A measured pass isn't labeled.
     got = ladder.judge(ladder.RUNGS["gfw-2025"], {"runs": [{**DONE, "local_addr": "a:1", "server_addr": "b:2"}]},
                        [middlebox.Verdict(middlebox.PASS, "a:1", "b:2", middlebox.MEASURED, "reserved bits")],
-                       1, 1500, [], 2.0)
+                       1, 1500, [])
     assert "assumed" not in got
 
 
@@ -2949,37 +2956,47 @@ def test_harness_settings():
     evaluator.settings_from_dict({"harness": "glamour-eval", "late_margin_s": 360.0})
 
 
-def test_an_idled_out_connection_is_a_drop():
-    # glamour-eval's client, cut by a block, idles out within 40 s, a
-    # keepalive's 10 and the timeout's 30, and its late exchange then finds
-    # the connection closed.
-    run = {"stage": "late", "byte_exact": True, "wire_bytes_out": 72177, "elapsed_ms": 45009,
-           "error": "late exchange: the run's connection closed, and a run is one flow: a second socket is refused"}
-    assert ladder.drop_failure(run, 45.0) and not ladder.closed_early(run, 45.0)
-    assert not ladder.drop_failure({**run, "wire_bytes_out": 0}, 45.0)
-    # A shorter wait: something closed it, however long the run took. It had
-    # exchanged data less than an idle timeout before.
-    for wait in (2.0, 12.0, 39.9):
-        assert not ladder.drop_failure(run, wait) and ladder.closed_early(run, wait), wait
-    assert not ladder.closed_early(LATE_CUT, 2.0) and not ladder.closed_early(DONE, 2.0)
-
-
 ONE_FLOW_CUT = {**LATE_CUT, "elapsed_ms": 45009, "error": "late exchange: the run's connection closed, and a run is "
                                                          "one flow: a second socket is refused"}
 
 
+def test_closed_unexplained():
+    assert ladder.closed_unexplained(ONE_FLOW_CUT) and not ladder.drop_failure(ONE_FLOW_CUT)
+    assert ladder.closed_unexplained({**ONE_FLOW_CUT, "closed": "new"})
+    assert ladder.closed_unexplained({**CUT, "stage": "transfer", "closed": "new"})
+    for closed in harnesses.CUT + harnesses.ENDED:
+        assert not ladder.closed_unexplained({**ONE_FLOW_CUT, "closed": closed}), closed
+    # Not closed, as glamour-loop's runs never say.
+    for run in (LATE_CUT, CUT, DONE, {**CUT, "error": "connection refused"}):
+        assert not ladder.closed_unexplained(run), run
+
+
+@pytest.mark.skipif(not os.path.isdir(os.path.join(HERE, ".lantern-box")), reason="build.sh makes the checkout")
+def test_the_pinned_harness_names_every_cause_known_here():
+    import re
+
+    # A cause glamour-eval adds would void every batch it closes.
+    with open(os.path.join(HERE, ".lantern-box", "cmd", "glamour-eval", "result.go"), encoding="utf-8") as f:
+        named = re.findall(r'^\s*Closed\w+\s*=\s*"(\w+)"', f.read(), re.M)
+    assert sorted(named) == sorted(harnesses.CUT + harnesses.ENDED)
+
+
 @pytest.mark.parametrize("label", [evaluator.NEGATIVE, evaluator.CANDIDATE])
-def test_a_connection_closed_early_voids_the_rung(tmp_path, label):
-    # Neither a block nor the spec's failure: the control isn't believed, and
-    # the candidate isn't scored as blocked.
+@pytest.mark.parametrize("closed", [None, *harnesses.CUT, *harnesses.ENDED])
+def test_a_closed_connection_is_scored_by_its_cause(tmp_path, label, closed):
+    # Cut, however short the wait, it is a drop: the control holds, and the
+    # candidate fails. Ended by one end, it isn't the censor's doing, so the
+    # control isn't believed, but the candidate still failed where the
+    # allowed control passed. For no known cause, neither is believed.
     batch = FakeBatch(candidate=1.0)
-    batch.results[("tspu-2026", label)] = og_result(0.0, fail=ONE_FLOW_CUT)
+    fail = {**ONE_FLOW_CUT, "closed": closed, "closed_error": "why"} if closed else ONE_FLOW_CUT
+    batch.results[("tspu-2026", label)] = og_result(0.0, fail=fail)
     with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
         r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path))
+    if closed is None or (closed in harnesses.ENDED and label == evaluator.NEGATIVE):
         assert r.metrics.get(evaluator.VOID) and "one flow" in r.artifacts["error"], r.artifacts
-        # After a wait long enough to idle out in, it is a drop: a control's
-        # holds, and a candidate's is scored.
-        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path, run="long", late_margin_s=50.0))
+        assert closed is None or f"closed: {closed} (why)" in r.artifacts["error"], r.artifacts
+        return
     assert r.artifacts["stage"] == "ladder" and evaluator.VOID not in r.metrics, r.artifacts
     assert r.metrics["rate_tspu_2026"] == (0.0 if label == evaluator.CANDIDATE else 1.0)
 
