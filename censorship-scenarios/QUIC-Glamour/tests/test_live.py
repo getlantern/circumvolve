@@ -2560,7 +2560,7 @@ def _no_id_entry(t):
 
 
 def test_a_restart_past_the_auto_release_never_charges_negative(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.2), settings=ls(void_retries=0))
+    t = make(tmp_path, approval=(1000, 1.2), settings=ls(void_retries=0, runs=1))
     key, down = _no_id_entry(t)
     for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
         del t.c.budget.state["instances"][k]  # as if the coordinator died before resending
@@ -2899,14 +2899,14 @@ def test_an_unsent_entry_is_never_recovered(tmp_path):
 
 
 def test_the_floor_holds_by_the_later_clock(tmp_path):
-    t = make(tmp_path, approval=(1000, 1.2))
+    t = make(tmp_path, approval=(1000, 1.2), settings=ls(runs=1))
     # A 36-minute share, sized from the earlier clock, is 26 minutes by the
     # later one when they are ten minutes apart, either way.
     for skew in (600, -600):
         with pytest.raises(co.LimitReached, match="31-minute"):
             t.c._release_by(t.c.primary, provider_now=t.clock() + skew)
     assert t.c._release_by(t.c.primary, provider_now=t.clock())
-    t2 = make(tmp_path / "more", approval=(1000, 2.0))
+    t2 = make(tmp_path / "more", approval=(1000, 2.0), settings=ls(runs=1))
     for skew in (600, -600):
         rb = t2.c._release_by(t2.c.primary, provider_now=t2.clock() + skew)
         assert rb - max(t2.clock(), t2.clock() + skew) >= vp.MIN_AUTO_RELEASE.total_seconds()
@@ -3392,15 +3392,203 @@ def test_each_startup_step_gets_what_is_left(tmp_path):
     assert first[0] == co.STARTUP_S and then[:2] == [co.STARTUP_S - 10, co.STARTUP_S - 20]
 
 
-def test_every_budget_counts_the_startup(tmp_path):
+@pytest.mark.parametrize("name", ["STARTUP_S", "CLIENT_SLACK_S", "SPEC_OVERHEAD_S"])
+def test_every_budget_counts_what_a_spec_takes_beside_its_runs(tmp_path, name):
     t = make(tmp_path)
     c, v = t.c.cfg, t.c.primary
     live_ = evaluator.settings_from_dict(LIVE)
-    with mock.patch.object(co, "STARTUP_S", 0.0):
+    with mock.patch.object(co, name, 0.0):
         batch, work, stage = c.batch_s(3.0), t.c._work_s(v, None), evaluator.live_s(live_)
-    assert c.batch_s(3.0) - batch == t.c._work_s(v, None) - work == 3 * co.STARTUP_S
+    each = 3 * getattr(co, name)
+    assert c.batch_s(3.0) - batch == t.c._work_s(v, None) - work == each
     # Two vantage points, each batch retried, twice over for a queue.
-    assert evaluator.live_s(live_) - stage == 4 * (live.live_settings(live_.live).void_retries + 1) * 3 * co.STARTUP_S
+    assert evaluator.live_s(live_) - stage == 4 * (live.live_settings(live_.live).void_retries + 1) * each
+
+
+# Every remote step of a spec, at its worst.
+
+def _timed(host, clock, takes):
+    """Makes each of host's commands take takes(name, timeout) of the clock,
+    timeout being the one the coordinator really gave it (or the host's own
+    default), and fail when it takes all of that."""
+    def wrap(name, limit):
+        real = getattr(host, name)
+
+        def call(*a, **kw):
+            t = limit(*a, **kw)
+            spent = takes(name, t, a[0])
+            clock.t += spent
+            if spent >= t:
+                raise vp.RemoteError("timed out")
+            return real(*a, **kw)
+
+        setattr(host, name, call)
+
+    wrap("run", lambda argv, timeout: timeout)
+    wrap("put", lambda path, data, mode=0, timeout=None: vp.put_timeout(len(data)) if timeout is None else timeout)
+    wrap("read", lambda path, timeout=60.0: timeout)
+    wrap("spawn", lambda argv, out: vp.SPAWN_S)
+    wrap("kill", lambda handle, force=False: vp.KILL_S)
+
+
+def _one_spec(tmp_path, takes, term_exits_after=0):
+    """A spec's elapsed time and what batch_s counts for it."""
+    t = make(tmp_path, country="ru")
+    h = t.c._acquire(t.c.primary)
+    for host in (t.server, h.lease.host):
+        t.c._prepare(host)
+        _timed(host, t.clock, takes)
+    t.world.run_s, t.world.term_exits_after = 0.0, term_exits_after
+    late, begun = 3.0, t.clock()
+    try:
+        t.c._run_spec(h, "k", co.POSITIVE, POSITIVE, late, False, t.c.budget.reserve(3))
+        ok = True
+    except vp.RemoteError:
+        ok = False
+    c = t.c.cfg
+    one = co.spec_fixed_s() + c.k * c.per_run_s(late)
+    neg = co.PROBE_S + c.ls.late_margin_s
+    assert c.batch_s(late) == 3 * one + c.k * (neg - late)
+    return t, ok, t.clock() - begun, one
+
+
+def test_the_slowest_spec_fits_what_a_batch_counts(tmp_path):
+    ran = []
+
+    def takes(name, timeout, first):
+        if name == "run" and first[1:2] == ["client"]:
+            ran.append(1)
+        if name == "put" and timeout == co.STARTUP_S:
+            return 0.3 * timeout  # leaving room for the spawn
+        if name == "run" and first[0] == "rm":
+            return timeout
+        return 0.999 * timeout if ran else 0.9 * timeout
+
+    t, ok, took, counted = _one_spec(tmp_path, takes, term_exits_after=None)
+    assert ran and not ok
+    assert 0.95 * counted <= took <= counted, (took, counted)
+    # Out of time, its server was still stopped, with SIGKILL, and its
+    # directories, not confirmed removed, are recorded.
+    assert not any(s["live"] for s in t.world.servers.values()) and len(t.server.killed) == 2
+    assert len(_records(t)[1]) == 2
+
+
+def test_no_mix_of_slow_steps_outlasts_what_a_batch_counts(tmp_path):
+    import random
+
+    most = 0.0
+    for seed in range(150):
+        rng = random.Random(seed)
+        share = lambda name, timeout, first: timeout * rng.choice([0, 0, 0.1, 0.4, 0.97, 0.999, 1])  # noqa: E731
+        _, ok, took, counted = _one_spec(tmp_path / str(seed), share, rng.choice([0, 1, None]))
+        assert took <= counted, (seed, took, counted)
+        most = max(most, took / counted)
+    assert most > 0.6
+
+
+def test_a_slow_removal_never_voids_a_finished_batch(tmp_path):
+    def takes(name, timeout, first):
+        return {"rm": timeout, "cat": 4.0}.get(first[0], 0.0) if name == "run" else 0.0
+
+    # With the checks before it, past FINISH_S.
+    t, ok, took, counted = _one_spec(tmp_path, takes)
+    assert ok and took > co.FINISH_S and len(_records(t)[1]) == 2
+
+
+def test_ssh_steps_take_no_longer_than_the_estimates_say():
+    h = vp.SSHHost("a", "u", "k", host_key="ssh-ed25519 AAAAPinned")
+    took = []
+    h._exec = lambda cmd, timeout, stdin=None: took.append(timeout) or vp.CommandResult(0, "42", "")
+    h.spawn(["x"], "/d/o")
+    h.kill("42")
+    h.kill("42", force=True)
+    h.read("/x", timeout=3.0)
+    h.put("/x", b"", timeout=4.0)
+    assert took == [co.SPAWN_S, vp.KILL_S, vp.KILL_S, 3.0, 4.0]
+
+
+@pytest.mark.parametrize("slow", ["/proc/", ".arrivals"])
+def test_results_read_too_late_void_but_still_clean_up(tmp_path, slow):
+    def takes(name, timeout, first):
+        what = first if isinstance(first, str) else first[-1]
+        return 0.999 * timeout if slow in what and name in ("run", "read") else 0.05
+
+    t, ok, _, _ = _one_spec(tmp_path, takes)
+    assert not ok and not any(s["live"] for s in t.world.servers.values()) and _records(t) == [{}, {}]
+
+
+# Damaged records.
+
+DAMAGE = {"torn": '{"1": {"ho', "a list": "[]", "no host": '{"1": {"dir": "/x"}}', "not entries": '{"1": 2}'}
+
+
+def _damage(t, name, how):
+    path = os.path.join(t.run_dir, "live", name)
+    with open(path, "w") as f:
+        f.write(DAMAGE.get(how, "{}"))
+    if how == "unreadable":
+        os.chmod(path, 0)
+    return path
+
+
+@pytest.mark.parametrize("how", [*DAMAGE, "unreadable"])
+@pytest.mark.parametrize("name", ["servers.json", "dirs.json"])
+def test_a_damaged_record_is_reported_and_kept(tmp_path, capsys, name, how):
+    t = make(tmp_path)
+    left = _leftover(t, "a")
+    _damage(t, name, how)
+    clean = co.Cleanup(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                       mono=t.clock)
+    for _ in range(2):  # and again, until someone has looked into it
+        with mock.patch.object(co, "for_cleanup", lambda run_dir: clean):
+            assert co.main(["sweep", t.run_dir]) == 1
+        out, err = capsys.readouterr()
+        (one,) = json.loads(out)["servers_left"]
+        assert f"{name}.damaged-" in one and one in err
+        assert json.loads(out)["unresolved"] == [] and left not in t.ecs.instances, "instances are deleted all the same"
+    aside = one.split("damaged record ")[1]
+    os.chmod(aside, 0o600)
+    with open(aside) as f:
+        assert f.read() == DAMAGE.get(how, "{}")
+    os.unlink(aside)
+    assert clean.sweep_run()["servers_left"] == []
+
+
+@pytest.mark.parametrize("name", ["servers.json", "dirs.json"])
+def test_a_run_goes_on_past_a_damaged_record_without_losing_it(tmp_path, name):
+    t = make(tmp_path)
+    _damage(t, name, "torn")
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    (aside,) = co._damaged(os.path.join(t.run_dir, "live", name))
+    with open(aside) as f:
+        assert f.read() == DAMAGE["torn"]
+    assert _records(t) == [{}, {}] and t.c.sweep_run()["servers_left"] == [f"damaged record {aside}"]
+
+
+def test_a_damaged_record_that_cant_be_set_aside_is_reported(tmp_path):
+    t = make(tmp_path)
+    path = _damage(t, "servers.json", "torn")
+    with mock.patch.object(co.os, "rename", side_effect=PermissionError("read-only")):
+        assert any(path in x for x in t.c.sweep_run()["servers_left"])
+        with pytest.raises(OSError):
+            t.c._track_server("1", {"host": "h"})
+    with open(path) as f:
+        assert f.read() == DAMAGE["torn"]
+
+
+def test_a_damaged_port_table_rests_every_port(tmp_path):
+    # Which ports a censor still blocks isn't known any more: a run on one
+    # would be scored as blocked.
+    clock = Clock()
+    p = co.PortTable(str(tmp_path / "ports.json"), 20000, 20010, 190.0, clock=clock, sleep=clock.sleep)
+    assert len(p.try_lease("k", 3, 10.0)) == 3
+    with open(p.path, "w") as f:
+        f.write("{torn")
+    assert p.try_lease("k", 3, 10.0) is None
+    clock.t += 189
+    assert p.try_lease("k", 3, 10.0) is None
+    clock.t += 2
+    assert len(p.try_lease("k", 3, 10.0)) == 3 and len(co._damaged(p.path)) == 1
 
 
 @pytest.mark.parametrize("run_id", ["", "..", "a/b", "../x"])
@@ -3805,7 +3993,7 @@ def test_the_lifetime_is_the_providers_not_ours(tmp_path):
     # The provider's clock 10 minutes ahead: of 45 minutes, 35 are left.
     t = make(tmp_path, one_vantage=True, settings=ls(instance_window_h=0.75))
     c = t.c.cfg
-    c.remote_bin = b"x" * (40 << 20)
+    c.remote_bin = b"x" * (15 << 20)
     need = c.ls.provision_timeout_s + t.c._work_s(t.c.primary, None)
     assert 35 * 60 < need < 44 * 60
     now = t.clock()
@@ -4235,7 +4423,7 @@ def test_a_port_is_held_for_the_servers_whole_lifetime(tmp_path):  # 4974004770,
     t.c.ports.lease = lambda *a, **k: holds.append(k["hold_s"]) or real_lease(*a, **k)
     t.server.spawn = lambda argv, out: lifetimes.append(int(argv[1].rstrip("s"))) or real_spawn(argv, out)
     t.c.evaluate(CANDIDATE, "h")
-    assert holds and all(h >= l + co.SPEC_OVERHEAD_S for h, l in zip(holds, lifetimes))
+    assert holds and all(h >= l + co.STARTUP_S + co.SPAWN_S for h, l in zip(holds, lifetimes))
 
 
 def test_a_server_not_confirmed_stopped_keeps_its_ports_held(tmp_path):  # 4974023499

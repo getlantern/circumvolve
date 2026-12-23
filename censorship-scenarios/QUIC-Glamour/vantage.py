@@ -115,6 +115,10 @@ PUT_BASE_S = 120.0
 PUT_BYTES_PER_S = 128 * 1024
 
 
+# How long starting a process, and signalling one, may each take.
+SPAWN_S, KILL_S = 30.0, 10.0
+
+
 def put_timeout(size: int) -> float:
     return PUT_BASE_S + size / PUT_BYTES_PER_S
 
@@ -264,7 +268,7 @@ class SSHHost(RemoteHost):
         # its output redirected, so $! is the server's own PID and nothing
         # holds SSH's pipes open.
         r = self._exec(f"umask 077; mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
-                       f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", 30)
+                       f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", SPAWN_S)
         pid = r.stdout.strip()
         if r.code != 0 or not pid.isdigit():
             raise RemoteError(f"starting {argv[0]} on {self.address}: {r.stderr.strip()[-300:]}")
@@ -275,7 +279,7 @@ class SSHHost(RemoteHost):
             # The handle is timeout's PID: its child, the server, is
             # signalled too, rather than left to timeout's forwarding.
             sig = "KILL" if force else "TERM"
-            self._exec(f"pkill -{sig} -P {handle} 2>/dev/null; kill -{sig} {handle} 2>/dev/null; true", 30)
+            self._exec(f"pkill -{sig} -P {handle} 2>/dev/null; kill -{sig} {handle} 2>/dev/null; true", KILL_S)
 
     def close(self) -> None:
         if self._client is not None:

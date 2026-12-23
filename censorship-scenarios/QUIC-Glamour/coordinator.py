@@ -121,7 +121,7 @@ LABELS = (NEGATIVE, POSITIVE, CANDIDATE)
 # How long the probes run after a run's first datagram (harness/main.go).
 PROBE_S = 10.0
 # How long spawn() may take on the test server (its SSH timeout).
-SPAWN_S = 30.0
+SPAWN_S = vp.SPAWN_S
 # How long a stopped test-server harness is polled for before SIGKILL,
 # and again after it.
 STOP_WAIT_S = 5.0
@@ -138,17 +138,37 @@ ARRIVALS_ERROR = "arrivals-error "
 STARTUP_S = 60.0
 # How long a server may take of that to be ready.
 READY_S = 15.0
-# Checking the server, stopping it, reading its logs and cleaning up, after a
-# spec's runs: half a dozen round trips.
-SPEC_OVERHEAD_S = 30.0
-# How long removing a server's directory from a host may take.
+# A client's SSH round trip and start, beyond its runs' own time.
+CLIENT_SLACK_S = 10.0
+# The most that what a batch's result needs may take after a spec's runs:
+# the check that its server is alive, its stop and its logs. Past it the
+# batch is void.
+FINISH_S = 30.0
+# The most stopping a server may take: for each signal, a check, the signal,
+# and the wait with its last check. It is always tried, past FINISH_S too.
+STOP_S = 2 * (STOP_WAIT_S + vp.KILL_S + STOP_WAIT_S + STOP_CHECK_MIN_S)
+# How long removing a server's directory from a host may take. That is tried
+# whatever came before, and its failure voids nothing.
 CLEANUP_S = 10.0
+# The most a spec can take after its runs: FINISH_S used up before the stop,
+# then the stop and a directory on each host.
+SPEC_OVERHEAD_S = FINISH_S + STOP_S + 2 * CLEANUP_S
+
+
+def spec_fixed_s() -> float:
+    """The longest a spec can take beside its runs, in every estimate of a
+    batch."""
+    return STARTUP_S + CLIENT_SLACK_S + SPEC_OVERHEAD_S
+
+
 # How long hashing the harness on a host, and moving it into place, may each
 # take.
 HASH_S = 60.0
 # How long each command preparing a host's directories may take, and how
 # many there are.
 SETUP_S, SETUP_CALLS = 30.0, 5
+# What each entry of the records of what is left on the hosts must hold.
+RECORD_FIELDS = {"servers.json": ("host",), "dirs.json": ("host", "dir")}
 # How long a shutdown waits for the evaluations it stopped to clean up after
 # themselves: past a spawn (SPAWN_S) and stopping its server.
 DRAIN_S = 60.0
@@ -268,6 +288,40 @@ def _read(path: str, default):
         return default
 
 
+# The port table's entry while every port rests.
+RESTING = "resting"
+
+
+def _damaged(path: str) -> List[str]:
+    """The damaged copies of a record set aside, each still to be looked
+    into: what it recorded may be left."""
+    d, name = os.path.split(path)
+    names = os.listdir(d) if os.path.isdir(d) else []
+    return sorted(os.path.join(d, n) for n in names if n.startswith(name + ".damaged-"))
+
+
+def _read_or_set_aside(path: str, fields: tuple = ()) -> Dict[str, dict]:
+    """A record of what is left on a host, {} only when there is no file.
+    One that can't be read, or whose entries lack fields, is renamed, never
+    overwritten, and reported from then on (_damaged). Called with path's
+    lock."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+        if isinstance(got, dict) and all(isinstance(e, dict) and all(isinstance(e.get(k), str) for k in fields)
+                                         for e in got.values()):
+            return got
+        why = "not a record"
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        why = str(e)
+    aside = f"{path}.damaged-{uuid.uuid4().hex[:8]}"
+    os.rename(path, aside)
+    logger.error("%s can't be read (%s): set aside as %s. What it recorded may still be on the hosts", path, why, aside)
+    return {}
+
+
 class PortTable:
     """Server ports per (vantage point, its address, the server's address):
     a port is free when no run touched it within cooldown_s. A lease marks
@@ -287,6 +341,17 @@ class PortTable:
     def _free(self, used: Dict[str, float], now: float) -> List[int]:
         return [p for p in range(self.low, self.high) if now - used.get(str(p), -1e18) >= self.cooldown_s]
 
+    def _table(self) -> dict:
+        """The table, called with its lock. A damaged one is set aside, and
+        every port then rests a full cooldown: which of them a censor still
+        blocks isn't known any more."""
+        aside = _damaged(self.path)
+        table = _read_or_set_aside(self.path)
+        if len(_damaged(self.path)) > len(aside):
+            table = {RESTING: {"until": self.clock() + self.cooldown_s}}
+            live.write_json(self.path, table)
+        return table
+
     @staticmethod
     def _held_until(entry) -> float:
         # An active entry: {"until", "owner"}, or a bare time from older code.
@@ -298,10 +363,12 @@ class PortTable:
         server's harnesses bind 0.0.0.0. Each such hold carries its
         lease's owner token, so only that lease's release clears it."""
         with _flock(self.path):
-            table = _read(self.path, {})
+            table = self._table()
             used = table.setdefault(key, {})
             active = table.setdefault(f"active|{server}", {}) if server else {}
             now = self.clock()
+            if table.get(RESTING, {}).get("until", 0.0) > now:
+                return None
             free = [p for p in self._free(used, now) if self._held_until(active.get(str(p), -1e18)) <= now]
             if len(free) < n:
                 return None
@@ -331,7 +398,7 @@ class PortTable:
         is still this lease's: False when a hold expired and another lease
         took one."""
         with _flock(self.path):
-            table = _read(self.path, {})
+            table = self._table()
             active = table.setdefault(f"active|{server}", {})
             now, ours = self.clock(), True
             for p in ports:
@@ -352,7 +419,7 @@ class PortTable:
         keep_active, as for a server not confirmed stopped, whose hold then
         lasts its full lifetime."""
         with _flock(self.path):
-            table = _read(self.path, {})
+            table = self._table()
             used = table.setdefault(key, {})
             active = table.setdefault(f"active|{server}", {}) if server else {}
             now = self.clock()
@@ -897,7 +964,7 @@ class Config:
         waits out its probes (Coordinator._batch), then two at late_after."""
         neg = max(late_after, PROBE_S + self.ls.late_margin_s)
         runs_s = self.k * (self.per_run_s(neg) + 2 * self.per_run_s(late_after))
-        return 3 * (STARTUP_S + SPEC_OVERHEAD_S) + runs_s
+        return 3 * spec_fixed_s() + runs_s
 
     def deploy_s(self) -> float:
         return deploy_s(len(self.remote_bin))
@@ -1071,7 +1138,20 @@ class Coordinator:
             self.kill_survivors()
         except Exception as e:
             logger.error("stopping survivors: %s", e)
-        return [f"server {pid}" for pid in _read(self._servers_path, {})] + list(_read(self._dirs_path, {}))
+        left = []
+        for path, kind in ((self._servers_path, "server "), (self._dirs_path, "")):
+            try:
+                left += [kind + k for k in self._recorded(path)]
+            except OSError as e:
+                left.append(f"{path}: {e}")
+            # Reported until someone has looked into them and removed them.
+            left += [f"damaged record {p}" for p in _damaged(path)]
+        return left
+
+    def _recorded(self, path: str) -> Dict[str, dict]:
+        """servers.json or dirs.json."""
+        with _flock(path):
+            return _read_or_set_aside(path, RECORD_FIELDS[os.path.basename(path)])
 
     def _account(self, v: vp.VantagePoint, tries: int = 3) -> Optional[str]:
         for i in range(tries):
@@ -1922,7 +2002,7 @@ class Coordinator:
         host that outlives the run, until its removal is confirmed: it holds
         the server's private key."""
         with _flock(self._dirs_path):
-            got = _read(self._dirs_path, {})
+            got = _read_or_set_aside(self._dirs_path, RECORD_FIELDS["dirs.json"])
             key = f"{host.address}:{path}"
             if gone:
                 got.pop(key, None)
@@ -1941,8 +2021,8 @@ class Coordinator:
         again in it."""
         hosts = {v.host.address: v.host for v in self.vps.values() if isinstance(v, vp.StandingVantage)}
         hosts[self.server.address] = self.server
-        running = {i.get("dir") for i in _read(self._servers_path, {}).values()}
-        for e in _read(self._dirs_path, {}).values():
+        running = {i.get("dir") for i in self._recorded(self._servers_path).values()}
+        for e in self._recorded(self._dirs_path).values():
             host = hosts.get(e["host"])
             if host is None or e["dir"] in running or not own_dir(e["dir"], self.cfg.run_id):
                 logger.warning("%s on %s can't be removed now", e["dir"], e["host"])
@@ -1973,7 +2053,7 @@ class Coordinator:
 
     def _track_server(self, handle: str, info: Optional[dict]) -> None:
         with _flock(self._servers_path):
-            got = _read(self._servers_path, {})
+            got = _read_or_set_aside(self._servers_path, RECORD_FIELDS["servers.json"])
             if info is None:
                 got.pop(handle, None)
             else:
@@ -1985,7 +2065,7 @@ class Coordinator:
         while its PID is still that server (is_server), and removes every
         directory left recorded. Returns the PIDs stopped."""
         stopped, down = [], set()
-        for pid, info in _read(self._servers_path, {}).items():
+        for pid, info in self._recorded(self._servers_path).items():
             if info.get("host") != self.server.address:
                 logger.warning("server %s on %s isn't on this run's test server; left alone", pid, info.get("host"))
                 continue
@@ -2082,7 +2162,7 @@ class Coordinator:
         or the deadline leaves less than need_s, before anything is spent."""
         c = self.cfg
         k = c.k
-        run_s = k * c.per_run_s(late_after) + 30
+        run_s = k * c.per_run_s(late_after) + CLIENT_SLACK_S
         # A bounded lifetime is the backstop for a server whose coordinator
         # dies before killing it. It covers the startup, which is bounded, so
         # a slow one can't use up the runs' time. Its ports are held from the
@@ -2107,14 +2187,7 @@ class Coordinator:
         binary = f"{self._dirs(self.server).bin}/{self.bin_name}"
         copied = kept = False
         stopped = True  # no server, nothing to stop
-        begun = self.mono()
-
-        def left(need_s: float = 0.0) -> float:
-            got = STARTUP_S - (self.mono() - begun)
-            if got <= need_s:
-                raise vp.RemoteError(f"{label}: its files and server took too long to be ready, over "
-                                     f"{STARTUP_S - need_s:.0f}s: the client wasn't run")
-            return got
+        left = self._allowance(STARTUP_S, f"{label}: its files and server took too long to be ready")
 
         try:
             self._note_dir(self.server, d)
@@ -2163,7 +2236,7 @@ class Coordinator:
                 if probe:
                     argv.append("--probe")
                 left()
-                check(run_s)
+                check(run_s + SPEC_OVERHEAD_S)
                 with self._lock:
                     # A stop, the deadline or a release during the earlier
                     # specs: a held host has no _acquire() to refuse it.
@@ -2175,12 +2248,14 @@ class Coordinator:
                         raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
                     self.budget.spend(res, k)
                 r = host.run(argv, run_s)
-                self._check_alive(handle, info, out_path, label)
+                left = self._allowance(FINISH_S, f"{label}: checking and stopping its server and reading its logs "
+                                                 "took too long")
+                self._check_alive(handle, info, out_path, label, left)
             finally:
                 stopped = self._stop_server(handle, info)
                 kept = not stopped  # tracked, its directory with it
-            arrivals = self.server.read(arr_path).decode("utf-8", "replace")
-            log_errors = [l for l in self.server.read(out_path).decode("utf-8", "replace").splitlines()
+            arrivals = self.server.read(arr_path, timeout=left()).decode("utf-8", "replace")
+            log_errors = [l for l in self.server.read(out_path, timeout=left()).decode("utf-8", "replace").splitlines()
                           if l.startswith(ARRIVALS_ERROR)]
         finally:
             self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
@@ -2201,17 +2276,30 @@ class Coordinator:
                                  f"of {k} runs: {harnesses.last_failure(runs)}{r.stderr.strip()[-500:]}")
         return {"runs": runs, "ports": ports, "arrivals": arrivals}
 
-    def _check_alive(self, handle: str, info: dict, out_path: str, label: str) -> None:
+    def _allowance(self, total_s: float, what: str) -> Callable[..., float]:
+        """A deadline total_s from now that several steps share: what is
+        left of it, or RemoteError when that isn't more than need_s."""
+        begun = self.mono()
+
+        def left(need_s: float = 0.0) -> float:
+            got = total_s - (self.mono() - begun)
+            if got <= need_s:
+                raise vp.RemoteError(f"{what} (over {total_s - need_s:.0f}s)")
+            return got
+
+        return left
+
+    def _check_alive(self, handle: str, info: dict, out_path: str, label: str, left: Callable[..., float]) -> None:
         """Raises RemoteError, which voids the batch, unless the server
         info records still runs once its client is done (§19.4).
         Runs against a dead server time out as a censor's block does, so a
         candidate's would be scored as blocked, and an empty spec's would
         pass for the censor at work. handle is timeout's PID, which exits
         with its server, an expired lifetime included."""
-        if not is_server(self._argv(handle, 30), info, self.cfg.run_id):
+        if not is_server(self._argv(handle, left()), info, self.cfg.run_id):
             if self.stopped:  # a shutdown that waited long enough stopped it
                 raise LimitReached(self.stopped)
-            said = self.server.read(out_path).decode("utf-8", "replace").strip()[-300:]
+            said = self.server.read(out_path, timeout=left()).decode("utf-8", "replace").strip()[-300:]
             raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended: {said}")
 
     def _stop_server(self, handle: str, info: dict) -> bool:
@@ -2626,8 +2714,8 @@ def main(argv=None):
             print(json.dumps(out))
             if out["errors"] or out["unresolved"] or out["servers_left"]:
                 print(f"the sweep left {len(out['unresolved'])} instances unresolved, {len(out['errors'])} vantage "
-                      f"points unsearched, and {len(out['servers_left'])} test servers or their directories",
-                      file=sys.stderr)
+                      f"points unsearched, and {len(out['servers_left'])} test servers or their directories"
+                      + (f": {', '.join(out['servers_left'])}" if out["servers_left"] else ""), file=sys.stderr)
                 return 1
             return 0
         coord = from_snapshot(run_dir)

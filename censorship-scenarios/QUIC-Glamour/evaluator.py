@@ -208,7 +208,7 @@ def live_s(s: Settings) -> float:
     same vantage point."""
     ls = live.live_settings(s.live)
     per_run = ls.run_timeout_s + LIVE_ONSET_PLAN_S + ls.late_margin_s + ls.late_timeout_s + coordinator.PROBE_S + 5
-    batch = 3 * (coordinator.STARTUP_S + coordinator.SPEC_OVERHEAD_S + ls.runs * per_run)
+    batch = 3 * (coordinator.spec_fixed_s() + ls.runs * per_run)
     # The harness is uploaded to each fresh vantage point, and once to the
     # test server.
     deploy = coordinator.deploy_s(harnesses.get(s.harness).max_remote_bytes)
