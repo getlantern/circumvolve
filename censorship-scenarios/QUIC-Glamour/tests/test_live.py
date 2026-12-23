@@ -59,6 +59,7 @@ class World:
         self.clients = []  # every client argv run
         self.runs = []  # (clock, vantage address, argv) of each
         self.run_s = 5.0  # what each batch's client takes on the clock
+        self.dies = {}  # spec -> how its server ends during its runs: "exits", "zombie" or "reused"
         self.term_exits_after = 2  # /proc checks a SIGTERMed server survives; None ignores SIGTERM
 
     def verdicts(self, spec, k):
@@ -124,6 +125,13 @@ class FakeHost(vp.RemoteHost):
                 out.append({**base, "stage": "dial", "byte_exact": False, "error": "no route"})
         prev = server_host.files.get(srv["arrivals"], b"")
         server_host.files[srv["arrivals"]] = prev + ("\n".join(lines) + "\n").encode()
+        how = self.world.dies.get(spec)
+        if how == "exits":
+            srv["live"] = False
+        elif how == "zombie":
+            srv["argv"] = []  # /proc/<pid>/cmdline reads empty
+        elif how == "reused":
+            srv["argv"] = ["/usr/sbin/cron", "-f"]
         self.world.clock.sleep(self.world.run_s)
         code = 0 if all(r["stage"] == "done" for r in out) else 1
         return vp.CommandResult(code, "\n".join(json.dumps(r) for r in out) + "\n", "")
@@ -445,6 +453,24 @@ def test_a_batch_still_void_voids_the_spec(tmp_path, policy, why):
     t = make(tmp_path, clock=clock, world=World(clock, policy=policy))
     out = t.c.evaluate(CANDIDATE, "h")
     assert "void" in out and why in out["void"] and "after 2 batches" in out["void"]
+
+
+@pytest.mark.parametrize("how", ["exits", "zombie", "reused"])
+@pytest.mark.parametrize("spec, label", [(co.EMPTY_SPEC, co.NEGATIVE), (POSITIVE, co.POSITIVE),
+                                         (CANDIDATE, co.CANDIDATE)])
+def test_a_server_that_died_during_its_runs_voids_the_batch(tmp_path, spec, label, how):
+    # Against a dead server the runs time out, exactly as a block does: the
+    # candidate must not be scored as blocked, nor the control believed.
+    t = make(tmp_path, settings=ls(void_retries=0))
+    if spec == CANDIDATE:
+        t.world.policy = lambda s: "block" if s in (co.EMPTY_SPEC, CANDIDATE) else "pass"
+    t.world.dies[spec] = how
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out
+    assert f"{label}: the test server's process exited before its runs ended" in out["void"]
+    # A batch run again with its servers up is scored.
+    t.world.dies.clear()
+    assert t.c.evaluate(CANDIDATE, "h2")["success_rate"] == (0.0 if spec == CANDIDATE else 1.0)
 
 
 def test_confirmation_at_a_second_vantage_point(tmp_path):
@@ -3760,6 +3786,7 @@ def test_stop_checks_are_bounded_by_the_phase(tmp_path):  # 4975911333
     timeouts = []
     real = t.server.run
     t.server.run = lambda argv, timeout: (timeouts.append(timeout) if argv[0] == "cat" else None) or real(argv, timeout)
+    t.c._check_alive = lambda *a: None  # its own check, before the stop
     t.c.evaluate(CANDIDATE, "h")
     assert timeouts and max(timeouts) <= co.STOP_WAIT_S + 1e-9
 

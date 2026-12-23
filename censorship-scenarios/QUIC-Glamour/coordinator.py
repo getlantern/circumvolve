@@ -17,7 +17,9 @@ socket (Client). It owns:
 - **Controls**: every batch runs the empty spec, which must fail as a drop
   fails a run, and a framing builtin, which must pass every run, before the
   candidate, all with the blocked SNI. Either going the wrong way voids the
-  batch, which runs again after void_wait_s, a bounded number of times.
+  batch, which runs again after void_wait_s, a bounded number of times. So
+  does a server, a control's or the candidate's, that isn't still running
+  when its runs end: they would time out as a censor's block does.
 - **Onset**: the failing control's runs trace every datagram and send
   probes, and the test server logs every arrival (harness/main.go). A
   run's onset is when the first datagram from which none of the rest
@@ -1784,6 +1786,7 @@ class Coordinator:
                         raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
                     self.budget.spend(res, k)
                 r = h.lease.host.run(argv, run_s)
+                self._check_alive(handle, spec_path, label)
             finally:
                 stopped = self._stop_server(handle)
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
@@ -1801,6 +1804,19 @@ class Coordinator:
             raise vp.RemoteError(f"{label}: the client exited {r.code} after {len(runs)} of {k} runs: "
                                  f"{r.stderr.strip()[-500:]}")
         return {"runs": runs, "ports": ports, "arrivals": arrivals}
+
+    def _check_alive(self, handle: str, spec_path: str, label: str) -> None:
+        """Raises RemoteError, which voids the batch, unless the server
+        spawned for spec_path still runs once its client is done (§19.4).
+        Runs against a dead server time out as a censor's block does, so a
+        candidate's would be scored as blocked, and an empty spec's would
+        pass for the censor at work. handle is timeout's PID, which exits
+        with its server, an expired lifetime included. spec_path is unique
+        to this server, so a PID reused since, or a zombie, whose command
+        line is empty, isn't taken for it."""
+        r = self.server.run(["cat", f"/proc/{handle}/cmdline"], 30)
+        if r.code != 0 or spec_path not in r.stdout.split("\x00"):
+            raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended")
 
     def _stop_server(self, handle: str) -> bool:
         """Kills a test-server glamour-loop and confirms it is gone (its
