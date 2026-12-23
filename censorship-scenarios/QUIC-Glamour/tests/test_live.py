@@ -3441,6 +3441,95 @@ def test_a_crash_leaves_no_key_behind(tmp_path, where):
     assert not [p for p in t.server.files if "/runs/" in p] and _records(t)[1] == {}
 
 
+@pytest.mark.parametrize("nth", [1, 2, 3])
+@pytest.mark.parametrize("code", [-1, 255, 127])
+def test_a_dropped_check_never_reads_as_a_dead_server(tmp_path, nth, code):
+    # The nth look at the first server's /proc entry gets no answer: the
+    # aliveness check, the one before SIGTERM, or the one after.
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    real, seen = t.server.run, []
+
+    def run(argv, timeout):
+        if argv[0] == "cat" and argv[1].startswith("/proc/1/"):
+            seen.append(argv)
+            if len(seen) == nth:
+                return vp.CommandResult(code, "", "")
+        return real(argv, timeout)
+
+    t.server.run = run
+    t.c.evaluate(CANDIDATE, "h")
+    if nth == 1:  # void, and the stop's own checks went through
+        assert not t.world.servers["1"]["live"] and _records(t) == [{}, {}]
+        return
+    d = os.path.dirname(t.world.servers["1"]["cert"])
+    servers, dirs = _records(t)
+    assert set(servers) == {"1"} and d in {e["dir"] for e in dirs.values()}
+    assert [p for p in t.server.files if p.startswith(d) and p.endswith(".key")]
+    # Its ports stay held for its lifetime.
+    ports = set(t.world.servers["1"]["ports"])
+    with open(t.c.ports.path) as f:
+        held = json.load(f)
+    assert any(str(p) in json.dumps(held) for p in ports)
+    assert t.c.ports.hold(sorted(ports), t.server.address, "another", t.clock() + 10) is False
+    if nth == 2:
+        assert t.world.servers["1"]["live"] and "1" not in t.server.killed
+    # A later sweep stops it and clears up.
+    assert t.c.sweep_run()["servers_left"] == []
+    assert not t.world.servers["1"]["live"] and _records(t) == [{}, {}] and d + "/" not in "".join(t.server.files)
+
+
+def test_a_failed_removal_that_says_nothing_isnt_confirmed(tmp_path):
+    t = make(tmp_path)
+    t.server.run = lambda argv, timeout: vp.CommandResult(1, "", "")
+    assert t.c._remove(t.server, "/x") is False
+
+
+@pytest.mark.parametrize("code", [255, 127])
+def test_a_hash_that_couldnt_be_read_uploads_nothing(tmp_path, code):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.c.primary.host
+    real = host.run
+    host.run = lambda argv, timeout: vp.CommandResult(code, "", "") if argv[0] == "sha256sum" else real(argv, timeout)
+    assert "hashing" in t.c.evaluate(CANDIDATE, "h")["void"] and host.ever == []
+
+
+def test_ssh_raises_when_the_connection_drops_mid_command():
+    factory = fake_ssh_client([], channel=lambda: FakeChannel(code=-1))
+    h = vp.SSHHost("a", "u", "k", host_key="ssh-ed25519 AAAAPinned", client_factory=factory)
+    with pytest.raises(vp.RemoteError, match="dropped before it exited"):
+        h.run(["cat", "/proc/1/cmdline"], 5)
+    with pytest.raises(vp.RemoteError, match="dropped before it exited"):
+        h.read("/x")  # not an empty file
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_a_start_deletes_instances_before_an_unreachable_test_servers_cleanup(tmp_path, tracked):
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    assert t.ecs.instances
+    _leftover(t, "unknown")  # and one only the sweep by tag finds
+    for i in range(5):
+        d = f"{BASE}/runs/r1/b-0{i}"
+        t.c._note_dir(t.server, d)
+        if tracked:
+            t.c._track_server(str(90 + i), {"host": t.server.address, "binary": "/b", "ports": "1", "dir": d})
+    before, order = _records(t), []
+
+    def run(argv, timeout):
+        order.append((argv[0], dict(t.ecs.instances)))
+        t.clock.t += timeout
+        raise vp.RemoteError("ssh: timed out")
+
+    t.server.run = run
+    at = t.clock()
+    c = _restart(t)
+    # One command tried, once every instance was gone, and all kept for later.
+    assert order == [("cat" if tracked else "rm", {})] and t.ecs.instances == {}
+    assert t.clock() - at <= co.CLEANUP_S + 5 and _records(t) == before
+    order.clear()
+    assert len(c.sweep_run()["servers_left"]) == (10 if tracked else 5) and len(order) == 1
+
+
 @pytest.mark.parametrize("ends", [True, False])
 def test_shutdown_leaves_no_server_listening(tmp_path, monkeypatch, ends):
     # A client still runs when the coordinator is told to stop. Its host's

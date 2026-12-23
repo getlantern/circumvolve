@@ -973,9 +973,9 @@ class Coordinator:
     def start(self) -> List[str]:
         """Fixes the run's teardown deadline (once, across restarts),
         registers the run for other runs' sweeps, tries to resolve every
-        entry a crashed coordinator left open (a refund, if it can), and
-        sweeps the run's tag for instances the ledger never saw. Returns
-        the IDs the sweep found."""
+        entry a crashed coordinator left open (a refund, if it can), sweeps
+        the run's tag for instances the ledger never saw, and then stops the
+        test servers it left. Returns the IDs the sweep found."""
         if self.budget.state["teardown_at"] is None:
             self.budget.state["teardown_at"] = self.clock() + self.cfg.ls.teardown_after_h * 3600
             self.budget._save()
@@ -993,15 +993,17 @@ class Coordinator:
             self._approval_seen = lim
             self.budget.put(approval_seen=lim)
         register_run(self.registry, self.cfg.run_id, self.cfg.run_dir)
+        for k in self.budget.open_keys():
+            self._resolve(k)
+        swept = self.sweep(vp.sweep_tags(self.cfg.run_id))
+        # After the instances, which cost while they run.
         try:
             stopped = self.kill_survivors()
             if stopped:
                 logger.warning("stopped test-server harnesses a crashed coordinator left: %s", stopped)
         except Exception as e:
             logger.error("stopping survivors: %s", e)
-        for k in self.budget.open_keys():
-            self._resolve(k)
-        return self.sweep(vp.sweep_tags(self.cfg.run_id))
+        return swept
 
     def sweep(self, tags: Dict[str, str]) -> List[str]:
         """Finds the instances carrying tags at each vantage point, charges
@@ -1837,11 +1839,12 @@ class Coordinator:
             self._host_dirs[host] = got
         return got
 
-    def _has_binary(self, host: vp.RemoteHost, path: str) -> Optional[bool]:
-        """Whether path on host is the run's harness, by its SHA-256; None
-        when the host can't say."""
+    def _has_binary(self, host: vp.RemoteHost, path: str) -> bool:
+        """Whether path on host is the run's harness, by its SHA-256."""
         r = host.run(["sha256sum", path], HASH_S)
-        return r.stdout.split()[:1] == [self._bin_sha] if r.code == 0 else None
+        if r.code not in (0, 1):  # 1: no such file
+            raise vp.RemoteError(f"hashing {path} on {host.address}: exit {r.code}: {r.stderr.strip()[-200:]}")
+        return r.code == 0 and r.stdout.split()[:1] == [self._bin_sha]
 
     def _prepare(self, host: vp.RemoteHost) -> str:
         """Deploys the harness under its hash, unless the host already has
@@ -1857,7 +1860,7 @@ class Coordinator:
             host.put(tmp, self.cfg.remote_bin, 0o700)
             if not self._has_binary(host, tmp):
                 raise vp.RemoteError(f"deploying {self.cfg.harness.name} on {host.address}: the uploaded file's "
-                                     "SHA-256 isn't its own, or the host has no sha256sum")
+                                     "SHA-256 isn't its own")
             r = host.run(["mv", "-f", tmp, path], HASH_S)
             if r.code != 0:
                 raise vp.RemoteError(f"deploying {self.cfg.harness.name} on {host.address}: "
@@ -1872,13 +1875,17 @@ class Coordinator:
         the host confirmed it. One that didn't is only logged: the runs'
         results stand without it."""
         try:
-            r = host.run(["rm", "-rf", path], CLEANUP_S)
-            why = "" if r.code == 0 else r.stderr.strip()[-200:]
+            return self._rm(host, path)
         except vp.RemoteError as e:
-            why = str(e)
-        if why:
-            logger.warning("removing %s on %s: %s", path, host.address, why)
-        return not why
+            logger.warning("removing %s on %s: %s", path, host.address, e)
+            return False
+
+    def _rm(self, host: vp.RemoteHost, path: str) -> bool:
+        """_remove, raising RemoteError when the host can't be asked."""
+        r = host.run(["rm", "-rf", path], CLEANUP_S)
+        if r.code != 0:
+            logger.warning("removing %s on %s: exit %d: %s", path, host.address, r.code, r.stderr.strip()[-200:])
+        return r.code == 0
 
     @property
     def _dirs_path(self) -> str:
@@ -1901,9 +1908,11 @@ class Coordinator:
         if self._remove(host, path):
             self._note_dir(host, path, gone=True)
 
-    def _discard_left(self) -> None:
+    def _discard_left(self, down: set) -> None:
         """Removes the recorded directories whose removal was never
-        confirmed, but one whose server may still run."""
+        confirmed, but one whose server may still run. down holds the
+        addresses that couldn't be reached in this pass, and aren't tried
+        again in it."""
         hosts = {v.host.address: v.host for v in self.vps.values() if isinstance(v, vp.StandingVantage)}
         hosts[self.server.address] = self.server
         running = {i.get("dir") for i in _read(self._servers_path, {}).values()}
@@ -1912,7 +1921,14 @@ class Coordinator:
             if host is None or e["dir"] in running or not own_dir(e["dir"], self.cfg.run_id):
                 logger.warning("%s on %s can't be removed now", e["dir"], e["host"])
                 continue
-            self._discard(host, e["dir"])
+            if e["host"] in down:
+                continue
+            try:
+                if self._rm(host, e["dir"]):
+                    self._note_dir(host, e["dir"], gone=True)
+            except vp.RemoteError as err:
+                logger.warning("%s: the directories left there wait for the next pass: %s", e["host"], err)
+                down.add(e["host"])
 
     def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost, to: str) -> None:
         """Copies the certificate a ready server wrote, from the test server
@@ -1940,33 +1956,37 @@ class Coordinator:
         """Stops the test-server harnesses the run still records, each only
         while its PID is still that server (is_server), and removes every
         directory left recorded. Returns the PIDs stopped."""
-        stopped = []
+        stopped, down = [], set()
         for pid, info in _read(self._servers_path, {}).items():
             if info.get("host") != self.server.address:
                 logger.warning("server %s on %s isn't on this run's test server; left alone", pid, info.get("host"))
                 continue
             try:
-                argv = self._argv(pid, 30)
+                argv = self._argv(pid, CLEANUP_S)
                 ours = is_server(argv, info, self.cfg.run_id)
                 # An older record has no directory: its server's spec is in it.
                 d = info.get("dir") or (posixpath.dirname(argv[argv.index("--spec") + 1]) if ours else "")
                 if own_dir(d, self.cfg.run_id):
                     self._note_dir(self.server, d)
                 if ours:
-                    if not self._stop_server(pid, info):
+                    if not self._kill_server(pid, info):
                         continue  # still tracked, for the next start
                     stopped.append(pid)
             except vp.RemoteError as e:
-                logger.error("checking survivor %s: %s", pid, e)
-                continue
+                logger.error("%s: the servers left there wait for the next pass: %s", self.server.address, e)
+                down.add(self.server.address)
+                break
             self._track_server(pid, None)
-        self._discard_left()
+        self._discard_left(down)
         return stopped
 
     def _argv(self, handle: str, timeout: float) -> List[str]:
         """The process's arguments on the test server, or [] when there is no
-        such process, or only a zombie."""
+        such process (cat's exit 1), or only a zombie. Any other failure says
+        nothing about the process, and raises RemoteError."""
         r = self.server.run(["cat", f"/proc/{handle}/cmdline"], timeout)
+        if r.code not in (0, 1):
+            raise vp.RemoteError(f"reading process {handle} on {self.server.address}: exit {r.code}")
         return [a for a in r.stdout.split("\x00") if a] if r.code == 0 else []
 
     def _batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation,
@@ -2056,7 +2076,7 @@ class Coordinator:
         v_spec, v_cert = f"{vd}/{tag}.json", f"{vd}/{tag}.crt"
         needs_cert = c.harness.needs_cert
         binary = f"{self._dirs(self.server).bin}/{self.bin_name}"
-        copied = False
+        copied = kept = False
         stopped = True  # no server, nothing to stop
         try:
             self._note_dir(self.server, d)
@@ -2118,6 +2138,7 @@ class Coordinator:
                 self._check_alive(handle, info, out_path, label)
             finally:
                 stopped = self._stop_server(handle, info)
+                kept = not stopped  # tracked, its directory with it
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
             log_errors = [l for l in self.server.read(out_path).decode("utf-8", "replace").splitlines()
                           if l.startswith(ARRIVALS_ERROR)]
@@ -2125,7 +2146,8 @@ class Coordinator:
             self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
             # Nothing is kept: each server's certificate, key and logs are
             # its own.
-            self._discard(self.server, d)
+            if not kept:
+                self._discard(self.server, d)
             if copied:
                 self._discard(host, vd)
         if log_errors:
@@ -2153,6 +2175,14 @@ class Coordinator:
             raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended: {said}")
 
     def _stop_server(self, handle: str, info: dict) -> bool:
+        """_kill_server, with a host that can't be asked as unconfirmed."""
+        try:
+            return self._kill_server(handle, info)
+        except vp.RemoteError as e:
+            logger.error("stopping test-server harness %s: %s", handle, e)
+            return False
+
+    def _kill_server(self, handle: str, info: dict) -> bool:
         """Kills the test-server harness info records and confirms it is
         gone: its PID has no process, or another's. The PID is checked before
         each signal, so a process that got it since is never signalled.
@@ -2172,16 +2202,12 @@ class Coordinator:
                     return False
                 self.sleep(min(STOP_POLL_S, max(0.0, until - self.mono())))
 
-        try:
-            gone = False
-            for force in (False, True):
-                gone = gone or not running(STOP_WAIT_S)
-                if not gone:
-                    self.server.kill(handle, force=force)
-                    gone = gone_within(STOP_WAIT_S)
-        except vp.RemoteError as e:
-            logger.error("stopping test-server harness %s: %s", handle, e)
-            return False
+        gone = False
+        for force in (False, True):
+            gone = gone or not running(STOP_WAIT_S)
+            if not gone:
+                self.server.kill(handle, force=force)
+                gone = gone_within(STOP_WAIT_S)
         if gone:
             self._track_server(handle, None)
         return gone

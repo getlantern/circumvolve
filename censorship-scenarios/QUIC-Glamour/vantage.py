@@ -74,7 +74,7 @@ class RemoteHost(ABC):
     @abstractmethod
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         """Runs argv to completion within timeout; RemoteError if it can't
-        be run or doesn't finish."""
+        be run, doesn't finish, or its exit code never arrives."""
 
     @abstractmethod
     def put(self, path: str, data: bytes, mode: int = 0o600) -> None:
@@ -232,6 +232,10 @@ class SSHHost(RemoteHost):
                 if not drained:
                     time.sleep(0.05)
             code = ch.recv_exit_status()
+            if code < 0:
+                # paramiko's -1: the channel closed with no exit status, so
+                # the command's outcome is unknown.
+                raise RemoteError(f"ssh {self.address}: {command[:80]}: the connection dropped before it exited")
         except RemoteError:
             self.close()
             raise
