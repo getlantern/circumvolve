@@ -253,6 +253,8 @@ def build(args) -> tuple:
         settings = evaluator.settings_from_dict(sc)
     except ValueError as e:
         raise SystemExit(str(e))
+    if approval is not None:
+        check_covers(settings, *approval[:2])
     # The scenario's deadline, frozen in the run's settings, and OpenEvolve's
     # timeout beyond it, both from the ladder's size.
     sc["deadline_s"] = evaluator.deadline_s(settings)
@@ -321,6 +323,28 @@ def live_approval(args) -> tuple:
     if not getattr(args, "out", None):
         raise SystemExit("a live run needs --out: its approval and records live in the run's directory")
     return runs, hours, who
+
+
+def check_covers(settings, runs: int, hours: float) -> None:
+    """Refuses an approval the coordinator could dispatch nothing under:
+    every spec would come back void, and the search would spend its model
+    calls and ladder runs for nothing."""
+    import coordinator
+    import live
+
+    ls = live.live_settings(settings.live)
+    hosts, remote = (settings.path(p) for p in (ls.hosts_file, ls.remote_bin or
+                                                harnesses.get(settings.harness).remote_bin))
+    if not (os.path.exists(hosts) and os.path.exists(remote)):
+        return  # the snapshot refuses the run, and says why
+    try:
+        least_runs, least_hours = coordinator.run_minimum(settings, hosts, remote)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if runs < least_runs or hours < least_hours:
+        raise SystemExit(f"the approval of {runs} runs and {hours:g} VPS-hours can't cover this run's first spec: with "
+                         f"its settings, hosts and harness it needs at least {least_runs} runs and {least_hours:g} "
+                         "VPS-hours")
 
 
 def main(argv=None):

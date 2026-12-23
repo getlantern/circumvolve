@@ -1191,22 +1191,98 @@ def test_make_config_needs_an_approval_and_records_the_seed(tmp_path):
     def opener(p, *a, **kw):
         return real_open(str(conf) if p == os.path.join(make_config.HERE, "config.yaml") else p, *a, **kw)
 
+    # Under what the run's first spec needs, nothing is created, and the
+    # least is named: a spec's worst case in runs, and an instance's at each
+    # vantage point.
+    runs, hours = co.run_minimum(evaluator.settings_from_dict({**cfg["scenario_config"], **LIVE}), str(hosts), str(remote))
+    assert runs == 54
+    for a, b in ((53, 2.0), (54, round(hours - 0.01, 2))):
+        with mock.patch("builtins.open", opener), \
+                pytest.raises(SystemExit, match=f"needs at least 54 runs and {hours:g} VPS-hours"):
+            make_config.main(base + ["--approve-runs", str(a), "--approve-vps-hours", str(b), "--approver", "adam"])
+        assert not (tmp_path / "run").exists()
+
     with mock.patch("builtins.open", opener), \
             mock.patch.object(middlebox, "image_ids", return_value={"x": "y"}), \
             mock.patch.object(make_config, "vocab", return_value="{}"), \
             mock.patch.object(evaluator, "why_not_run", return_value=None), \
             mock.patch.object(middlebox, "harness_binary", return_value=str(remote)):
-        make_config.main(base + ["--approve-runs", "50", "--approve-vps-hours", "2", "--approver", "adam"])
+        make_config.main(base + ["--approve-runs", "54", "--approve-vps-hours", "2", "--approver", "adam"])
     run = tmp_path / "run"
     with real_open(run / "snapshot" / "settings.json") as f:
         seed = json.load(f)["live"]["sample_seed"]
     assert seed > 0
     a = co.current_approval(str(run))
-    assert a["runs"] == 50 and a["vps_hours"] == 2 and a["approver"] == "adam"
+    assert a["runs"] == 54 and a["vps_hours"] == 2 and a["approver"] == "adam"
     for m in ("live.py", "coordinator.py", "vantage.py"):
         assert (run / "code" / m).exists()
     out = yaml.safe_load(real_open(run / "config.yaml"))
     assert "in country" in out["prompt"]["system_message"] and "`gfw-2025`" in out["prompt"]["system_message"]
+
+
+@pytest.mark.parametrize("size, kw, one", [
+    (66117794, {}, False), (66117794, {}, True), (80 << 20, {}, False), (3, {"runs": 1}, False),
+    (66117794, {"runs": 5, "late_margin_s": 9.0}, False),
+])
+def test_the_minimum_approval_provisions_every_vantage_point(tmp_path, size, kw, one):
+    s = live.live_settings(kw)
+    n = 0
+
+    def at(runs, hours, phase, skew=0.0):
+        nonlocal n
+        n += 1
+        clock = Clock(1_000_020.0 + phase)  # wherever in a minute it starts
+        ecs = FakeEcs(clock)
+        ecs.skew = skew
+        t = make(tmp_path / str(n), settings=s, approval=(runs, hours), one_vantage=one, clock=clock, ecs=ecs)
+        t.c.cfg.remote_bin = b"x" * size
+        t.c._bin_sha = hashlib.sha256(t.c.cfg.remote_bin).hexdigest()
+        return t, t.c.evaluate(CANDIDATE, "h")
+
+    t = make(tmp_path / "cfg", settings=s, one_vantage=one)
+    t.c.cfg.remote_bin = b"x" * size
+    runs, hours = t.c.cfg.minimum_approval([v for v in (t.c.primary, t.c.confirm) if v])
+    for phase, skew in ((0, 0), (0.5, 0), (31, 2), (59.5, -2), (59.5, 0)):
+        t, out = at(runs, hours, phase, skew)
+        assert out.get("success_rate") == 1.0 and t.ecs.n == (1 if one else 2), out
+    # Under it: a run short is never dispatched, and less time provisions
+    # nothing once the rounding and the clocks' allowance are used up.
+    assert at(runs - 1, hours, 0)[1]["limit_reached"]
+    t, out = at(runs, hours - (1 if one else 2) * (60 + co.CLOCK_SKEW_S + 20) / 3600, 0)
+    assert out["limit_reached"] and t.ecs.n == 0
+
+
+def test_a_standing_run_needs_no_vps_hours(tmp_path):
+    t = make(tmp_path, country="ru")
+    assert t.c.cfg.minimum_approval([t.c.primary, t.c.confirm]) == (2 * 2 * 3 * 3, 0.0)
+
+
+def test_no_approval_helps_a_window_too_short_for_a_batch(tmp_path):
+    t = make(tmp_path, settings=ls(instance_window_h=0.5))
+    with pytest.raises(ValueError, match="instance_window_h"):
+        t.c.cfg.minimum_approval([t.c.primary])
+
+
+def test_approve_warns_but_always_records(live_run, tmp_path, capsys):
+    run = live_run.run_dir
+    argv = lambda runs, h: ["approve", run, "--runs", str(runs), "--vps-hours", str(h), "--approver", "op"]  # noqa: E731
+    least = co.run_minimum(live_run.settings, live_run.live_file("hosts.yaml"), live_run.live_file("glamour-eval"))
+    assert co.main(argv(*least)) == 0
+    assert "warning" not in capsys.readouterr().err
+    # What is used already counts.
+    b = co.Budget(run)
+    b.spend(b.reserve(3), 3)
+    assert co.main(argv(*least)) == 0
+    assert "3 runs and 0.00 VPS-hours are used" in capsys.readouterr().err
+    # A cut is taken whatever it leaves.
+    assert co.main(argv(1, 0.1)) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["runs"] == 1 and "may not cover the run's next spec" in err
+    assert co.current_approval(run)["vps_hours"] == 0.1
+    # And when the check itself can't be made.
+    os.unlink(live_run.live_file("glamour-eval"))
+    assert co.main(argv(2, 0.2)) == 0
+    assert "couldn't be checked" in capsys.readouterr().err and co.current_approval(run)["runs"] == 2
 
 
 def test_no_run_is_dispatched_past_its_reservation(tmp_path):
@@ -3525,13 +3601,11 @@ DAMAGE = {"torn": '{"1": {"ho', "a list": "[]", "no host": '{"1": {"dir": "/x"}}
 def _damage(t, name, how):
     path = os.path.join(t.run_dir, "live", name)
     with open(path, "w") as f:
-        f.write(DAMAGE.get(how, "{}"))
-    if how == "unreadable":
-        os.chmod(path, 0)
+        f.write(DAMAGE[how])
     return path
 
 
-@pytest.mark.parametrize("how", [*DAMAGE, "unreadable"])
+@pytest.mark.parametrize("how", DAMAGE)
 @pytest.mark.parametrize("name", ["servers.json", "dirs.json"])
 def test_a_damaged_record_is_reported_and_kept(tmp_path, capsys, name, how):
     t = make(tmp_path)
@@ -3547,9 +3621,8 @@ def test_a_damaged_record_is_reported_and_kept(tmp_path, capsys, name, how):
         assert f"{name}.damaged-" in one and one in err
         assert json.loads(out)["unresolved"] == [] and left not in t.ecs.instances, "instances are deleted all the same"
     aside = one.split("damaged record ")[1]
-    os.chmod(aside, 0o600)
     with open(aside) as f:
-        assert f.read() == DAMAGE.get(how, "{}")
+        assert f.read() == DAMAGE[how]
     os.unlink(aside)
     assert clean.sweep_run()["servers_left"] == []
 
@@ -3600,6 +3673,84 @@ def test_a_damaged_record_that_cant_be_set_aside_is_reported(tmp_path):
             t.c._track_server("1", {"host": "h"})
     with open(path) as f:
         assert f.read() == DAMAGE["torn"]
+
+
+def _unreadable(path, times):
+    """Opening path fails this many times, as when the process has too many
+    files open. Returns what is left of them."""
+    real, left = open, [times]
+
+    def opener(f, *a, **kw):
+        if f == path and left[0]:
+            left[0] -= 1
+            raise OSError(24, "Too many open files")
+        return real(f, *a, **kw)
+
+    return mock.patch("builtins.open", opener), left
+
+
+@pytest.mark.parametrize("name", ["servers.json", "dirs.json"])
+def test_a_record_that_cant_be_read_isnt_damaged(tmp_path, capsys, name):
+    t = make(tmp_path)
+    d = f"{BASE}/runs/r1/b-0a"
+    t.c._track_server("7", {"host": t.server.address, "binary": "/b", "ports": "1", "dir": d})
+    t.c._note_dir(t.server, d)
+    before, path = _records(t), os.path.join(t.run_dir, "live", name)
+    # Tried again: a passing error changes nothing.
+    patch, left = _unreadable(path, 1)
+    with patch, mock.patch.object(co, "READ_RETRY_S", 0.0):
+        assert t.c._recorded(path) and left == [0]
+    # A lasting one is raised and reported, the file as it was, after the
+    # instances are deleted: by a sweep, and by a start.
+    _leftover(t, "a")
+    clean = co.Cleanup(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                       mono=t.clock)
+    patch, _ = _unreadable(path, 10 ** 6)
+    with patch, mock.patch.object(co, "READ_RETRY_S", 0.0), mock.patch.object(co, "for_cleanup", lambda run_dir: clean):
+        with pytest.raises(OSError):
+            t.c._recorded(path)
+        assert co.main(["sweep", t.run_dir]) == 1 and t.ecs.instances == {}
+        assert any(path in x and "Too many open files" in x for x in json.loads(capsys.readouterr().out)["servers_left"])
+        _leftover(t, "b")
+        _restart(t)
+        assert t.ecs.instances == {}
+    assert co._damaged(path) == [] and _records(t)[name == "dirs.json"] == before[name == "dirs.json"]
+    assert clean.sweep_run()["servers_left"] == []
+
+
+def test_a_damaged_port_table_is_never_without_a_file(tmp_path):
+    clock = Clock()
+    p = co.PortTable(str(tmp_path / "ports.json"), 20000, 20010, 190.0, clock=clock, sleep=clock.sleep)
+    with open(p.path, "w") as f:
+        f.write("{torn")
+    # Stopped before the resting table is written: the damaged one is still
+    # there, so no port is taken for free, and the next try rests them all.
+    with mock.patch.object(live, "write_json", side_effect=OSError(28, "No space left")), pytest.raises(OSError):
+        p.try_lease("k", 3, 10.0)
+    with open(p.path) as f:
+        assert f.read() == "{torn"
+    assert co._damaged(p.path) == [] and p.try_lease("k", 3, 10.0) is None
+    # And killed there, with no cleanup of its own.
+    with open(p.path, "w") as f:
+        f.write("{torn")
+    with mock.patch.object(live, "write_json", side_effect=KeyboardInterrupt), \
+            mock.patch.object(co.os, "unlink"), pytest.raises(KeyboardInterrupt):
+        p.try_lease("k", 3, 10.0)
+    assert p.try_lease("k", 3, 10.0) is None
+
+
+def test_a_port_table_that_cant_be_read_is_left_alone(tmp_path):
+    clock = Clock()
+    p = co.PortTable(str(tmp_path / "ports.json"), 20000, 20010, 190.0, clock=clock, sleep=clock.sleep)
+    p.try_lease("k", 3, 10.0)
+    with open(p.path) as f:
+        before = f.read()
+    patch, _ = _unreadable(p.path, co.READ_TRIES)
+    with patch, mock.patch.object(co, "READ_RETRY_S", 0.0), pytest.raises(OSError):
+        p.try_lease("k", 3, 10.0)
+    with open(p.path) as f:
+        assert f.read() == before
+    assert co._damaged(p.path) == []
 
 
 def test_a_damaged_port_table_rests_every_port(tmp_path):

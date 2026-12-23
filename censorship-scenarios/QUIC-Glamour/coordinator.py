@@ -85,6 +85,7 @@ import os
 import posixpath
 import random
 import re
+import shutil
 import signal
 import socket
 import socketserver
@@ -302,14 +303,34 @@ def _damaged(path: str) -> List[str]:
     return sorted(os.path.join(d, n) for n in names if n.startswith(name + ".damaged-"))
 
 
-def _read_or_set_aside(path: str, fields: tuple = ()) -> Dict[str, dict]:
+# How often, and how far apart, a file that can't be read is tried.
+READ_TRIES, READ_RETRY_S = 3, 0.1
+
+
+def _contents(path: str) -> bytes:
+    """The file's bytes. An error reading it says nothing of what it holds:
+    it is tried again, and then raised."""
+    for left in reversed(range(READ_TRIES)):
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if not left:
+                raise
+            time.sleep(READ_RETRY_S)
+
+
+def _read_or_set_aside(path: str, fields: tuple = (), instead: Optional[dict] = None) -> Dict[str, dict]:
     """A record of what is left on a host, {} only when there is no file.
-    One that can't be read, or whose entries lack fields, is renamed, never
-    overwritten, and reported from then on (_damaged). Called with path's
-    lock."""
+    One that doesn't parse, or whose entries lack fields, is set aside,
+    never overwritten, and reported from then on (_damaged). With instead,
+    that takes its place in one step, so there is never a moment without a
+    file. One that can't be read raises OSError, and stays as it is. Called
+    with path's lock."""
     try:
-        with open(path, encoding="utf-8") as f:
-            got = json.load(f)
+        got = json.loads(_contents(path))
         if isinstance(got, dict) and all(
                 isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k] for k in fields)
                 and isinstance(e.get("dir", ""), str) for e in got.values()):
@@ -317,12 +338,20 @@ def _read_or_set_aside(path: str, fields: tuple = ()) -> Dict[str, dict]:
         why = "not a record"
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as e:
+    except ValueError as e:
         why = str(e)
     aside = f"{path}.damaged-{uuid.uuid4().hex[:8]}"
-    os.rename(path, aside)
-    logger.error("%s can't be read (%s): set aside as %s. What it recorded may still be on the hosts", path, why, aside)
-    return {}
+    if instead is None:
+        os.rename(path, aside)
+    else:
+        shutil.copy2(path, aside)
+        try:
+            live.write_json(path, instead)
+        except BaseException:
+            os.unlink(aside)  # the damaged one is still in place, for the next try
+            raise
+    logger.error("%s is damaged (%s): set aside as %s. What it recorded may still be on the hosts", path, why, aside)
+    return instead or {}
 
 
 class PortTable:
@@ -348,12 +377,7 @@ class PortTable:
         """The table, called with its lock. A damaged one is set aside, and
         every port then rests a full cooldown: which of them a censor still
         blocks isn't known any more."""
-        aside = _damaged(self.path)
-        table = _read_or_set_aside(self.path)
-        if len(_damaged(self.path)) > len(aside):
-            table = {RESTING: {"until": self.clock() + self.cooldown_s}}
-            live.write_json(self.path, table)
-        return table
+        return _read_or_set_aside(self.path, instead={RESTING: {"until": self.clock() + self.cooldown_s}})
 
     @staticmethod
     def _held_until(entry) -> float:
@@ -604,6 +628,9 @@ CREATED_BEFORE_S = 1.0
 # Charged beyond each instance's auto-release: Alibaba may round the time
 # or release a little late.
 CHARGE_MARGIN_S = 120.0
+# How far the provider's clock may be from ours, read a moment apart and to
+# the second, for an approval that covers just what a run needs.
+CLOCK_SKEW_S = 10.0
 
 
 class Budget:
@@ -972,6 +999,39 @@ class Config:
     def deploy_s(self) -> float:
         return deploy_s(len(self.remote_bin))
 
+    @property
+    def prior_onset_s(self) -> float:
+        """The onset a late exchange waits before any is measured: the
+        country's rung's modelled one."""
+        return ladder.RUNGS[live.GATE_RUNG[self.country]].onset_s
+
+    def work_s(self, onset_s: float, deploys: int) -> float:
+        """The lifetime a batch needs of an instance: any deployments left,
+        the batch with its late margin, and a margin before the provider's
+        release."""
+        return self.batch_s(onset_s + self.ls.late_margin_s) + deploys * self.deploy_s() + AUTO_RELEASE_MARGIN_S
+
+    def new_instance_s(self, onset_s: float, deploys: int) -> float:
+        """The lifetime a new instance needs: its provisioning, then
+        work_s."""
+        return self.ls.provision_timeout_s + self.work_s(onset_s, deploys)
+
+    def minimum_approval(self, vantages: List[vp.VantagePoint]) -> tuple:
+        """The least (runs, VPS-hours) under which the run's first spec can
+        be admitted and every vantage point provisioned, as reserve() and
+        _release_by judge them. Each instance is charged its window, cut to
+        a whole minute, and CHARGE_MARGIN_S. ValueError when no approval
+        would do."""
+        slots = sum(1 for v in vantages if v.provisioned)
+        # Uploaded to the instance and to the test server.
+        need = max(self.new_instance_s(self.prior_onset_s, 2), vp.MIN_AUTO_RELEASE.total_seconds()) + CLOCK_SKEW_S
+        window = min(self.ls.instance_window_h, self.ls.teardown_after_h) * 3600
+        if slots and need + 60 > window:
+            raise ValueError(f"an instance may need {(need + 60) / 3600:.2f} hours for its provisioning, its uploads and "
+                             f"one batch, and live.instance_window_h and live.teardown_after_h allow {window / 3600:g}")
+        hours = slots * (need + 60 + CHARGE_MARGIN_S) / 3600
+        return self.worst_runs(len(vantages)), math.ceil(hours * 100) / 100
+
     def worst_runs(self, vantages: int = 2) -> int:
         """The most runs one spec can dispatch: three specs, k runs each,
         every batch retried, at each of the run's vantage points."""
@@ -1016,7 +1076,7 @@ class Coordinator:
         self.ports = ports
         self.budget = Budget(cfg.run_dir, clock, mono)
         self.onsets = Onsets(cfg.run_dir, cfg.ls.onset_window_s,
-                             ladder.RUNGS[live.GATE_RUNG[cfg.country]].onset_s, clock)
+                             cfg.prior_onset_s, clock)
         self.held: Dict[str, _Held] = {}
         self._lock = threading.RLock()
         self._vp_locks = {n: threading.Lock() for n in self.vps}
@@ -1145,10 +1205,10 @@ class Coordinator:
         for path, kind in ((self._servers_path, "server "), (self._dirs_path, "")):
             try:
                 left += [kind + k for k in self._recorded(path)]
+                # Reported until someone has looked into them and removed them.
+                left += [f"damaged record {p}" for p in _damaged(path)]
             except OSError as e:
                 left.append(f"{path}: {e}")
-            # Reported until someone has looked into them and removed them.
-            left += [f"damaged record {p}" for p in _damaged(path)]
         return left
 
     def _recorded(self, path: str) -> Dict[str, dict]:
@@ -1638,7 +1698,7 @@ class Coordinator:
         auto_s = release_by - now
         # The floor holds by both clocks: acquire() checks it against the
         # later one, which it is given (Coordinator._acquire).
-        need = self.cfg.ls.provision_timeout_s + self._work_s(v, None)
+        need = self.cfg.new_instance_s(self.onsets.largest(v.name), self._deploys_left(None))
         if release_by - later >= floor and release_by - later < need:
             raise LimitReached(f"{v.name} could run only {(release_by - later) / 60:.0f} more minutes within the run's "
                                f"VPS-hours, window and teardown deadline, and provisioning it, deploying "
@@ -1650,11 +1710,8 @@ class Coordinator:
         return now + auto_s
 
     def _work_s(self, v: vp.VantagePoint, h: Optional[_Held]) -> float:
-        """The lifetime a batch at v needs of h, or of a new instance: any
-        deployment left, the batch with its late margin, and a margin before
-        the provider's release."""
-        late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
-        return self.cfg.batch_s(late) + self._deploy_left(h) + AUTO_RELEASE_MARGIN_S
+        """The lifetime a batch at v needs of h, or of a new instance."""
+        return self.cfg.work_s(self.onsets.largest(v.name), self._deploys_left(h))
 
     def _reusable(self, v: vp.VantagePoint) -> Optional[_Held]:
         """The held host a batch at v would run from, or None when _acquire
@@ -1886,10 +1943,13 @@ class Coordinator:
             return r
         return {"void": f"{v.name}: still void after {len(whys)} batches: " + " | ".join(whys)}
 
+    def _deploys_left(self, h: Optional[_Held]) -> int:
+        """The hosts still to be sent the harness before a batch on h: it,
+        and the test server."""
+        return (h is None or not h.prepared) + (not self.server_prepared)
+
     def _deploy_left(self, h: Optional[_Held]) -> float:
-        """The longest deploying the harness may still take before a batch
-        on h: to it, and to the test server, where either lacks it."""
-        return self.cfg.deploy_s() * ((h is None or not h.prepared) + (not self.server_prepared))
+        return self.cfg.deploy_s() * self._deploys_left(h)
 
     def _batch_need(self, v: vp.VantagePoint, late: float) -> float:
         """The longest a batch at v can take, the provisioning and the
@@ -2594,6 +2654,42 @@ class Client:
             return {"void": f"the coordinator at {self.path} couldn't be reached: {e}"}
 
 
+def run_minimum(s, hosts_file: str, remote_bin: str) -> tuple:
+    """The least approval (runs, VPS-hours) a live run with settings s, this
+    hosts file and this harness binary can start with
+    (Config.minimum_approval). It reaches no host and no provider."""
+    import yaml
+
+    ls = live.live_settings(s.live)
+    with open(hosts_file, encoding="utf-8") as f:
+        hosts = vp.load_hosts(yaml.safe_load(f) or {}, s.country, ls.provision_timeout_s)
+    with open(remote_bin, "rb") as f:
+        cfg = Config(s.run_id, "", s.country, s.forbidden_domain, s.transfer_bytes, s.path_mtu, ls, b"", f.read(),
+                     harnesses.get(s.harness))
+    return cfg.minimum_approval([v for v in (hosts.primary, hosts.confirm) if v is not None])
+
+
+def _too_small(run_dir: str, rec: dict) -> str:
+    """What `approve` warns of: an approval that leaves less than the run's
+    next spec may need, beside what is used and charged already. Only a
+    warning, as a cut is always taken, and instances the run holds are paid
+    for."""
+    import snapshot
+
+    try:
+        snap = snapshot.open_run(run_dir)
+        runs, hours = run_minimum(snap.settings, snap.live_file("hosts.yaml"), snap.live_file(snap.settings.harness))
+        b = Budget(run_dir)
+        used_runs, used_hours = b.state["runs_used"], b.vps_hours(time.time())
+    except Exception as e:
+        return f"whether the approval covers the run's next spec couldn't be checked: {e}"
+    if rec["runs"] >= used_runs + runs and rec["vps_hours"] >= used_hours + hours:
+        return ""
+    return (f"the approval is recorded, but may not cover the run's next spec: {used_runs} runs and {used_hours:.2f} "
+            f"VPS-hours are used or charged already, and a spec with no instance held needs {runs} runs and "
+            f"{hours:g} VPS-hours more")
+
+
 def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
                   ssh: Optional[Callable[..., vp.RemoteHost]] = None) -> Coordinator:
     """The coordinator of a live run, from its frozen snapshot: settings,
@@ -2683,7 +2779,11 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO)
     run_dir = os.path.abspath(a.run_dir)
     if a.cmd == "approve":
-        print(json.dumps(approve(run_dir, a.runs, a.vps_hours, a.approver, a.note)))
+        rec = approve(run_dir, a.runs, a.vps_hours, a.approver, a.note)
+        print(json.dumps(rec))
+        why = _too_small(run_dir, rec)
+        if why:
+            print(f"warning: {why}", file=sys.stderr)
         return 0
     if a.cmd == "report":
         out = {"gate": live.Records(run_dir).report()}
