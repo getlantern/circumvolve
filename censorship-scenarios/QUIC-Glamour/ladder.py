@@ -155,17 +155,28 @@ _TIMEOUTS = ("timeout", "deadline exceeded")
 _REFUSALS = ("refused", "unreachable")
 
 
-def drop_failure(run: dict) -> bool:
+def closed_early(run: dict, late_after_s: float) -> bool:
+    """A glamour-eval run whose connection closed during a late wait too
+    short for a cut connection to have idled out. The harness doesn't say
+    what closed it, and a drop is silent, so something else did, the
+    harness, the server or the path: neither a block nor the spec's
+    failure."""
+    return run.get("stage") == "late" and harnesses.ONE_FLOW in (run.get("error") or "").lower() and \
+        not harnesses.idled_out(late_after_s)
+
+
+def drop_failure(run: dict, late_after_s: float) -> bool:
     """A run that sent traffic and then failed the way a censor's drop
     fails it: at the handshake, the transfer or the late exchange, by a
     timeout, not a refusal. glamour-eval's connection, cut by a block,
     idles out during a long late wait, and its late exchange then reports
-    the closed connection, not a timeout: that counts too, when the run
-    lasted long enough to idle out. The caller checks that the server
-    outlived the run (middlebox.run_batch, Coordinator._check_alive)."""
+    the closed connection, not a timeout: that counts too, when the wait it
+    was given, late_after_s, was itself long enough to idle out in. The
+    caller checks that the server outlived the run (middlebox.run_batch,
+    Coordinator._check_alive)."""
     err = (run.get("error") or "").lower()
     if run.get("stage") == "late" and harnesses.ONE_FLOW in err:
-        return run.get("wire_bytes_out", 0) > 0 and run.get("elapsed_ms", 0) >= harnesses.HY2_IDLE_S * 1000
+        return run.get("wire_bytes_out", 0) > 0 and harnesses.idled_out(late_after_s)
     return (
         run.get("stage") in ("handshake", "transfer", "late")
         and run.get("wire_bytes_out", 0) > 0
@@ -174,18 +185,19 @@ def drop_failure(run: dict) -> bool:
     )
 
 
-def blocked_by(run: dict, flows: Dict[str, List[middlebox.Verdict]]) -> bool:
+def blocked_by(run: dict, flows: Dict[str, List[middlebox.Verdict]], late_after_s: float) -> bool:
     """The rung blocked this run: it failed as a drop fails a run, and the
     rung's own log records a packet of its flow dropped. A trigger alone
     (gfw-2025 schedules its block and lets the Initial through) isn't one:
     the drop of a later packet is."""
-    return drop_failure(run) and any(v.kind == middlebox.BLOCK for v in flows.get(flow(run), []))
+    return drop_failure(run, late_after_s) and any(v.kind == middlebox.BLOCK for v in flows.get(flow(run), []))
 
 
 NEGATIVE, POSITIVE, CANDIDATE = "blocked control", "allowed control", "candidate"
 
 
-def control_void(label: str, result: dict, k: int, verdicts: List[middlebox.Verdict], mtu: int) -> Optional[str]:
+def control_void(label: str, result: dict, k: int, verdicts: List[middlebox.Verdict], mtu: int,
+                 late_after_s: float) -> Optional[str]:
     """Why a control voids its rung's batch, or None when it went the right
     way."""
     runs = result["runs"]
@@ -194,10 +206,10 @@ def control_void(label: str, result: dict, k: int, verdicts: List[middlebox.Verd
         if len(runs) != k:
             return f"the blocked control made {len(runs)} of {k} runs"
         for r in runs:
-            if not drop_failure(r):
+            if not drop_failure(r, late_after_s):
                 return (f"a blocked-control run didn't fail as a drop fails it ({summary([r])}): "
                         "the censor isn't what stopped it, or nothing did")
-            if not blocked_by(r, flows):
+            if not blocked_by(r, flows, late_after_s):
                 return f"the rung's log records no drop on the blocked control's flow {flow(r)}"
         return None
     if label == POSITIVE and success_rate(runs, k, mtu) < 1:
@@ -214,7 +226,7 @@ def summary(runs: List[dict]) -> str:
 
 
 def judge(rung: Rung, candidate: dict, verdicts: List[middlebox.Verdict], k: int, mtu: int,
-          uses: List[str]) -> dict:
+          uses: List[str], late_after_s: float) -> dict:
     """The candidate's result on a rung with valid controls: its success
     rate, whether it passed (at least half its runs, §19.9), and labels
     for the verdicts a measurement doesn't back:
@@ -236,7 +248,7 @@ def judge(rung: Rung, candidate: dict, verdicts: List[middlebox.Verdict], k: int
     # (glamour's client keeps no per-operation record), so this rests on
     # the vocabulary the spec uses, and says so.
     used = [f"{u} ({APPROXIMATED[u]})" for u in sorted(set(uses)) if u in APPROXIMATED]
-    if rung.name == "gfw-2025" and used and any(blocked_by(r, flows) for r in runs):
+    if rung.name == "gfw-2025" and used and any(blocked_by(r, flows, late_after_s) for r in runs):
         out["approximation"] = (
             "the spec uses " + ", ".join(used) + ": CensorLab's parser sees through these and the GFW "
             "doesn't (§4.8), so this block may be stricter than the GFW's verdict, not a measured one. "

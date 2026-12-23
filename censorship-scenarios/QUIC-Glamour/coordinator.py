@@ -142,7 +142,10 @@ CLEANUP_S = 10.0
 HASH_S = 60.0
 # How long each command preparing a host's directories may take, and how
 # many there are.
-SETUP_S, SETUP_CALLS = 30.0, 4
+SETUP_S, SETUP_CALLS = 30.0, 5
+# How long a shutdown waits for the evaluations it stopped to clean up after
+# themselves: past a spawn (SPAWN_S) and stopping its server.
+DRAIN_S = 60.0
 # The coordinator's directory on a host, in the SSH user's home: bin/ holds
 # the harnesses, under their hashes, and runs/<run_id>/ the run's files.
 HOST_DIR = ".quic-glamour"
@@ -164,17 +167,21 @@ class HostDirs:
     run: str
 
 
-def not_private(report: str, *owners: str) -> Optional[str]:
-    """Why a directory, as DIRS_CMD reports it, could be changed by a user
-    other than its owners (uids), or None."""
+def not_private(report: str, *owners: str, home: bool = False) -> Optional[str]:
+    """Why a directory, as DIRS_CMD reports it, isn't its owners' (uids)
+    alone, 0700, or None. The SSH user's home need only be one no other user
+    can write to."""
     kind, _, rest = report.partition("|")
     owner, _, mode = rest.partition("|")
     if kind != "directory":
         return f"is a {kind or 'thing that cannot be read'}, not a directory"
     if owner not in owners:
         return f"belongs to uid {owner}, not {owners[0]}"
-    if not re.fullmatch(r"[0-7]+", mode) or int(mode, 8) & 0o022:
+    bits = int(mode, 8) & 0o777 if re.fullmatch(r"[0-7]+", mode) else 0o777
+    if bits & 0o022:
         return f"is writable by its group or others (mode {mode})"
+    if bits != 0o700 and not home:
+        return f"isn't private (mode {mode}, not 700)"
     return None
 
 
@@ -190,6 +197,19 @@ def deploy_s(size: int) -> float:
 def own_dir(path: str, run_id: str) -> bool:
     rid = re.escape(run_id)
     return re.fullmatch(rf"(/tmp/qg-{rid}|/(?:[^/]+/)*{re.escape(HOST_DIR)}/runs/{rid})/b-[0-9a-f]+", path) is not None
+
+
+def is_server(argv: List[str], info: dict, run_id: str) -> bool:
+    """Whether a process's arguments are those of the server info records:
+    by the directory its spec is in, which no other server ever has. A
+    record from before that was kept must be this run's by its spec's
+    directory, and name the same binary and ports."""
+    if "server" not in argv or "--spec" not in argv[:-1]:
+        return False
+    d = posixpath.dirname(argv[argv.index("--spec") + 1])
+    if info.get("dir"):
+        return d == info["dir"]
+    return own_dir(d, run_id) and info.get("binary") in argv and info.get("ports") in argv
 
 
 class LimitReached(Exception):
@@ -815,7 +835,7 @@ class Onsets:
 
 # Judging a batch.
 
-def control_void(label: str, runs: List[dict], k: int, mtu: int) -> Optional[str]:
+def control_void(label: str, runs: List[dict], k: int, mtu: int, late_after_s: float) -> Optional[str]:
     """Why a control voids its batch, or None. A real censor keeps no log we
     can read, so the blocked control must only fail as a drop fails a run;
     the framing builtin must pass every run (§19.4)."""
@@ -825,7 +845,7 @@ def control_void(label: str, runs: List[dict], k: int, mtu: int) -> Optional[str
         for r in runs:
             if ladder.succeeded(r, mtu):
                 return "the empty spec passed: the censor isn't blocking this path now"
-            if not ladder.drop_failure(r):
+            if not ladder.drop_failure(r, late_after_s):
                 return (f"the empty spec didn't fail as a drop fails it ({ladder.summary([r])}): something "
                         "other than the censor stopped it")
         return None
@@ -913,8 +933,6 @@ class Coordinator:
         self._vp_locks = {n: threading.Lock() for n in self.vps}
         # Why no more instances may be provisioned, once one applies.
         self.stopped: Optional[str] = None
-        if cfg.run_id in ("", ".", "..") or "/" in cfg.run_id:
-            raise ValueError(f"the run ID names a directory on each host: {cfg.run_id!r} can't")
         self.server_prepared = False
         self._bin_sha = hashlib.sha256(cfg.remote_bin).hexdigest()
         self.bin_name = f"{cfg.harness.name}-{self._bin_sha[:16]}"
@@ -925,6 +943,9 @@ class Coordinator:
         self._inflight_cv = threading.Condition()
         # When each open entry may next be resolved: key -> (monotonic, wait).
         self._backoff: Dict[str, tuple] = {}
+        # The evaluations in progress: shutdown waits for them.
+        self._active = 0
+        self._active_cv = threading.Condition()
         # The next periodic sweep: (monotonic time, the wait before it).
         self._next_sweep = (0.0, 0.0)
         self._sweep_ok = True
@@ -1018,7 +1039,18 @@ class Coordinator:
         vantage points couldn't be searched."""
         found = self.sweep(vp.sweep_tags(self.cfg.run_id))
         deleted, unresolved = self._settled(self.budget, found)
-        return {"swept": found, "deleted": deleted, "unresolved": unresolved, "errors": list(self.sweep_errors)}
+        out = {"swept": found, "deleted": deleted, "unresolved": unresolved, "errors": list(self.sweep_errors)}
+        out["servers_left"] = self._sweep_servers()
+        return out
+
+    def _sweep_servers(self) -> List[str]:
+        """After the instances, which cost: stops the test servers the run
+        still records and removes their directories. Returns what is left."""
+        try:
+            self.kill_survivors()
+        except Exception as e:
+            logger.error("stopping survivors: %s", e)
+        return [f"server {pid}" for pid in _read(self._servers_path, {})] + list(_read(self._dirs_path, {}))
 
     def _account(self, v: vp.VantagePoint, tries: int = 3) -> Optional[str]:
         for i in range(tries):
@@ -1137,6 +1169,7 @@ class Coordinator:
                 for v, inst in items:
                     self._take(v, [inst], budget)
                 settle(budget, items)
+        out["servers_left"] = self._sweep_servers()
         return out
 
     def _vantage_for(self, e: dict) -> Optional[vp.VantagePoint]:
@@ -1411,7 +1444,10 @@ class Coordinator:
         """Stops provisioning, waits up to wait_s (the provisioning deadline
         plus a margin, by default) for provisions in flight to finish, then
         releases every held instance and tries to resolve every open
-        entry. Returns the entries still open: each keeps its full charge,
+        entry. Only then, since instances cost and servers don't, it waits
+        up to DRAIN_S for the evaluations in progress, which the stop and
+        their hosts' release cut short, and stops every test server still
+        recorded: none is left listening for a run that has ended. Returns the entries still open: each keeps its full charge,
         keyed by its RunInstances token, for the next start to resolve."""
         wait_s = self.cfg.ls.provision_timeout_s + 30 if wait_s is None else wait_s
         self.halt(why)
@@ -1421,6 +1457,12 @@ class Coordinator:
             detached = self._stop(why)
         self._finish(detached)
         self._resolve_unheld(force=True)
+        with self._active_cv:
+            if not self._active_cv.wait_for(lambda: not self._active, timeout=DRAIN_S):
+                logger.warning("%d evaluations still running after %.0fs; stopping their servers", self._active, DRAIN_S)
+        servers = self._sweep_servers()
+        if servers:
+            logger.error("shutdown leaves test servers or their directories, for the next start or sweep: %s", servers)
         left = self.budget.open_keys()
         if left:
             logger.error("shutdown leaves %d entries open at their full charge, for the next start: %s",
@@ -1492,16 +1534,31 @@ class Coordinator:
         auto_s = release_by - now
         # The floor holds by both clocks: acquire() checks it against the
         # later one, which it is given (Coordinator._acquire).
-        need = self.cfg.batch_s(self.onsets.largest(v.name)) + self._deploy_left(None) + AUTO_RELEASE_MARGIN_S
-        if release_by - later >= floor and auto_s < need:
-            raise LimitReached(f"{v.name} could run only {auto_s / 60:.0f} more minutes within the run's VPS-hours, "
-                               f"window and teardown deadline, and deploying {self.cfg.harness.name} and one batch "
-                               f"may take {need / 60:.0f}")
+        need = self.cfg.ls.provision_timeout_s + self._work_s(v, None)
+        if release_by - later >= floor and release_by - later < need:
+            raise LimitReached(f"{v.name} could run only {(release_by - later) / 60:.0f} more minutes within the run's "
+                               f"VPS-hours, window and teardown deadline, and provisioning it, deploying "
+                               f"{self.cfg.harness.name} and one batch may take {need / 60:.0f}")
         if release_by - later < floor:
             raise LimitReached(f"{v.name} could run only {max(auto_s, 0) / 60:.0f} more minutes within the run's "
                                f"VPS-hours and teardown deadline, under Alibaba Cloud's {floor / 60:.0f}-minute "
                                "minimum auto-release")
         return now + auto_s
+
+    def _work_s(self, v: vp.VantagePoint, h: Optional[_Held]) -> float:
+        """The lifetime a batch at v needs of h, or of a new instance: any
+        deployment left, the batch with its late margin, and a margin before
+        the provider's release."""
+        late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
+        return self.cfg.batch_s(late) + self._deploy_left(h) + AUTO_RELEASE_MARGIN_S
+
+    def _reusable(self, v: vp.VantagePoint) -> Optional[_Held]:
+        """The held host a batch at v would run from, or None when _acquire
+        would provision one. Called with the lock."""
+        h = self.held.get(v.name)
+        if h is None or h.released or h.expires - self.mono() < self._work_s(v, h):
+            return None
+        return h
 
     def _acquire(self, v: vp.VantagePoint) -> _Held:
         """The vantage point's held host, provisioned if none is held or the
@@ -1509,15 +1566,11 @@ class Coordinator:
         vantage point's lock."""
         key, release_by = "", None
         with self._lock:
-            h = self.held.get(v.name)
-            if h is not None and not h.released:
-                need = self.cfg.batch_s(self.onsets.largest(v.name)) + self._deploy_left(h) + AUTO_RELEASE_MARGIN_S
-                if h.expires - self.mono() >= need:
-                    h.busy += 1
-                    return h
-                stale = self._detach(v.name)
-            else:
-                stale = None
+            h = self._reusable(v)
+            if h is not None:
+                h.busy += 1
+                return h
+            stale = self._detach(v.name)
         self._finish([stale])
         with self._lock:
             past = self.teardown_at is not None and self.clock() >= self.teardown_at
@@ -1599,6 +1652,11 @@ class Coordinator:
             # Stopped while it was being provisioned.
             self._release(v.name)
             raise LimitReached(self.stopped)
+        if h.expires - self.mono() < self._work_s(v, h):
+            # Provisioning took longer than allowed for: let go now, before
+            # an upload and runs that its release would cut off.
+            self._release(v.name)
+            raise vp.RemoteError(f"{v.name}: provisioning left too little of the instance's window for a batch")
         return h
 
     def _not_inflight(self, key: str) -> None:
@@ -1616,6 +1674,24 @@ class Coordinator:
 
     def evaluate(self, spec: bytes, content_hash: str, deadline: Optional[float] = None,
                  waiting: Callable[[], bool] = lambda: True) -> dict:
+        """_evaluate, counted for shutdown to wait for."""
+        with self._active_cv:
+            self._active += 1
+        try:
+            return self._evaluate(spec, content_hash, deadline, waiting)
+        finally:
+            with self._active_cv:
+                self._active -= 1
+                self._active_cv.notify_all()
+
+    def _pause(self, wait_s: float) -> None:
+        """Sleeps wait_s, or until the run stops."""
+        while wait_s > 0 and not self.stopped:
+            self.sleep(min(1.0, wait_s))
+            wait_s -= 1.0
+
+    def _evaluate(self, spec: bytes, content_hash: str, deadline: Optional[float],
+                  waiting: Callable[[], bool]) -> dict:
         """The spec's in-country result: {"void": why} when it couldn't be
         scored, else its success rate, its batches and whether it
         confirmed."""
@@ -1670,7 +1746,7 @@ class Coordinator:
         whys = []
         for attempt in range(self.cfg.ls.void_retries + 1):
             if attempt:
-                self.sleep(self.cfg.ls.void_wait_s)
+                self._pause(self.cfg.ls.void_wait_s)
             late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
             if deadline is not None and self.clock() + self._batch_need(v, late) > deadline:
                 return {"void": "the evaluation's deadline leaves no time for a batch at " + v.name
@@ -1712,15 +1788,17 @@ class Coordinator:
         return self.cfg.deploy_s() * ((h is None or not h.prepared) + (not self.server_prepared))
 
     def _batch_need(self, v: vp.VantagePoint, late: float) -> float:
-        """The longest a batch at v can take, its deployments included."""
+        """The longest a batch at v can take, the provisioning and the
+        deployments it would need included."""
         with self._lock:
-            h = self.held.get(v.name)
-            return self.cfg.batch_s(late) + self._deploy_left(None if h is None or h.released else h)
+            h = self._reusable(v)
+            provision = self.cfg.ls.provision_timeout_s if h is None and v.provisioned else 0.0
+            return provision + self.cfg.batch_s(late) + self._deploy_left(h)
 
     def _dirs(self, host: vp.RemoteHost) -> HostDirs:
         """The coordinator's directories on host, made 0700 and checked
         before anything is written or run there. One that exists but is a
-        symlink, another user's or writable by others is refused, never
+        symlink, another user's or open to others is refused, never
         repaired: whoever can change it could swap the harness between its
         check and its run, or read the test server's key. So is a home
         another user, root aside, could replace it in, as sshd's StrictModes
@@ -1738,7 +1816,7 @@ class Coordinator:
 
         def check(paths: List[str], reports: List[str], *owners: str) -> None:
             for i, path in enumerate(paths):
-                why = not_private(reports[i] if i < len(reports) else "", *owners)
+                why = not_private(reports[i] if i < len(reports) else "", *owners, home=path == home)
                 if why:
                     raise vp.RemoteError(f"{host.address}: {path} {why}; nothing is written or run there")
 
@@ -1750,11 +1828,11 @@ class Coordinator:
         home = posixpath.normpath(home)
         check([home], sh(HOME_STAT_CMD, home), uid, "0")
         base = f"{home}/{HOST_DIR}"
-        # The base is checked before anything is made in it.
-        check([base], sh(DIRS_CMD, base), uid)
-        paths = [f"{base}/bin", f"{base}/runs", f"{base}/runs/{self.cfg.run_id}"]
-        check(paths, sh(DIRS_CMD, *paths), uid)
-        got = HostDirs(paths[0], paths[2])
+        run = f"{base}/runs/{self.cfg.run_id}"
+        # Each directory is checked before anything is made in it.
+        for paths in ([base], [f"{base}/bin", f"{base}/runs"], [run]):
+            check(paths, sh(DIRS_CMD, *paths), uid)
+        got = HostDirs(f"{base}/bin", run)
         with self._lock:
             self._host_dirs[host] = got
         return got
@@ -1789,9 +1867,10 @@ class Coordinator:
             raise
         return path
 
-    def _remove(self, host: vp.RemoteHost, path: str) -> None:
-        """Removes a path the coordinator made on a host. A host that won't
-        is only logged: the runs' results stand without it."""
+    def _remove(self, host: vp.RemoteHost, path: str) -> bool:
+        """Removes a path the coordinator made on a host, and returns whether
+        the host confirmed it. One that didn't is only logged: the runs'
+        results stand without it."""
         try:
             r = host.run(["rm", "-rf", path], CLEANUP_S)
             why = "" if r.code == 0 else r.stderr.strip()[-200:]
@@ -1799,6 +1878,41 @@ class Coordinator:
             why = str(e)
         if why:
             logger.warning("removing %s on %s: %s", path, host.address, why)
+        return not why
+
+    @property
+    def _dirs_path(self) -> str:
+        return os.path.join(self.cfg.run_dir, "live", "dirs.json")
+
+    def _note_dir(self, host: vp.RemoteHost, path: str, gone: bool = False) -> None:
+        """Records a server's or client's directory before it is made on a
+        host that outlives the run, until its removal is confirmed: it holds
+        the server's private key."""
+        with _flock(self._dirs_path):
+            got = _read(self._dirs_path, {})
+            key = f"{host.address}:{path}"
+            if gone:
+                got.pop(key, None)
+            else:
+                got[key] = {"host": host.address, "dir": path}
+            live.write_json(self._dirs_path, got)
+
+    def _discard(self, host: vp.RemoteHost, path: str) -> None:
+        if self._remove(host, path):
+            self._note_dir(host, path, gone=True)
+
+    def _discard_left(self) -> None:
+        """Removes the recorded directories whose removal was never
+        confirmed, but one whose server may still run."""
+        hosts = {v.host.address: v.host for v in self.vps.values() if isinstance(v, vp.StandingVantage)}
+        hosts[self.server.address] = self.server
+        running = {i.get("dir") for i in _read(self._servers_path, {}).values()}
+        for e in _read(self._dirs_path, {}).values():
+            host = hosts.get(e["host"])
+            if host is None or e["dir"] in running or not own_dir(e["dir"], self.cfg.run_id):
+                logger.warning("%s on %s can't be removed now", e["dir"], e["host"])
+                continue
+            self._discard(host, e["dir"])
 
     def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost, to: str) -> None:
         """Copies the certificate a ready server wrote, from the test server
@@ -1823,38 +1937,46 @@ class Coordinator:
             live.write_json(self._servers_path, got)
 
     def kill_survivors(self) -> List[str]:
-        """Stops the test-server harnesses a crashed coordinator left
-        running, and removes their directories, each only if its PID's command line is still that server's
-        (a reused PID is left alone). Returns the PIDs stopped."""
+        """Stops the test-server harnesses the run still records, each only
+        while its PID is still that server (is_server), and removes every
+        directory left recorded. Returns the PIDs stopped."""
         stopped = []
         for pid, info in _read(self._servers_path, {}).items():
             if info.get("host") != self.server.address:
                 logger.warning("server %s on %s isn't on this run's test server; left alone", pid, info.get("host"))
                 continue
             try:
-                r = self.server.run(["cat", f"/proc/{pid}/cmdline"], 30)
-                cmdline = r.stdout.replace("\x00", " ")
+                argv = self._argv(pid, 30)
+                ours = is_server(argv, info, self.cfg.run_id)
                 # An older record has no directory: its server's spec is in it.
-                d = info.get("dir") or posixpath.dirname(
-                    (r.stdout.split("\x00--spec\x00", 1) + [""])[1].split("\x00")[0])
-                if r.code == 0 and info["binary"] in cmdline and " server " in f" {cmdline} " \
-                        and info["ports"] in cmdline:
-                    if not self._stop_server(pid):
+                d = info.get("dir") or (posixpath.dirname(argv[argv.index("--spec") + 1]) if ours else "")
+                if own_dir(d, self.cfg.run_id):
+                    self._note_dir(self.server, d)
+                if ours:
+                    if not self._stop_server(pid, info):
                         continue  # still tracked, for the next start
                     stopped.append(pid)
-                if own_dir(d, self.cfg.run_id):
-                    self._remove(self.server, d)
             except vp.RemoteError as e:
                 logger.error("checking survivor %s: %s", pid, e)
                 continue
             self._track_server(pid, None)
+        self._discard_left()
         return stopped
+
+    def _argv(self, handle: str, timeout: float) -> List[str]:
+        """The process's arguments on the test server, or [] when there is no
+        such process, or only a zombie."""
+        r = self.server.run(["cat", f"/proc/{handle}/cmdline"], timeout)
+        return [a for a in r.stdout.split("\x00") if a] if r.code == 0 else []
 
     def _batch(self, v: vp.VantagePoint, spec: bytes, res: Reservation,
                check: Callable[[float], None] = lambda need_s: None) -> dict:
         c = self.cfg
         h = self._acquire(v)
         try:
+            # Provisioning may have used up the evaluation's deadline: known
+            # before an upload.
+            check(c.batch_s(self.onsets.largest(v.name) + c.ls.late_margin_s) + self._deploy_left(h))
             if not h.prepared:
                 self._prepare(h.lease.host)
                 h.prepared = True
@@ -1870,7 +1992,7 @@ class Coordinator:
             # block that begins within them is seen, not missed.
             neg_late = max(self.onsets.largest(v.name), PROBE_S) + c.ls.late_margin_s
             neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res, check)
-            why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu)
+            why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu, neg_late)
             if why:
                 return {"void": f"{v.name}: {why}"}
             onset = batch_onset(neg["runs"], neg["arrivals"])
@@ -1878,13 +2000,17 @@ class Coordinator:
                 self.onsets.add(v.name, onset)
             late = self.onsets.largest(v.name) + c.ls.late_margin_s
             pos = self._run_spec(h, key, POSITIVE, c.positive, late, False, res, check)
-            why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu)
+            why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu, late)
             if why:
                 return {"void": f"{v.name}: {why}"}
             cand = self._run_spec(h, key, CANDIDATE, spec, late, False, res, check)
             bad = [r for r in cand["runs"] if ladder.infra_stage(r)]
             if bad:
                 return {"void": f"{v.name}: the candidate's run failed at {bad[0].get('stage')}, before its traffic"}
+            early = [r for r in cand["runs"] if ladder.closed_early(r, late)]
+            if early:
+                return {"void": f"{v.name}: a candidate's connection closed, not by a drop "
+                                f"({ladder.summary(early[:1])})"}
             rate = ladder.success_rate(cand["runs"], c.k, c.path_mtu)
             out.update({
                 "success_rate": rate,
@@ -1933,6 +2059,7 @@ class Coordinator:
         copied = False
         stopped = True  # no server, nothing to stop
         try:
+            self._note_dir(self.server, d)
             self.server.put(spec_path, data)
             # Still this lease's ports, held through the spawn and the
             # server's lifetime: a stall may have let them go to another.
@@ -1941,15 +2068,20 @@ class Coordinator:
                 raise vp.RemoteError(f"{label}: the server ports' lease was lost before the spawn")
             # From here a listener may exist even if spawn() raises (its
             # reply lost): the hold is kept unless it is confirmed stopped.
+            with self._lock:
+                # A shutdown stops the servers recorded by then: none starts
+                # after it.
+                if self.stopped:
+                    raise LimitReached(self.stopped)
             stopped = False
+            info = {"host": self.server.address, "binary": binary, "ports": plist, "dir": d, "started": self.clock()}
             handle = self.server.spawn(["timeout", f"{lifetime}s", binary, "server", "--spec", spec_path,
                                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", c.forbidden_domain,
                                         "--arrivals", arr_path]
                                        + (["--cert", cert_path, "--cert-key", key_path] if needs_cert else []),
                                        out_path)
             try:
-                self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
-                                            "dir": d, "started": self.clock()})
+                self._track_server(handle, info)
                 # A spawn that stalled past the hold may have lost a port to
                 # another lease: the server just started is stopped (finally).
                 if not self.ports.hold(ports, server=self.server.address, owner=owner,
@@ -1957,11 +2089,14 @@ class Coordinator:
                     raise vp.RemoteError(f"{label}: the server ports' lease was lost during the spawn")
                 self._wait_ready(out_path)
                 copied = True
+                if not h.lease.provisioned:  # an instance's go with it
+                    self._note_dir(host, vd)
                 host.put(v_spec, data)
                 if needs_cert:
                     self._copy_cert(cert_path, label, host, v_cert)
                 argv = [f"{self._dirs(host).bin}/{self.bin_name}", "client", "--spec", v_spec,
-                        "--server", f"{self.server.address}:{ports[0]}", "--ports", plist, "--sni", c.forbidden_domain, "--bytes", str(c.transfer_bytes),
+                        "--server", f"{self.server.address}:{ports[0]}", "--ports", plist, "--sni",
+                        c.forbidden_domain, "--bytes", str(c.transfer_bytes),
                         "--timeout", go_duration(c.ls.run_timeout_s), "--late-after", go_duration(late_after),
                         "--late-timeout", go_duration(c.ls.late_timeout_s)]
                 if needs_cert:
@@ -1980,9 +2115,9 @@ class Coordinator:
                         raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
                     self.budget.spend(res, k)
                 r = host.run(argv, run_s)
-                self._check_alive(handle, spec_path, out_path, label)
+                self._check_alive(handle, info, out_path, label)
             finally:
-                stopped = self._stop_server(handle)
+                stopped = self._stop_server(handle, info)
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
             log_errors = [l for l in self.server.read(out_path).decode("utf-8", "replace").splitlines()
                           if l.startswith(ARRIVALS_ERROR)]
@@ -1990,9 +2125,9 @@ class Coordinator:
             self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
             # Nothing is kept: each server's certificate, key and logs are
             # its own.
-            self._remove(self.server, d)
+            self._discard(self.server, d)
             if copied:
-                self._remove(host, vd)
+                self._discard(host, vd)
         if log_errors:
             # A line the log lost would read as a datagram the censor
             # dropped, and the onset as earlier than it is: void, not scored.
@@ -2004,42 +2139,46 @@ class Coordinator:
                                  f"of {k} runs: {harnesses.last_failure(runs)}{r.stderr.strip()[-500:]}")
         return {"runs": runs, "ports": ports, "arrivals": arrivals}
 
-    def _check_alive(self, handle: str, spec_path: str, out_path: str, label: str) -> None:
+    def _check_alive(self, handle: str, info: dict, out_path: str, label: str) -> None:
         """Raises RemoteError, which voids the batch, unless the server
-        spawned for spec_path still runs once its client is done (§19.4).
+        info records still runs once its client is done (§19.4).
         Runs against a dead server time out as a censor's block does, so a
         candidate's would be scored as blocked, and an empty spec's would
         pass for the censor at work. handle is timeout's PID, which exits
-        with its server, an expired lifetime included. spec_path is unique
-        to this server, so a PID reused since, or a zombie, whose command
-        line is empty, isn't taken for it."""
-        r = self.server.run(["cat", f"/proc/{handle}/cmdline"], 30)
-        if r.code != 0 or spec_path not in r.stdout.split("\x00"):
+        with its server, an expired lifetime included."""
+        if not is_server(self._argv(handle, 30), info, self.cfg.run_id):
+            if self.stopped:  # a shutdown that waited long enough stopped it
+                raise LimitReached(self.stopped)
             said = self.server.read(out_path).decode("utf-8", "replace").strip()[-300:]
             raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended: {said}")
 
-    def _stop_server(self, handle: str) -> bool:
-        """Kills a test-server harness and confirms it is gone (its
-        /proc entry missing). Unconfirmed, it stays tracked, for a restart
-        to stop, and its ports stay held for its lifetime."""
+    def _stop_server(self, handle: str, info: dict) -> bool:
+        """Kills the test-server harness info records and confirms it is
+        gone: its PID has no process, or another's. The PID is checked before
+        each signal, so a process that got it since is never signalled.
+        Unconfirmed, it stays tracked, for a restart to stop, and its ports
+        stay held for its lifetime."""
+        def running(wait_s: float) -> bool:
+            return is_server(self._argv(handle, max(STOP_CHECK_MIN_S, wait_s)), info, self.cfg.run_id)
+
         def gone_within(wait_s: float) -> bool:
             until = self.mono() + wait_s
             while True:
                 # Each check within what is left of the phase; one that
                 # times out raises, and the server stays tracked.
-                left = max(STOP_CHECK_MIN_S, until - self.mono())
-                if self.server.run(["cat", f"/proc/{handle}/cmdline"], left).code != 0:
+                if not running(until - self.mono()):
                     return True
                 if self.mono() >= until:
                     return False
                 self.sleep(min(STOP_POLL_S, max(0.0, until - self.mono())))
 
         try:
-            self.server.kill(handle)
-            gone = gone_within(STOP_WAIT_S)
-            if not gone:
-                self.server.kill(handle, force=True)
-                gone = gone_within(STOP_WAIT_S)
+            gone = False
+            for force in (False, True):
+                gone = gone or not running(STOP_WAIT_S)
+                if not gone:
+                    self.server.kill(handle, force=force)
+                    gone = gone_within(STOP_WAIT_S)
         except vp.RemoteError as e:
             logger.error("stopping test-server harness %s: %s", handle, e)
             return False
@@ -2326,6 +2465,45 @@ def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
     return Coordinator(cfg, hosts.server, hosts.primary, hosts.confirm, ports)
 
 
+class Cleanup(Coordinator):
+    """A coordinator that only cleans up: it finds and deletes the run's
+    instances, settles their charges and stops its test servers. It is
+    stopped from the start, in memory only, so it dispatches nothing and
+    never resends RunInstances, and it can't provision, deploy or run."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.stopped = self.stopped or "cleanup only"
+
+    def _refuse(self, *a, **kw):
+        raise RuntimeError("a cleanup never provisions or evaluates")
+
+    start = evaluate = _acquire = _batch = _prepare = _run_spec = _refuse
+
+
+def for_cleanup(run_dir: str, ecs: Optional[vp.EcsApi] = None,
+                ssh: Optional[Callable[..., vp.RemoteHost]] = None) -> Cleanup:
+    """What `sweep` needs of a live run, whatever else of its snapshot is
+    damaged or no longer allowed (its harness, a setting): its ID, its hosts
+    and its ledger. An instance left running costs until it is deleted."""
+    import yaml
+
+    frozen = os.path.join(run_dir, "snapshot")
+    with open(os.path.join(frozen, "settings.json"), encoding="utf-8") as f:
+        s = json.load(f)
+    if s.get("fitness") != "live":
+        raise SystemExit(f"{run_dir} isn't a live run")
+    with open(os.path.join(frozen, "live", "hosts.yaml"), encoding="utf-8") as f:
+        hosts_cfg = yaml.safe_load(f) or {}
+    ls = live.LiveSettings()
+    ls.state_dir = str((s.get("live") or {}).get("state_dir") or ls.state_dir)
+    hosts = vp.load_hosts(hosts_cfg, s["country"], ls.provision_timeout_s, ecs=ecs, ssh=ssh)
+    cfg = Config(s["run_id"], os.path.abspath(run_dir), s["country"], "", 0, 0, ls, b"", b"")
+    ports = PortTable(os.path.join(HERE, os.path.expanduser(ls.state_dir), "ports.json"), ls.port_low, ls.port_high,
+                      ls.cooldown(s["country"]))
+    return Cleanup(cfg, hosts.server, hosts.primary, hosts.confirm, ports)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="The QUIC-Glamour live coordinator")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2372,18 +2550,21 @@ def main(argv=None):
         print(f"{e}: stop it first (coordinator.py stop)", file=sys.stderr)
         return 1
     with lock:
-        coord = from_snapshot(run_dir)
         if a.cmd == "sweep":
+            coord = for_cleanup(run_dir)
             # Nonzero while a vantage point couldn't be searched or a found
-            # instance's deletion isn't confirmed: a cleanup that left
-            # instances running isn't reported as done.
+            # instance's deletion isn't confirmed, or a test server or its
+            # directory is left: a cleanup that left any isn't reported as
+            # done.
             out = coord.sweep_all() if a.all_runs else coord.sweep_run()
             print(json.dumps(out))
-            if out["errors"] or out["unresolved"]:
-                print(f"the sweep left {len(out['unresolved'])} instances unresolved and "
-                      f"{len(out['errors'])} vantage points unsearched", file=sys.stderr)
+            if out["errors"] or out["unresolved"] or out["servers_left"]:
+                print(f"the sweep left {len(out['unresolved'])} instances unresolved, {len(out['errors'])} vantage "
+                      f"points unsearched, and {len(out['servers_left'])} test servers or their directories",
+                      file=sys.stderr)
                 return 1
             return 0
+        coord = from_snapshot(run_dir)
         swept = coord.start()
         if swept:
             logger.warning("swept %d instances a crashed coordinator left: %s", len(swept), swept)

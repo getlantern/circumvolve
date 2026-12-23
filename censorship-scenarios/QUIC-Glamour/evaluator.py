@@ -164,7 +164,7 @@ class Settings:
 
 
 # The shortest late margin or timeout: the harness takes milliseconds.
-MIN_DURATION_S = 0.001
+MIN_DURATION_S = live.MIN_DURATION_S
 
 # Container start, the middlebox's readiness and a server's, per batch.
 BATCH_OVERHEAD_S = 45
@@ -253,6 +253,8 @@ def settings_from_dict(sc: dict) -> Settings:
         raise ValueError("deadline_s must be a finite number of seconds, or 0 for the derived budget")
     s.forbidden_domain, s.allowed_domain = normal_domain(s.forbidden_domain), normal_domain(s.allowed_domain)
     if s.fitness == "live":
+        if s.run_id in ("", ".", "..") or "/" in s.run_id:
+            raise ValueError(f"the run ID names a directory on each live host: {s.run_id!r} can't")
         live.live_settings(s.live)
         live.check_country(s.country, s.rungs)
     if s.fitness in LADDERED:
@@ -484,6 +486,7 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
     rung = ladder.RUNGS[name]
     backend, config_dir = snap.backend(name)
     harness = harnesses.get(s.harness)
+    late_after_s = rung.onset_s + s.late_margin_s
     voids, infra = [], []
 
     def proceed(label, result, verdicts):
@@ -491,7 +494,7 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
         if bad:
             infra.append(f"{name}, {label}: {harness.name} failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
             return False
-        why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu)
+        why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu, late_after_s)
         if why:
             voids.append(f"{name}: {why}")
         return why is None
@@ -502,7 +505,7 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
          middlebox.Spec(POSITIVE, EMPTY_SPEC, s.allowed_domain),
          middlebox.Spec(CANDIDATE, data, s.forbidden_domain)],
         snap.images(), config_dir, ports, s.ladder_runs, s.transfer_bytes, s.run_timeout_s,
-        late_after_s=rung.onset_s + s.late_margin_s, late_timeout_s=s.late_timeout_s,
+        late_after_s=late_after_s, late_timeout_s=s.late_timeout_s,
         proceed=proceed, deadline=deadline, harness=harness,
     )
     if infra:
@@ -511,7 +514,10 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
         return {"void": voids[0]}
     if CANDIDATE not in batch.results:
         return {"void": f"{name}: the batch stopped before the candidate ran"}
-    return ladder.judge(rung, batch.results[CANDIDATE], batch.verdicts, s.ladder_runs, s.path_mtu, uses)
+    early = [r for r in batch.results[CANDIDATE]["runs"] if ladder.closed_early(r, late_after_s)]
+    if early:
+        return {"void": f"{name}: a candidate's connection closed, not by a drop ({_summary(early[:1])})"}
+    return ladder.judge(rung, batch.results[CANDIDATE], batch.verdicts, s.ladder_runs, s.path_mtu, uses, late_after_s)
 
 
 def run_rung(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, ports: middlebox.PortPool,

@@ -114,6 +114,12 @@ class LiveSettings:
         return self.cooldown_s or RESIDUAL_BLOCK_S[country] + self.cooldown_margin_s
 
 
+# The shortest late margin: the harness takes whole milliseconds, and refuses
+# a late wait of none, which a control with no onset and no margin would ask
+# for.
+MIN_DURATION_S = 0.001
+
+
 def live_settings(d: Optional[dict]) -> LiveSettings:
     ls = LiveSettings()
     names = {f.name for f in fields(LiveSettings)}
@@ -127,9 +133,11 @@ def live_settings(d: Optional[dict]) -> LiveSettings:
             raise ValueError(f"live.{k} must be a share between 0 and 1")
     if ls.runs < 1 or ls.void_retries < 0:
         raise ValueError("live.runs must be at least 1 and live.void_retries 0 or more")
-    for k in ("void_wait_s", "late_margin_s", "onset_window_s", "cooldown_s", "cooldown_margin_s"):
+    for k in ("void_wait_s", "onset_window_s", "cooldown_s", "cooldown_margin_s"):
         if not (math.isfinite(getattr(ls, k)) and getattr(ls, k) >= 0):
             raise ValueError(f"live.{k} must be a finite number of seconds, 0 or more")
+    if not (math.isfinite(ls.late_margin_s) and ls.late_margin_s >= MIN_DURATION_S):
+        raise ValueError(f"live.late_margin_s must be a finite duration of at least {MIN_DURATION_S * 1000:.0f} ms")
     for k in ("late_timeout_s", "run_timeout_s", "idle_release_s", "teardown_after_h", "provision_timeout_s",
               "instance_window_h"):
         if not (math.isfinite(getattr(ls, k)) and getattr(ls, k) > 0):

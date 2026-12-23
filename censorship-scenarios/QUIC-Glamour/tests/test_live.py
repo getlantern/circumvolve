@@ -157,6 +157,10 @@ class FakeHost(vp.RemoteHost):
                 out.append({**base, "stage": "done", "byte_exact": True})
             elif verdict == "block":
                 out.append({**base, "stage": "handshake", "byte_exact": False, "error": TIMEOUT})
+            elif verdict == "closed":
+                out.append({**base, "stage": "late", "byte_exact": True, "elapsed_ms": 45009,
+                            "error": "late exchange: the run's connection closed, and a run is one flow: a second "
+                                     "socket is refused"})
             elif verdict == "refused":
                 out.append({**base, "stage": "handshake", "byte_exact": False, "error": "connection refused"})
             elif verdict == "dial":
@@ -516,6 +520,9 @@ def test_a_server_that_died_during_its_runs_voids_the_batch(tmp_path, spec, labe
     out = t.c.evaluate(CANDIDATE, "h")
     assert "success_rate" not in out
     assert f"{label}: the test server's process exited before its runs ended" in out["void"]
+    # Its PID is no longer ours to signal, whoever has it now.
+    dead = [h for h, srv in t.world.servers.items() if srv["spec"] == spec]
+    assert dead and not set(dead) & set(t.server.killed)
     # A batch run again with its servers up is scored.
     t.world.dies.clear()
     assert t.c.evaluate(CANDIDATE, "h2")["success_rate"] == (0.0 if spec == CANDIDATE else 1.0)
@@ -1732,12 +1739,13 @@ def test_a_run_stopped_mid_evaluation_provisions_nothing_more(tmp_path):
 
     def stop_during_the_candidate(spec):
         if spec == CANDIDATE and t.c.stopped is None:
-            t.c.shutdown("stopped by its operator")
+            t.c.halt("stopped by its operator")
         return policy(spec)
 
     t.world.policy = stop_during_the_candidate
     out = t.c.evaluate(CANDIDATE, "h")
     assert out.get("limit_reached") and "confirmation" in out["void"]
+    t.c.shutdown()
     assert t.ecs.n == 1 and t.ecs.instances == {}
 
 
@@ -1893,7 +1901,8 @@ def test_shutdown_waits_for_a_provision_in_flight_and_releases_it(tmp_path):
     assert left == [] and t.ecs.instances == {} and t.c.budget.open_keys() == []
 
 
-def test_shutdown_leaves_an_unresolved_provision_open_for_the_next_start(tmp_path):
+def test_shutdown_leaves_an_unresolved_provision_open_for_the_next_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(co, "DRAIN_S", 0.0)
     t = make(tmp_path)
     gate = threading.Event()
     _blocking_ecs(t, gate)
@@ -3092,11 +3101,11 @@ def test_deadlines_cover_deploying_the_harness(tmp_path):
     assert c.deploy_s() > vp.put_timeout(66 << 20) > 600
     late = t.c.onsets.largest("cn-primary") + c.ls.late_margin_s
     # Neither host has it: both uploads come before the batch.
-    assert t.c._batch_need(t.c.primary, late) == c.batch_s(late) + 2 * c.deploy_s()
+    assert t.c._batch_need(t.c.primary, late) == c.ls.provision_timeout_s + c.batch_s(late) + 2 * c.deploy_s()
     out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + c.batch_s(late) + c.deploy_s())
     assert "leaves no time" in out["void"] and t.ecs.calls == []
     t.c.server_prepared = True
-    assert t.c._batch_need(t.c.primary, late) == c.batch_s(late) + c.deploy_s()
+    assert t.c._batch_need(t.c.primary, late) == c.ls.provision_timeout_s + c.batch_s(late) + c.deploy_s()
     # And the evaluation's own budget holds glamour-eval's largest build.
     s = evaluator.settings_from_dict(LIVE)
     with mock.patch.object(co, "deploy_s", return_value=0.0):
@@ -3232,10 +3241,21 @@ def test_a_directory_another_user_could_change_is_refused(tmp_path, path, stat, 
     assert host.stats[path] == stat and host.removed == []
     if path in ("/home/qg", BASE):
         assert BASE + "/bin" not in host.stats, "nothing is made in it"
+    if path != BASE + "/runs/r1":
+        assert BASE + "/runs/r1" not in host.stats, "nothing is made in it"
+
+
+@pytest.mark.parametrize("path", [BASE, BASE + "/bin", BASE + "/runs", BASE + "/runs/r1"])
+@pytest.mark.parametrize("mode", ["755", "750", "711"])
+def test_our_own_directories_are_exactly_private(tmp_path, path, mode):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    t.server.stats[path] = ["directory", "1000", mode]
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert f"isn't private (mode {mode}" in out["void"] and t.server.ever == [] and t.world.servers == {}
 
 
 def test_a_root_owned_home_is_fine_but_not_a_root_owned_directory():
-    assert co.not_private("directory|0|755", "1000", "0") is None
+    assert co.not_private("directory|0|755", "1000", "0", home=True) is None
     assert "uid 0" in co.not_private("directory|0|700", "1000")
 
 
@@ -3248,11 +3268,9 @@ def test_a_home_that_isnt_an_absolute_path_is_refused(tmp_path, home):
 
 
 @pytest.mark.parametrize("run_id", ["", "..", "a/b", "../x"])
-def test_a_run_id_that_leaves_its_directory_is_refused(tmp_path, run_id):
-    t = make(tmp_path)
-    t.c.cfg.run_id = run_id
+def test_a_run_id_that_leaves_its_directory_is_refused(run_id):
     with pytest.raises(ValueError, match="names a directory"):
-        co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports)
+        evaluator.settings_from_dict({**LIVE, "run_id": run_id})
 
 
 @pytest.mark.parametrize("path, mine", [
@@ -3302,6 +3320,354 @@ def test_the_directory_checks_on_real_linux(tmp_path, image):
             assert sh(f"ls -A /tmp/evil; [ -d {BASE} ] && ls -A {BASE} || true") == "", setup
     finally:
         box.remove(force=True)
+
+
+# Stopping and cleaning up test servers.
+
+def _records(t):
+    return [json.load(open(p)) if os.path.exists(p) else {} for p in (t.c._servers_path, t.c._dirs_path)]
+
+
+def _restart(t):
+    c = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                       mono=t.clock)
+    c.start()
+    return c
+
+
+def test_a_pid_reused_after_sigterm_is_never_killed(tmp_path):
+    t = make(tmp_path, country="ru")
+    real = t.server.kill
+
+    def kill(handle, force=False):
+        real(handle, force)
+        t.world.servers[handle].update(argv=["/usr/sbin/cron", "-f"], live=True)
+        t.world.servers[handle].pop("dying", None)
+
+    t.server.kill = kill
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    # One SIGTERM each: the process found there next is another's, so ours is
+    # gone, and isn't escalated against.
+    assert sorted(t.server.killed) == sorted(t.world.servers) and _records(t) == [{}, {}]
+
+
+def test_a_pid_replaced_just_before_the_escalation_is_spared(tmp_path):
+    t = make(tmp_path)
+    info = {"host": t.server.address, "binary": "/b", "ports": "1", "dir": f"{BASE}/runs/r1/b-01"}
+    argv = ["/b", "server", "--spec", info["dir"] + "/s.json", "--ports", "1"]
+    # Ours at each check up to the end of SIGTERM's grace, then another's.
+    with mock.patch.object(co, "STOP_WAIT_S", 0.0), \
+            mock.patch.object(t.c, "_argv", side_effect=[argv, argv, ["/usr/sbin/cron"]]), \
+            mock.patch.object(t.server, "kill") as kill:
+        assert t.c._stop_server("7", info)
+    kill.assert_called_once_with("7", force=False)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_another_runs_server_is_no_survivor(tmp_path, legacy):
+    # The same harness and ports, once they cooled down, under a reused PID.
+    t = make(tmp_path)
+    theirs = "/tmp/qg-r2/b-0a" if legacy else f"{BASE}/runs/r2/b-0a"
+    t.server.put(f"{theirs}/s.json", b"{}")
+    pid = t.server.spawn(["timeout", "300s", binary_of(t.c), "server", "--spec", f"{theirs}/s.json", "--ports", "20001",
+                          "--sni", "b", "--arrivals", "/a"], "/o")
+    t.c._track_server(pid, {"host": t.server.address, "binary": binary_of(t.c), "ports": "20001", "started": 0,
+                            **({} if legacy else {"dir": f"{BASE}/runs/r1/b-0a"})})
+    _restart(t)
+    assert t.world.servers[pid]["live"] and t.server.killed == [] and f"{theirs}/s.json" in t.server.files
+    assert _records(t) == [{}, {}]
+
+
+def _failing_rm(host, down):
+    real = host.run
+
+    def run(argv, timeout):
+        if argv[0] == "rm" and down["on"]:
+            raise vp.RemoteError("ssh: connection reset")
+        return real(argv, timeout)
+
+    host.run = run
+
+
+@pytest.mark.parametrize("by", ["restart", "sweep"])
+def test_a_directory_not_removed_stays_recorded_until_it_is(tmp_path, by):
+    t = make(tmp_path, country="ru")
+    down = {"on": True}
+    _failing_rm(t.server, down)
+    _failing_rm(t.c.primary.host, down)
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    keys = [p for p in t.server.files if p.endswith(".key")]
+    servers, dirs = _records(t)
+    assert len(keys) == 6 and servers == {}
+    assert {os.path.dirname(k) for k in keys} <= {d["dir"] for d in dirs.values()}
+    # The standing vantage point's too; still failing, still recorded.
+    assert {d["host"] for d in dirs.values()} == {t.server.address, t.c.primary.host.address}
+    c = _restart(t)
+    assert _records(t)[1] == dirs
+    down["on"] = False
+    if by == "restart":
+        _restart(t)
+    else:
+        assert c.sweep_run()["servers_left"] == []
+    assert _records(t) == [{}, {}] and not [p for h in (t.server, t.c.primary.host) for p in h.files if "/runs/" in p]
+
+
+@pytest.mark.parametrize("where", ["_stop_server", "_remove", "spawn"])
+def test_a_crash_leaves_no_key_behind(tmp_path, where):
+    # The coordinator dies as its server stops, before its directory is
+    # removed, or as the server starts.
+    t = make(tmp_path)
+
+    class Crash(BaseException):
+        pass
+
+    def crash_after(fn):
+        def run(*a, **kw):
+            fn(*a, **kw)
+            raise Crash
+        return run
+
+    def die(*a, **kw):
+        raise Crash
+
+    if where != "_remove":
+        obj = t.server if where == "spawn" else t.c
+        setattr(obj, where, crash_after(getattr(obj, where)))
+    t.c._remove = die  # and nothing after it runs
+    with pytest.raises(Crash):
+        t.c.evaluate(CANDIDATE, "h")
+    assert [p for p in t.server.files if p.endswith(".key")] and _records(t)[1]
+    _restart(t)
+    assert not [p for p in t.server.files if "/runs/" in p] and _records(t)[1] == {}
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_shutdown_leaves_no_server_listening(tmp_path, monkeypatch, ends):
+    # A client still runs when the coordinator is told to stop. Its host's
+    # release may end it, and then its own cleanup runs; if not, the server
+    # is stopped all the same.
+    monkeypatch.setattr(co, "DRAIN_S", 10.0 if ends else 0.2)
+    t = make(tmp_path, country="ru")
+    host, running, over = t.c.primary.host, threading.Event(), threading.Event()
+    real, real_close = host.run, host.close
+
+    def run(argv, timeout):
+        if argv[1:2] == ["client"]:
+            running.set()
+            over.wait(20)
+            threading.Event().wait(0.5)  # a shutdown that doesn't wait is gone by now
+            raise vp.RemoteError("the channel closed")
+        return real(argv, timeout)
+
+    host.run = run
+    host.close = lambda: (over.set() if ends else None, real_close())
+    got = []
+    th = threading.Thread(target=lambda: got.append(t.c.evaluate(CANDIDATE, "h")), daemon=True)
+    th.start()
+    assert running.wait(10)
+    t.c.shutdown()
+    if ends:
+        assert got and got[0]["limit_reached"], "the evaluation was waited for"
+    assert t.world.servers and not any(s["live"] for s in t.world.servers.values())
+    assert not [p for p in t.server.files if "/runs/" in p]
+    if ends:
+        assert _records(t) == [{}, {}]
+    n = len(t.world.servers)
+    assert t.c.evaluate(CANDIDATE, "h2")["limit_reached"]
+    over.set()
+    th.join(10)
+    assert len(t.world.servers) == n, "nothing starts after a shutdown"
+
+
+def test_shutdown_deletes_instances_before_it_waits_for_evaluations(tmp_path, monkeypatch):
+    monkeypatch.setattr(co, "DRAIN_S", 0.0)
+    t = make(tmp_path)
+    t.c.evaluate(CANDIDATE, "h")
+    assert t.ecs.instances
+    left = []
+    with mock.patch.object(t.c, "_sweep_servers", side_effect=lambda: left.append(dict(t.ecs.instances)) or []):
+        t.c.shutdown()
+    assert left == [{}]
+
+
+def test_a_stop_ends_the_wait_between_batches(tmp_path):
+    t = make(tmp_path, settings=ls(void_wait_s=3600))
+    slept = []
+    t.c.sleep = lambda s_: (slept.append(s_), t.c.halt("stopped") if len(slept) == 3 else None)
+    t.c._pause(3600)
+    assert sum(slept) == 3
+    t.c.stopped, slept[:] = None, []
+    t.c.sleep = slept.append
+    t.c._pause(2.5)
+    assert sum(slept) == 2.5
+
+
+# Connections closed early.
+
+@pytest.mark.parametrize("spec, label", [(co.EMPTY_SPEC, "the empty spec"), (CANDIDATE, "a candidate's connection")])
+def test_a_connection_closed_early_voids_the_batch(tmp_path, spec, label):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    t.world.policy = lambda s: "closed" if s == spec else "block" if s == co.EMPTY_SPEC else "pass"
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out and label in out["void"] and "one flow" in out["void"]
+    # After a wait a cut connection idles out in, it is a drop.
+    t = make(tmp_path / "long", country="ru", settings=ls(void_retries=0, late_margin_s=40.0))
+    t.world.policy = lambda s: "closed" if s == spec else "block" if s == co.EMPTY_SPEC else "pass"
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == (0.0 if spec == CANDIDATE else 1.0)
+
+
+# Instances' lifetimes against what a batch needs.
+
+def _uploads_to(t):
+    return [p for v in t.c.held.values() for p, _ in v.lease.host.ever]
+
+
+def test_admission_counts_replacing_an_instance_about_to_expire(tmp_path):
+    t = make(tmp_path)
+    t.c.cfg.remote_bin = b"x" * (66 << 20)
+    t.c._bin_sha = hashlib.sha256(t.c.cfg.remote_bin).hexdigest()
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    n, late = t.ecs.n, t.c.onsets.largest("cn-primary") + t.c.cfg.ls.late_margin_s
+    t.c.held["cn-primary"].expires = t.clock() + 300
+    c = t.c.cfg
+    assert t.c._batch_need(t.c.primary, late) == c.ls.provision_timeout_s + c.batch_s(late) + c.deploy_s()
+    out = t.c.evaluate(CANDIDATE, "h2", deadline=t.clock() + c.batch_s(late) + 60)
+    assert "leaves no time" in out["void"] and t.ecs.n == n
+
+
+def _slow_acquire(t, by):
+    real = t.c.primary.acquire
+
+    def acquire(*a, **kw):
+        lease = real(*a, **kw)
+        t.clock.t += by
+        return lease
+
+    t.c.primary.acquire = acquire
+
+
+def test_the_deadline_is_checked_again_after_provisioning(tmp_path):
+    t = make(tmp_path)
+    _slow_acquire(t, 1000)
+    late = t.c.onsets.largest("cn-primary") + t.c.cfg.ls.late_margin_s
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + t.c._batch_need(t.c.primary, late) + 10)
+    assert "deadline" in out["void"] and t.ecs.n == 1 and _uploads_to(t) == [] and t.server.ever == []
+
+
+def test_the_lifetime_is_the_providers_not_ours(tmp_path):
+    # The provider's clock 10 minutes ahead: of 45 minutes, 35 are left.
+    t = make(tmp_path, one_vantage=True, settings=ls(instance_window_h=0.75))
+    c = t.c.cfg
+    c.remote_bin = b"x" * (40 << 20)
+    need = c.ls.provision_timeout_s + t.c._work_s(t.c.primary, None)
+    assert 35 * 60 < need < 44 * 60
+    now = t.clock()
+    assert t.c._release_by(t.c.primary, now) > now
+    with pytest.raises(co.LimitReached, match="only 3[45] more minutes"):
+        t.c._release_by(t.c.primary, now + 600)
+
+
+def test_a_batch_needs_its_late_margin_and_provisioning(tmp_path):
+    t = make(tmp_path, settings=ls(late_margin_s=100.0, provision_timeout_s=60))
+    c, v = t.c.cfg, t.c.primary
+    onset = t.c.onsets.largest(v.name)
+    work = c.batch_s(onset + 100.0) + 2 * c.deploy_s() + co.AUTO_RELEASE_MARGIN_S
+    assert t.c._work_s(v, None) == work > c.batch_s(onset) + 2 * c.deploy_s() + co.AUTO_RELEASE_MARGIN_S
+    now = t.clock()
+    # A window that holds the work, but not the provisioning before it.
+    c.ls.instance_window_h = (work + 60) / 3600
+    c.ls.provision_timeout_s = 300.0
+    with pytest.raises(co.LimitReached, match="provisioning it"):
+        t.c._release_by(v, now)
+
+
+def test_an_instance_ready_too_late_for_a_batch_is_let_go(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    _slow_acquire(t, 2 * 3600 - 700)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "too little of the instance's window" in out["void"]
+    assert t.ecs.instances == {} and t.server.ever == [] and t.world.clients == []
+    (e,) = t.c.budget.state["instances"].values()
+    # Refunded only as its deletion was confirmed, down to its lifetime.
+    assert e["delete_accepted"] and 2 * 3600 - 700 <= e["refunded_s"] <= e["window_s"]
+
+
+# Cleaning up a run whose snapshot can't be loaded.
+
+@pytest.mark.parametrize("damage", ["binary changed", "binary missing", "legacy", "manifest missing", "bad setting"])
+def test_sweep_works_whatever_else_is_wrong_with_the_run(live_run, tmp_path, capsys, damage):
+    run = live_run.run_dir
+    path = os.path.join(live_run.dir, "settings.json")
+    with open(path) as f:
+        s_ = json.load(f)
+    s_["live"]["state_dir"] = str(tmp_path / "state")
+    if damage == "binary changed":
+        with open(live_run.live_file("glamour-eval"), "wb") as f:
+            f.write(b"damaged")
+    elif damage == "binary missing":
+        os.unlink(live_run.live_file("glamour-eval"))
+    elif damage == "manifest missing":
+        os.unlink(os.path.join(live_run.dir, "manifest.json"))
+    elif damage == "legacy":
+        del s_["harness"]  # a glamour-loop run from before the setting
+    else:
+        s_["live"]["late_margin_s"] = 0.0
+    with open(path, "w") as f:
+        json.dump(s_, f)
+    co.approve(run, 10, 1.0, "tester")
+    clock = Clock(__import__("time").time())
+    ecs, world = FakeEcs(clock, polls=0), World(clock)
+    at = datetime.fromtimestamp(clock() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    iid = ecs.run_instance("cn-hangzhou", {}, {vp.TAG_SCENARIO: "quic-glamour", vp.TAG_RUN: "run"}, at, "x", "tok")
+    # A test server a crashed coordinator left, too.
+    server = FakeHost("203.0.113.10", world, "server")
+    d = f"{BASE}/runs/run/b-0a"
+    server.put(f"{d}/s.json", b"{}")
+    pid = server.spawn(["timeout", "300s", "/b", "server", "--spec", f"{d}/s.json", "--ports", "20001", "--sni", "b",
+                        "--arrivals", f"{d}/a", "--cert", f"{d}/c.crt", "--cert-key", f"{d}/c.key"], f"{d}/o")
+    live.write_json(os.path.join(run, "live", "servers.json"),
+                    {pid: {"host": hosts_cfg()["server"]["address"], "binary": "/b", "ports": "20001", "dir": d}})
+    server.address = hosts_cfg()["server"]["address"]
+    with mock.patch.object(vp, "AlibabaEcsApi", lambda: ecs), mock.patch.object(co, "STOP_POLL_S", 0.0), \
+            mock.patch.object(vp, "SSHHost", lambda *a, **kw: server):
+        with pytest.raises((SystemExit, snapshot.NoRun, FileNotFoundError)):
+            co.from_snapshot(run)
+        assert co.main(["sweep", run]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["deleted"] == [iid] and ecs.instances == {} and out["servers_left"] == []
+    assert not world.servers[pid]["live"] and not [p for p in server.files if p.startswith(d)]
+    assert ecs.n == 1, "nothing provisioned"
+
+
+def test_a_cleanup_never_provisions_or_evaluates(tmp_path):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    key, down = _no_id_entry(t)
+    # As a crash before its one resend left it.
+    for k in [k for k in t.c.budget.state["instances"] if k.endswith("/resend")]:
+        del t.c.budget.state["instances"][k]
+    t.c.budget._save()
+    down["on"] = False
+    n = t.ecs.n
+    before = dict(t.c.budget.state["instances"][key])
+    c = co.Cleanup(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                   mono=t.clock)
+    for call in (lambda: c.evaluate(CANDIDATE, "h"), lambda: c._acquire(c.primary), c.start,
+                 lambda: c._prepare(t.server)):
+        with pytest.raises(RuntimeError, match="never provisions"):
+            call()
+    # Nor does it resend RunInstances, which could create one: the entry
+    # keeps its charge.
+    assert not c._resolve(key) and t.ecs.n == n
+    e = c.budget.state["instances"][key]
+    assert e["window_s"] == before["window_s"] and e["refunded_s"] is None
+    # Its stop is its own: the run's ledger records none.
+    assert co.Budget(t.run_dir).state.get("stopped") == t.c.budget.state.get("stopped")
+
+
+@pytest.mark.parametrize("value", [0.0, 0.0005, -1, float("nan")])
+def test_the_live_late_margin_is_a_duration(value):
+    with pytest.raises(ValueError, match="late_margin_s"):
+        live.live_settings({"late_margin_s": value})
 
 
 # The real glamour-eval, driven by the coordinator as on the live hosts, with
@@ -4513,7 +4879,7 @@ def test_a_stopped_standing_only_run_dispatches_nothing(tmp_path):  # 4981595393
 
     def stop_during_the_candidate(spec):
         if spec == CANDIDATE and t.c.stopped is None:
-            t.c.shutdown("stopped by its operator")
+            t.c.halt("stopped by its operator")
         return policy(spec)
 
     t.world.policy = stop_during_the_candidate
@@ -4529,7 +4895,7 @@ def test_a_stopped_standing_only_run_dispatches_nothing(tmp_path):  # 4981595393
 
     def stop_on_acquire(argv, timeout):
         if argv == ["true"]:
-            t.c.shutdown("stopped by its operator")
+            t.c.halt("stopped by its operator")
         return real(argv, timeout)
 
     t.c.primary.host.run = stop_on_acquire
@@ -4551,7 +4917,7 @@ def test_the_sweep_command_fails_while_anything_is_unresolved(tmp_path, capsys, 
         i for i in scoped(region, ids, tags) if t.ecs.instances[i.id]["region"] == region]
 
     def sweep():
-        with mock.patch.object(co, "from_snapshot", lambda run_dir: t.c):
+        with mock.patch.object(co, "for_cleanup", lambda run_dir: t.c):
             code = co.main(argv)
         return code, json.loads(capsys.readouterr().out)
 
@@ -4587,7 +4953,7 @@ def test_run_search_reports_a_failed_sweep(tmp_path):  # 4981595468
             return co.main(argv[-2:]) if argv[-2] == "sweep" else 0
 
         with mock.patch.object(co.Client, "call", lambda self, req, timeout: {"ok": True}), \
-                mock.patch.object(co, "from_snapshot", lambda run_dir: t.c):
+                mock.patch.object(co, "for_cleanup", lambda run_dir: t.c):
             code = run_search.with_coordinator(t.run_dir, lambda: _Proc(polls=[0]), popen=lambda argv: _Proc(),
                                                call=call, sleep=lambda s: None)
         return code, calls
