@@ -5,8 +5,9 @@ Each rung is its own middlebox batch: the two controls, then the
 candidate, k runs each, every run on a fresh server port.
 - The blocked control, the empty spec with the blocked SNI, must be blocked
   in every run: it sent its Initial, failed the way a drop fails a run (a
-  timeout, never a refusal or a harness error), and the rung's own log
-  records a block on that run's flow.
+  timeout, or a working connection cut, harnesses.CUT, never a refused
+  handshake or a harness error), and the rung's own log records a block on
+  that run's flow.
 - The allowed control, the empty spec with an SNI not on the list, must
   pass every run.
 Either going the wrong way voids the rung's batch. A run passes when its

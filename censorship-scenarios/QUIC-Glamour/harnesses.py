@@ -3,7 +3,8 @@ and server that carry a spec's transfers.
 
 A run uses one harness for every stage, loopback, ladder and in country,
 frozen in its snapshot, so the stages vouch for each other. Both take the
-same flags and print the same result lines; what differs is here.
+same flags and print the same result lines, but for glamour-eval's "closed"
+and "closed_error"; what differs is here.
 
 - glamour-loop (harness/): glamour's own client and server, the server's
   normalizer included, around a plain QUIC echo. It runs every spec
