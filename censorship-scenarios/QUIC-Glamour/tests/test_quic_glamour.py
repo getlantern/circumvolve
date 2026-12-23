@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import evaluator  # noqa: E402
 import families  # noqa: E402
 import glamour_spec as gs  # noqa: E402
+import harnesses  # noqa: E402
 import make_config  # noqa: E402
 import ladder  # noqa: E402
 import middlebox  # noqa: E402
@@ -23,7 +24,10 @@ import snapshot  # noqa: E402
 
 GLAMOUR = os.path.join(HERE, "bin", "glamour")
 LOOP = os.path.join(HERE, "bin", "glamour-loop")
+EVAL = os.path.join(HERE, "bin", "glamour-eval")
 built = pytest.mark.skipif(not (os.path.exists(GLAMOUR) and os.path.exists(LOOP)), reason="run build.sh first")
+built_eval = pytest.mark.skipif(not (os.path.exists(GLAMOUR) and os.path.exists(EVAL)),
+                                reason="run build.sh first, without SKIP_GLAMOUR_EVAL")
 
 RULES = [{"on": {"unit": "quic.initial", "dir": "out"}, "do": [{"tamper": {"field": "header.reserved_bits", "value": 3}}]}]
 
@@ -1152,7 +1156,8 @@ def _checkout_copy(tmp_path):
     root = tmp_path / "censorship-scenarios"
     co = root / "QUIC-Glamour"
     shutil.copytree(HERE, co, ignore=shutil.ignore_patterns("runs", "cache", "harness", "tests", "__pycache__",
-                                                           "evaluator_setup", ".pytest_cache"))
+                                                           "evaluator_setup", ".pytest_cache", ".lantern-box",
+                                                           "*-linux-amd64"))
     os.symlink(os.path.join(HERE, "..", "QUIC-SNI-Blocking"), root / "QUIC-SNI-Blocking")
     os.symlink(os.path.join(HERE, "..", "..", "openevolve"), tmp_path / "openevolve")
     return co
@@ -1507,6 +1512,9 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
     log = tmp_path / "log"
     qlog = shlex.quote(str(log))
     (fake / "go").write_text('#!/bin/sh\n'
+                             'if [ "$1" = list ]; then case $PWD in */harness) echo "${FAKE_OURS:-v1}";; '
+                             '*) echo "${FAKE_THEIRS:-v1}";; esac; exit 0; fi\n'
+                             f'echo "in $PWD: go $*" >> {qlog}.go\n'
                              'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
                              f'echo "go GOOS=${{GOOS:-}} GOARCH=${{GOARCH:-}} $out" >> {qlog}\n'
                              'printf "binary for %s" "${GOARCH:-host}" > "$out"\n')
@@ -1521,11 +1529,20 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
                                  'if [ "$1" = build ] && [ "$last" = - ]; then cat > '
                                  + shlex.quote(str(tmp_path / "stdin")) + '; fi\n'
                                  'if [ "$1" = load ]; then echo "Loaded image: censorlab-live:built"; fi\n')
-    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\nexit 1\n')
+    # git: init makes the repository, a fetch may fail, and HEAD is what was
+    # checked out, or FAKE_HEAD.
+    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\necho "$*" >> {qlog}.git\n'
+                              'case "$*" in\n'
+                              'init*) for d; do :; done; mkdir -p "$d/.git";;\n'
+                              '*fetch*) [ -z "${FAKE_FETCH_FAILS:-}" ] || exit 128;;\n'
+                              f'*checkout*) for c; do :; done; echo "${{FAKE_HEAD:-$c}}" > {qlog}.head;;\n'
+                              f'*rev-parse*) cat {qlog}.head 2>/dev/null || exit 1;;\n'
+                              'esac\n')
     for f in ("go", "docker", "git"):
         (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE")}
+           if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE", "LANTERN_BOX")}
+    env["SKIP_GLAMOUR_EVAL"] = "1"  # but where its build is tested
     env["PATH"] = f"{fake}:{env['PATH']}"
     env.update(env_extra if env_extra is not None else {"SKIP_CENSORLAB": "1"})
     if platform:
@@ -1620,6 +1637,77 @@ def test_fake_harness_exits_as_the_real_one(tmp_path):
         stage = json.loads(real.stdout)["stage"]
         assert real.returncode == (0 if stage == "done" else 1)
         assert fake(argv).returncode == real.returncode, path
+
+
+# glamour-eval, built from lantern-box.
+
+def _pin():
+    import re
+
+    with open(os.path.join(HERE, "build.sh")) as f:
+        pins = re.findall(r"^lantern_box_commit=([0-9a-f]{40})$", f.read(), re.M)
+    (pin,) = pins
+    return pin
+
+
+def _eval_build(tmp_path, **env):
+    p, builds, _, tree, _ = _run_build_sh(tmp_path, "arm64", env_extra={
+        "SKIP_CENSORLAB": "1", "SKIP_GLAMOUR_EVAL": "", **env})
+    read = lambda n: (tmp_path / n).read_text().splitlines() if (tmp_path / n).exists() else []  # noqa: E731
+    return p, builds, tree, [l for l in read("log.go") if "cmd/glamour-eval" in l], read("log.git")
+
+
+def test_build_sh_builds_glamour_eval_from_the_pinned_lantern_box(tmp_path):
+    p, builds, tree, evals, git = _eval_build(tmp_path)
+    assert p.returncode == 0, p.stderr
+    # The exact commit, and built in lantern-box's own module, which its
+    # replace directives need.
+    assert any(l.endswith(f"https://github.com/getlantern/lantern-box {_pin()}") and " fetch " in l for l in git)
+    assert len(evals) == 3 and all(l.startswith(f"in {tree}/.lantern-box: go build -tags with_quic") for l in evals)
+    assert (tree / "bin" / "glamour-eval").read_text() == "binary for host"
+    assert (tree / "bin" / "glamour-eval-linux-amd64").read_text() == "binary for amd64"
+    harness_dir = tree / "evaluator_setup" / "harness"
+    assert (harness_dir / "glamour-eval").read_text() == "binary for arm64"
+    # An image per harness, each labeled as the snapshot checks.
+    for h in harnesses.HARNESSES.values():
+        (b,) = [b for b in builds if h.image in b]
+        want = middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / h.name))
+        assert f"{middlebox.SOURCE_LABEL}={want}" in b and f"HARNESS={h.name}" in b
+
+
+@pytest.mark.parametrize("env, why", [
+    ({"FAKE_FETCH_FAILS": "1"}, "can't fetch lantern-box"),
+    ({"FAKE_HEAD": "0" * 40}, "not lantern-box"),
+    ({"LANTERN_BOX": "/nonexistent"}, "no cmd/glamour-eval"),
+    # `glamour check` and glamour-eval must be the same glamour.
+    ({"FAKE_THEIRS": "v2"}, "harness/go.mod pins glamour v1, and lantern-box pins v2: they must match"),
+])
+def test_build_sh_refuses_the_wrong_lantern_box(tmp_path, env, why):
+    p, builds, _, evals, _ = _eval_build(tmp_path, **env)
+    assert p.returncode != 0 and why in p.stderr and evals == [] and builds == []
+
+
+def test_build_sh_takes_a_lantern_box_checkout(tmp_path):
+    lb = tmp_path / "lb"
+    (lb / "cmd" / "glamour-eval").mkdir(parents=True)
+    p, _, _, evals, git = _eval_build(tmp_path, LANTERN_BOX=str(lb))
+    assert p.returncode == 0, p.stderr
+    assert git == [] and len(evals) == 3 and all(l.startswith(f"in {lb}:") for l in evals)
+    assert "not the pinned" in p.stderr
+
+
+def _built_glamour(binary):
+    """The glamour version in a Go binary's build info."""
+    out = subprocess.run(["go", "version", "-m", binary], capture_output=True, text=True, check=True).stdout
+    (v,) = [l.split()[2] for l in out.splitlines() if l.split()[:2] == ["dep", "github.com/getlantern/glamour"]]
+    return v
+
+
+@built_eval
+def test_the_built_glamour_eval_runs_the_glamour_the_cli_is(tmp_path):
+    with open(os.path.join(HERE, "harness", "go.mod")) as f:
+        (pinned,) = [l.split()[1] for l in f if l.strip().startswith("github.com/getlantern/glamour ")]
+    assert _built_glamour(EVAL) == _built_glamour(LOOP) == pinned
 
 
 def test_make_seeds_keeps_outputs_when_loading_fails(tmp_path):
