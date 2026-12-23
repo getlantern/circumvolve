@@ -66,7 +66,13 @@ scenario_config:
   # The allowed control's SNI, on no rung's list.
   allowed_domain: allowed.example
   glamour_bin: bin/glamour
-  harness_bin: bin/glamour-loop
+  # What carries each transfer, in every stage of the run (harnesses.py):
+  # glamour-loop runs every spec; glamour-eval, lantern-box's hysteria2x
+  # client against a stock hysteria2 server, runs only client_only and
+  # stock_compatible ones. A live run must use glamour-eval (--harness).
+  harness: glamour-loop
+  # Its binary for this host; empty means build.sh's, bin/<harness>.
+  harness_bin: ""
   transfer_bytes: 65536
   loopback_runs: 3
   # Runs per spec in each rung's batch: the two controls and the candidate.

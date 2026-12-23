@@ -108,7 +108,7 @@ def norm_key(line: str) -> str:
 
 
 # A put()'s allowance: a base, and enough for a slow link to carry the file
-# (the glamour-loop binary is megabytes).
+# (glamour-eval is 66 MB).
 PUT_BASE_S = 120.0
 PUT_BYTES_PER_S = 128 * 1024
 

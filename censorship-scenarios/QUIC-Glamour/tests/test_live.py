@@ -4,8 +4,10 @@ lifetimes), the vantage points and the evaluator's in-country stage.
 Every provider and host is a fake: nothing here reaches a cloud API or a
 machine."""
 
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import threading
 from datetime import datetime, timezone
@@ -21,6 +23,7 @@ sys.path.insert(0, HERE)
 import coordinator as co  # noqa: E402
 import evaluator  # noqa: E402
 import glamour_spec as gs  # noqa: E402
+import harnesses  # noqa: E402
 import ladder  # noqa: E402
 import live  # noqa: E402
 import make_config  # noqa: E402
@@ -32,6 +35,11 @@ import vantage as vp  # noqa: E402
 POSITIVE = b'{"shaping":1,"framing":{"stages":[]}}'
 CANDIDATE = b'{"shaping":1,"rules":[]}'
 TIMEOUT = "timeout: no recent network activity"
+CERT_KEY = b"-----BEGIN " + b"PRIVATE KEY-----\nsecret\n-----END " + b"PRIVATE KEY-----\n"
+
+
+def fake_cert(n):
+    return f"-----BEGIN CERTIFICATE-----\ncert {n}\n-----END CERTIFICATE-----\n".encode()
 
 
 class Clock:
@@ -59,6 +67,8 @@ class World:
         self.clients = []  # every client argv run
         self.runs = []  # (clock, vantage address, argv) of each
         self.run_s = 5.0  # what each batch's client takes on the clock
+        self.cert = fake_cert  # what the nth server writes as its certificate, or None for no file
+        self.pinned = []  # the certificate each client run pinned
         self.dies = {}  # spec -> how its server ends during its runs: "exits", "zombie" or "reused"
         self.term_exits_after = 2  # /proc checks a SIGTERMed server survives; None ignores SIGTERM
 
@@ -71,7 +81,8 @@ class FakeHost(vp.RemoteHost):
     def __init__(self, address, world, role):
         self.address, self.world, self.role = address, world, role
         self.files, self.closed, self.alive = {}, 0, True
-        self.killed = []
+        self.killed, self.removed = [], []
+        self.ever = []  # (path, bytes) of every put
 
     def run(self, argv, timeout):
         if not self.alive:
@@ -80,6 +91,15 @@ class FakeHost(vp.RemoteHost):
             return vp.CommandResult(0, "", "")
         if argv[0] == "mv":
             self.files[argv[3]] = self.files.pop(argv[2])
+            return vp.CommandResult(0, "", "")
+        if argv[0] == "sha256sum":
+            if argv[1] not in self.files:
+                return vp.CommandResult(1, "", "No such file or directory")
+            return vp.CommandResult(0, f"{hashlib.sha256(self.files[argv[1]]).hexdigest()}  {argv[1]}\n", "")
+        if argv[:2] == ["rm", "-rf"]:
+            self.removed.append(argv[2])
+            for p in [p for p in self.files if p == argv[2] or p.startswith(argv[2] + "/")]:
+                del self.files[p]
             return vp.CommandResult(0, "", "")
         if argv[0] == "cat" and argv[1].startswith("/proc/"):
             pid = argv[1].split("/")[2]
@@ -100,6 +120,10 @@ class FakeHost(vp.RemoteHost):
         probe = "--probe" in argv
         srv = next(s for s in self.world.servers.values() if s["ports"] == ports and s["live"])
         server_host = srv["host"]
+        if "--cert" in a:
+            # The client pins its own copy, which must be this server's.
+            self.world.pinned.append(self.files[a["--cert"]])
+            assert self.files[a["--cert"]] == server_host.files[srv["cert"]]
         lines, out = [], []
         for port, verdict in zip(ports, self.world.verdicts(spec, len(ports))):
             trace, arrived = [], []
@@ -139,6 +163,7 @@ class FakeHost(vp.RemoteHost):
     def put(self, path, data, mode=0o644):
         if not self.alive:
             raise vp.RemoteError(f"{self.address} is gone")
+        self.ever.append((path, data))
         self.files[path] = data
 
     def read(self, path):
@@ -153,7 +178,13 @@ class FakeHost(vp.RemoteHost):
         h = str(len(self.world.servers) + 1)
         self.world.servers[h] = {"ports": [int(p) for p in a["--ports"].split(",")], "arrivals": a["--arrivals"],
                                  "spec": self.files[a["--spec"]], "host": self, "live": True, "sni": a["--sni"],
-                                 "argv": full}
+                                 "argv": full, "cert": a.get("--cert")}
+        if "--cert" in a:
+            assert a["--cert"] not in self.files and a["--cert-key"] not in self.files, "a server's paths are its own"
+            self.files[a["--cert-key"]] = CERT_KEY
+            cert = self.world.cert(h)
+            if cert is not None:
+                self.files[a["--cert"]] = cert
         self.files[stdout_path] = b"ready 0.0.0.0:1\n"
         return h
 
@@ -252,7 +283,7 @@ def ls(**kw):
 
 
 def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval=(1000, 10.0), provisioned=None,
-         ecs=None, one_vantage=False):
+         ecs=None, one_vantage=False, harness="glamour-eval"):
     clock = clock or Clock()
     world = world or World(clock)
     run_dir = str(tmp_path / "run")
@@ -260,7 +291,8 @@ def make(tmp_path, country="cn", world=None, clock=None, settings=None, approval
     if approval:
         co.approve(run_dir, approval[0], approval[1], "tester")
     s = settings or ls()
-    cfg = co.Config("r1", run_dir, country, "blocked.example", 65536, 1500, s, POSITIVE, b"ELF")
+    cfg = co.Config("r1", run_dir, country, "blocked.example", 65536, 1500, s, POSITIVE, b"ELF",
+                    harnesses.get(harness))
     server = FakeHost("192.0.2.1", world, "server")
     if provisioned is None:
         provisioned = country == "cn"
@@ -455,13 +487,14 @@ def test_a_batch_still_void_voids_the_spec(tmp_path, policy, why):
     assert "void" in out and why in out["void"] and "after 2 batches" in out["void"]
 
 
+@pytest.mark.parametrize("harness", ["glamour-eval", "glamour-loop"])
 @pytest.mark.parametrize("how", ["exits", "zombie", "reused"])
 @pytest.mark.parametrize("spec, label", [(co.EMPTY_SPEC, co.NEGATIVE), (POSITIVE, co.POSITIVE),
                                          (CANDIDATE, co.CANDIDATE)])
-def test_a_server_that_died_during_its_runs_voids_the_batch(tmp_path, spec, label, how):
+def test_a_server_that_died_during_its_runs_voids_the_batch(tmp_path, spec, label, how, harness):
     # Against a dead server the runs time out, exactly as a block does: the
     # candidate must not be scored as blocked, nor the control believed.
-    t = make(tmp_path, settings=ls(void_retries=0))
+    t = make(tmp_path, settings=ls(void_retries=0), harness=harness)
     if spec == CANDIDATE:
         t.world.policy = lambda s: "block" if s in (co.EMPTY_SPEC, CANDIDATE) else "pass"
     t.world.dies[spec] = how
@@ -488,7 +521,7 @@ def test_confirmation_at_a_second_vantage_point(tmp_path):
     assert out["primary"]["vantage"] == "cn-primary" and out["confirm"]["vantage"] == "cn-confirm"
     assert out["primary"]["success_rate"] == pytest.approx(2 / 3)
     assert out["success_rate"] == pytest.approx(1 / 3) and out["confirmed"] and not out["elite"]
-    assert out["evidence"] == live.EVIDENCE and "G4b2" in out["evidence"]
+    assert out["evidence"] == live.EVIDENCE and "SNI cutting off" in out["evidence"]
     # Below one half, no confirmation runs.
     t.world.policy = lambda s: "block" if s in (co.EMPTY_SPEC, CANDIDATE) else "pass"
     out = t.c.evaluate(CANDIDATE, "h3")
@@ -1005,12 +1038,13 @@ def live_run(tmp_path):
     for n in ("glamour", "loop"):
         (tmp_path / n).write_bytes(n.encode())
     s = evaluator.Settings(run_dir=str(tmp_path / "run"), run_id="run", glamour_bin=str(tmp_path / "glamour"),
-                           harness_bin=str(tmp_path / "loop"), fitness="live",
+                           harness="glamour-eval", harness_bin=str(tmp_path / "loop"), fitness="live",
                            live={"hosts_file": str(hosts), "remote_bin": str(remote), "sample_seed": 99})
     linux = tmp_path / "linux"
     linux.write_bytes(b"linux")
     with mock.patch.object(middlebox, "image_ids", return_value={"x": "y"}), \
-            mock.patch.object(middlebox, "HARNESS_BINARY", str(linux)):
+            mock.patch.object(evaluator, "why_not_run", return_value=None), \
+            mock.patch.object(middlebox, "harness_binary", return_value=str(linux)):
         snap = snapshot.ensure(s)
     return snap
 
@@ -1039,7 +1073,7 @@ def test_the_live_snapshot_freezes_hosts_control_and_binary(live_run):
     snap = live_run
     with open(snap.live_file("positive.json")) as f:
         assert json.load(f)["framing"]
-    with open(snap.live_file("glamour-loop"), "rb") as f:
+    with open(snap.live_file("glamour-eval"), "rb") as f:
         assert f.read() == b"ELF remote"
     assert "live/hosts.yaml" in snap.manifest()["files"]
     assert snap.settings.live["sample_seed"] == 99 and snap.rungs() == ["gfw-2025", "tspu-2026", "opengfw"]
@@ -1102,14 +1136,17 @@ def test_live_results_are_cached_per_day():
     assert a != b and evaluator.result_key("h", "ladder") == gs.cache_key("h", "ladder")
 
 
+LIVE = {"fitness": "live", "harness": "glamour-eval"}
+
+
 def test_live_settings_are_checked():
     with pytest.raises(ValueError, match="waits for it"):
-        evaluator.settings_from_dict({"fitness": "live", "country": "ir"})
+        evaluator.settings_from_dict({**LIVE, "country": "ir"})
     with pytest.raises(ValueError, match="no live setting"):
-        evaluator.settings_from_dict({"fitness": "live", "live": {"budget": 5}})
+        evaluator.settings_from_dict({**LIVE, "live": {"budget": 5}})
     with pytest.raises(ValueError, match="share"):
         live.live_settings({"sample_share": 2})
-    s = evaluator.settings_from_dict({"fitness": "live", "live": {"runs": 2}})
+    s = evaluator.settings_from_dict({**LIVE, "live": {"runs": 2}})
     assert evaluator.budget_s(s) > evaluator.budget_s(evaluator.settings_from_dict({"fitness": "ladder"})) + 600
 
 
@@ -1118,7 +1155,7 @@ def test_make_config_needs_an_approval_and_records_the_seed(tmp_path):
     hosts.write_text(yaml.safe_dump(hosts_cfg()))
     remote = tmp_path / "remote"
     remote.write_bytes(b"ELF")
-    base = ["--fitness", "live", "--out", str(tmp_path / "run")]
+    base = ["--fitness", "live", "--harness", "glamour-eval", "--out", str(tmp_path / "run")]
     with pytest.raises(SystemExit, match="approved limit"):
         make_config.main(base)
     cfg = yaml.safe_load(open(os.path.join(HERE, "config.yaml")))
@@ -1133,7 +1170,8 @@ def test_make_config_needs_an_approval_and_records_the_seed(tmp_path):
     with mock.patch("builtins.open", opener), \
             mock.patch.object(middlebox, "image_ids", return_value={"x": "y"}), \
             mock.patch.object(make_config, "vocab", return_value="{}"), \
-            mock.patch.object(middlebox, "HARNESS_BINARY", str(remote)):
+            mock.patch.object(evaluator, "why_not_run", return_value=None), \
+            mock.patch.object(middlebox, "harness_binary", return_value=str(remote)):
         make_config.main(base + ["--approve-runs", "50", "--approve-vps-hours", "2", "--approver", "adam"])
     run = tmp_path / "run"
     with real_open(run / "snapshot" / "settings.json") as f:
@@ -2977,13 +3015,307 @@ def test_a_restart_kills_survivors_whose_cmdline_still_matches(tmp_path):
 
 def test_binaries_are_deployed_restart_safely(tmp_path):
     t = make(tmp_path)
-    puts = []
-    real = t.server.put
-    t.server.put = lambda path, data, mode=0o644: puts.append(path) or real(path, data, mode)
     t.c.evaluate(CANDIDATE, "h")
-    binary = f"{t.c.root}/glamour-loop"
-    assert binary not in puts and any(p.startswith(binary + ".") for p in puts)
+    binary = t.c.binary
+    assert binary.startswith("/tmp/qg-bin/glamour-eval-")
+    puts = [p for p, _ in t.server.ever]
+    # To a temporary name, then renamed: a running one is never written over.
+    assert binary not in puts and len([p for p in puts if p.startswith(binary + ".")]) == 1
     assert t.server.files[binary] == b"ELF"
+    assert t.world.clients and all(a[0] == binary for a in t.world.clients)
+
+
+def _uploads(host, c):
+    return [p for p, _ in host.ever if p.startswith(c.binary)]
+
+
+def test_a_binary_the_host_has_isnt_uploaded_again(tmp_path):
+    # A restarted coordinator, or another run, finds it on the standing
+    # hosts by its hash.
+    t = make(tmp_path, country="ru")
+    t.c.evaluate(CANDIDATE, "h")
+    host = t.c.primary.host
+    assert len(_uploads(t.server, t.c)) == len(_uploads(host, t.c)) == 1
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert "success_rate" in c2.evaluate(CANDIDATE, "h2")
+    assert len(_uploads(t.server, t.c)) == len(_uploads(host, t.c)) == 1
+    # One that isn't whole, or isn't this harness, is replaced.
+    host.files[t.c.binary] = b"EL"
+    c3 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c3.start()
+    assert "success_rate" in c3.evaluate(CANDIDATE, "h3")
+    assert len(_uploads(host, t.c)) == 2 and len(_uploads(t.server, t.c)) == 1 and host.files[t.c.binary] == b"ELF"
+
+
+def test_a_truncated_upload_is_never_run(tmp_path):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.c.primary.host
+    real = host.put
+    host.put = lambda path, data, mode=0o644: real(path, data[:1] if path.startswith(t.c.binary) else data, mode)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "SHA-256" in out["void"] and t.world.clients == []
+    assert not [p for p in host.files if p.startswith(t.c.binary)], "the partial upload is removed"
+
+
+def test_deadlines_cover_deploying_the_harness(tmp_path):
+    t = make(tmp_path)
+    c = t.c.cfg
+    c.remote_bin = b"x" * (66 << 20)
+    assert c.deploy_s() > vp.put_timeout(66 << 20) > 600
+    late = t.c.onsets.largest("cn-primary") + c.ls.late_margin_s
+    # Neither host has it: both uploads come before the batch.
+    assert t.c._batch_need(t.c.primary, late) == c.batch_s(late) + 2 * c.deploy_s()
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + c.batch_s(late) + c.deploy_s())
+    assert "leaves no time" in out["void"] and t.ecs.calls == []
+    t.c.server_prepared = True
+    assert t.c._batch_need(t.c.primary, late) == c.batch_s(late) + c.deploy_s()
+    # And the evaluation's own budget holds glamour-eval's largest build.
+    s = evaluator.settings_from_dict(LIVE)
+    with mock.patch.object(co, "deploy_s", return_value=0.0):
+        without = evaluator.live_s(s)
+    assert evaluator.live_s(s) - without == 5 * co.deploy_s(harnesses.GLAMOUR_EVAL.max_remote_bytes)
+
+
+def test_no_instance_too_short_for_a_deployment_and_a_batch(tmp_path):
+    # 37 minutes left clears Alibaba's floor, but not a slow upload.
+    t = make(tmp_path, one_vantage=True, approval=(1000, 39 / 60))
+    t.c.cfg.remote_bin = b"x" * (66 << 20)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out["limit_reached"] and "deploying glamour-eval" in out["void"] and t.ecs.calls == []
+
+
+# glamour-eval's certificate.
+
+def test_each_client_pins_its_own_servers_certificate(tmp_path):
+    t = make(tmp_path)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert out["success_rate"] == 1.0
+    hosts = [t.server]
+    for v in (t.c.primary, t.c.confirm):
+        hosts.append(t.c.held[v.name].lease.host)
+    # Six servers, a certificate each, copied after ready to the client that
+    # pins it.
+    assert t.world.pinned == [fake_cert(str(n)) for n in range(1, 7)]
+    paths = {s["cert"] for s in t.world.servers.values()}
+    assert len(paths) == 6
+    # The key never leaves the test server, nor passes through anything the
+    # coordinator writes.
+    for h in hosts:
+        for path, data in h.ever:
+            assert b"PRIVATE KEY" not in data and not path.endswith(".key"), path
+    # And nothing of a spec's is left on either side.
+    for h in hosts:
+        assert set(h.files) == {t.c.binary}, h.address
+
+
+@pytest.mark.parametrize("cert, why", [
+    (None, "missing or empty"), (b"", "missing or empty"), (b" \n", "missing or empty"),
+    (b"not a certificate", "isn't a PEM certificate"),
+    (fake_cert(1) + CERT_KEY, "holds a private key"),
+])
+def test_a_server_without_a_usable_certificate_is_infrastructure(tmp_path, cert, why):
+    t = make(tmp_path, settings=ls(void_retries=0))
+    t.world.cert = lambda n: cert
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out and why in out["void"] and t.world.clients == []
+    assert all(not s["live"] for s in t.world.servers.values()), "the server is stopped"
+    assert not any(b"PRIVATE KEY" in d for _, d in t.c.held["cn-primary"].lease.host.ever)
+
+
+def test_glamour_loop_needs_no_certificate(tmp_path):
+    t = make(tmp_path, harness="glamour-loop")
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    assert t.world.pinned == [] and not any("--cert" in a for a in t.world.clients)
+    assert not any(a.startswith("--cert") for s in t.world.servers.values() for a in s["argv"])
+
+
+@pytest.mark.parametrize("code, why", [(3, "couldn't write its output"), (2, "bad arguments")])
+def test_the_harness_exit_codes_void(tmp_path, code, why):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.c.primary.host
+    real = host.run
+
+    def run(argv, timeout):
+        r = real(argv, timeout)
+        return r._replace(code=code) if argv[1:2] == ["client"] else r
+
+    host.run = run
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out and why in out["void"]
+
+
+def test_a_restart_removes_a_survivors_directory(tmp_path):
+    t = make(tmp_path)
+    d = f"{t.c.root}/b-1234"
+    t.server.put(f"{d}/s.json", b"{}")
+    h = t.server.spawn(["timeout", "300s", t.c.binary, "server", "--spec", f"{d}/s.json", "--ports", "20001",
+                        "--sni", "b", "--arrivals", f"{d}/a", "--cert", f"{d}/c.crt", "--cert-key", f"{d}/c.key"],
+                       f"{d}/o")
+    t.c._track_server(h, {"host": t.server.address, "binary": t.c.binary, "ports": "20001", "dir": d, "started": 0})
+    c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
+                        mono=t.clock)
+    c2.start()
+    assert not t.world.servers[h]["live"] and not [p for p in t.server.files if p.startswith(d)]
+
+
+# The real glamour-eval, driven by the coordinator as on the live hosts, with
+# both hosts this machine.
+
+EVAL = os.path.join(HERE, "bin", "glamour-eval")
+
+
+class LocalHost(vp.RemoteHost):
+    """This machine as a host: commands run as processes, and the Linux tools
+    macOS lacks (/proc, sha256sum, timeout) are answered here."""
+
+    address = "127.0.0.1"
+
+    def __init__(self):
+        self.procs, self.on_client = {}, lambda: None
+
+    def run(self, argv, timeout):
+        if argv[0] == "sha256sum":
+            if not os.path.exists(argv[1]):
+                return vp.CommandResult(1, "", "no such file")
+            return vp.CommandResult(0, middlebox.sha256_file(argv[1]) + "  " + argv[1], "")
+        if argv[0] == "cat" and argv[1].startswith("/proc/"):
+            p = self.procs[argv[1].split("/")[2]]
+            return vp.CommandResult(0, "\0".join(p.args), "") if p.poll() is None else vp.CommandResult(1, "", "")
+        if argv[1:2] == ["client"]:
+            self.on_client()
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return vp.CommandResult(p.returncode, p.stdout, p.stderr)
+
+    def put(self, path, data, mode=0o644):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, mode)
+
+    def read(self, path):
+        if not os.path.exists(path):
+            return b""
+        with open(path, "rb") as f:
+            return f.read()
+
+    def spawn(self, argv, stdout_path):
+        assert argv[0] == "timeout"
+        with open(stdout_path, "wb") as f:
+            p = subprocess.Popen(argv[2:], stdout=f, stderr=f)
+        self.procs[str(p.pid)] = p
+        return str(p.pid)
+
+    def kill(self, handle, force=False):
+        (self.procs[handle].kill if force else self.procs[handle].terminate)()
+
+
+@pytest.mark.skipif(not os.path.exists(EVAL), reason="run build.sh first, without SKIP_GLAMOUR_EVAL")
+def test_the_coordinator_drives_the_real_glamour_eval(tmp_path, monkeypatch):
+    monkeypatch.setattr(co, "BIN_DIR", str(tmp_path / "bin"))
+    s = ls(void_retries=0, runs=2, run_timeout_s=10, late_timeout_s=3)
+    with open(os.path.join(HERE, "seeds", s.positive_control, "00-builtin-salamander-compat.json")) as f:
+        positive = gs.strip_markers(f.read()).encode()
+    with open(EVAL, "rb") as f:
+        cfg = co.Config("r1", str(tmp_path / "run"), "ru", "blocked.example", 65536, 1500, s, positive, f.read())
+    co.approve(cfg.run_dir, 100, 1.0, "tester")
+    # The vantage point has its own directory, so a file only the server has
+    # isn't there for the client.
+    server, vantage = LocalHost(), LocalHost()
+    there = lambda a: a.replace(str(tmp_path / "root"), str(tmp_path / "vantage"))  # noqa: E731
+    run, put = vantage.run, vantage.put
+    vantage.run = lambda argv, t: run([there(a) for a in argv], t)
+    vantage.put = lambda path, data, mode=0o644: put(there(path), data, mode)
+    ports = co.PortTable(str(tmp_path / "ports.json"), s.port_low, s.port_high, s.cooldown("ru"))
+    c = co.Coordinator(cfg, server, vp.StandingVantage("ru-primary", "ru", vantage), None, ports)
+    c.root = str(tmp_path / "root")
+    c.start()
+    h = c._acquire(c.primary)
+    for host in (server, vantage):
+        c._prepare(host)
+    res = c.budget.reserve(20)
+
+    def specs(late, probe, spec=positive, label=co.POSITIVE):
+        return c._run_spec(h, "k", label, spec, late, probe, res)
+
+    for spec, label in ((positive, co.POSITIVE), (b'{"shaping":1}', co.CANDIDATE)):
+        got = specs(0.2, True, spec, label)
+        assert [r["stage"] for r in got["runs"]] == ["done"] * 2, got["runs"]
+        assert all(r["late_bytes"] for r in got["runs"])
+        # The trace and the arrival log name datagrams alike, so the onset
+        # reads: nothing was lost for good.
+        assert co.batch_onset(got["runs"], got["arrivals"]) is None and co.arrived_by_port(got["arrivals"])
+    # Nothing of a spec's is left on either side.
+    assert os.listdir(tmp_path / "root") == [] and os.listdir(tmp_path / "vantage") == []
+
+    # The server dies under the client: void, not a run the censor blocked.
+    vantage.on_client = lambda: [p.kill() for p in server.procs.values()]
+    with pytest.raises(vp.RemoteError, match="exited before its runs ended"):
+        specs(0.2, False)
+    assert all(p.wait(10) is not None for p in server.procs.values())
+
+
+# The run's harness.
+
+def test_a_live_run_must_use_glamour_eval(live_run, tmp_path):
+    for sc in ({"fitness": "live"}, {"fitness": "live", "harness": "glamour-loop"}):
+        with pytest.raises(ValueError, match="must use the glamour-eval harness"):
+            evaluator.settings_from_dict(sc)
+    with pytest.raises(SystemExit, match="must use the glamour-eval harness"):
+        make_config.main(["--fitness", "live", "--out", str(tmp_path / "new"), "--approve-runs", "5",
+                          "--approve-vps-hours", "1", "--approver", "a"])
+    assert not (tmp_path / "new" / "snapshot").exists()
+    # And at load, whatever wrote the snapshot.
+    path = os.path.join(live_run.dir, "settings.json")
+    with open(path) as f:
+        s = json.load(f)
+    with open(path, "w") as f:
+        json.dump({**s, "harness": "glamour-loop"}, f)
+    with pytest.raises(snapshot.NoRun, match="must use the glamour-eval harness"):
+        snapshot.open_run(live_run.run_dir)
+    with pytest.raises(snapshot.NoRun, match="must use the glamour-eval harness"):
+        co.from_snapshot(live_run.run_dir)
+
+
+def test_the_coordinator_deploys_the_frozen_harness(live_run, tmp_path):
+    co.approve(live_run.run_dir, 10, 1.0, "tester")
+    c = co.from_snapshot(live_run.run_dir, ecs=FakeEcs(Clock()), ssh=lambda *a, **k: FakeHost(a[0], None, "x"))
+    assert c.cfg.harness is harnesses.GLAMOUR_EVAL and c.cfg.remote_bin == b"ELF remote"
+    with open(live_run.live_file("glamour-eval"), "wb") as f:
+        f.write(b"another build")
+    with pytest.raises(SystemExit, match="isn't the one its manifest names"):
+        co.from_snapshot(live_run.run_dir)
+
+
+def test_a_passing_control_the_harness_refuses_is_refused(live_run, tmp_path):
+    s = live_run.settings
+    s.run_dir = str(tmp_path / "other")
+    s.live["positive_control"] = "framing-h3-tagged"
+    seen = []
+
+    def refuse(st, binary, data, must_pass):
+        assert must_pass
+        seen.append(json.loads(data))
+        return "spec class engine needs a server running the spec"
+
+    with mock.patch.object(evaluator, "why_not_run", refuse), \
+            pytest.raises(snapshot.NoRun, match="framing-h3-tagged.*can't run on glamour-eval.*class engine"):
+        snapshot.create(s, freeze_images=False)
+    assert seen[0]["framing"] and not os.path.exists(tmp_path / "other" / "snapshot")
+
+
+def test_an_oversized_remote_binary_is_refused(live_run, tmp_path):
+    import dataclasses
+
+    s = live_run.settings
+    s.run_dir = str(tmp_path / "other")
+    small = dataclasses.replace(harnesses.GLAMOUR_EVAL, max_remote_bytes=5)
+    with mock.patch.object(evaluator, "why_not_run", return_value=None), \
+            mock.patch.dict(harnesses.HARNESSES, {"glamour-eval": small}), \
+            pytest.raises(snapshot.NoRun, match="deadlines allow"):
+        snapshot.create(s, freeze_images=False)
 
 
 class _Hung:
@@ -3199,7 +3531,7 @@ def test_the_batch_estimate_is_recomputed_under_the_lock(tmp_path):  # 497400474
     t = make(tmp_path)
     t.c._vp_locks["cn-primary"] = OnsetLock(t.clock, t.c)
     late = t.c.onsets.largest("cn-primary") + t.c.cfg.ls.late_margin_s
-    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + t.c.cfg.batch_s(late) + 60)
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + t.c._batch_need(t.c.primary, late) + 60)
     assert "deadline passed while waiting" in out["void"] and t.world.clients == []
 
 
@@ -3725,7 +4057,7 @@ def test_admission_counts_the_failing_controls_longer_wait(tmp_path):  # 4974974
     late = t.c.onsets.largest("cn-primary") + c.ls.late_margin_s
     old = 3 * (co.SPEC_OVERHEAD_S + c.k * c.per_run_s(late))
     assert c.batch_s(late) > old
-    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + (old + c.batch_s(late)) / 2)
+    out = t.c.evaluate(CANDIDATE, "h", deadline=t.clock() + (old + c.batch_s(late)) / 2 + 2 * c.deploy_s())
     assert "void" in out and t.world.clients == []
 
 

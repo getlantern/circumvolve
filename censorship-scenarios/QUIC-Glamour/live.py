@@ -49,9 +49,11 @@ RESIDUAL_BLOCK_S = {"cn": 180.0, "ru": 420.0}
 # (§19.3, §19.9).
 PASS_RATE = 0.5
 
-# What a G4b elite is evidence of (§19.10).
-EVIDENCE = ("evidence about the censor only: the in-country client is glamour-loop, not the production stack, "
-            "so no G4b elite becomes a track before G4b2's production-stack check (§19.4, §19.10)")
+# What a live elite is evidence of (§19.4, §19.10): glamour-eval's client.
+EVIDENCE = ("evidence about the censor and Lantern's hysteria2x client together: the in-country client is "
+            "glamour-eval, lantern-box's hysteria2x outbound with its SNI cutting off, against a stock hysteria2 "
+            "inbound. Users run it with SNI cutting on, so an elite is checked again with it on before it becomes "
+            "a track, and specs that need the server-side normalizer were never run (§19.4)")
 UNCONFIRMED = ("UNCONFIRMED: it passed at one vantage point and the run has no second to confirm it at, so it "
                "isn't an elite and can't be promoted until a second vantage point confirms it (§19.3, G4c)")
 
@@ -96,8 +98,9 @@ class LiveSettings:
     # The port cooldown table, shared by every live run and checkout, since
     # a standing machine's ports stay blocked from one run to the next.
     state_dir: str = "~/.circumvolve/quic-glamour/live-state"
-    # glamour-loop for the vantage points and the test server.
-    remote_bin: str = "bin/glamour-loop-linux-amd64"
+    # The harness for the vantage points and the test server, which are
+    # linux/amd64; empty means build.sh's build of the run's harness.
+    remote_bin: str = ""
     # VPS lifetimes: an instance idle this long is released; every
     # instance is released this long after the coordinator starts; an
     # instance's provider-side auto-release, its whole window charged up

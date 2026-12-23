@@ -26,8 +26,13 @@ socket (Client). It owns:
   arrived was sent, counted from its first datagram; none when its last
   datagram arrived. The late exchange waits the largest onset among the
   vantage point's controls of the last onset_window_s, plus a margin.
-  glamour-loop counts that wait from the end of the transfer, which is
+  The harness counts that wait from the end of the transfer, which is
   after the Initial, so the exchange is never before the onset.
+- **The harness** (harnesses.py): the run's frozen one, deployed under its
+  hash, so a host that has it isn't sent it again. Each server process has
+  a directory of its own, removed after its runs. A glamour-eval server
+  writes its certificate there, and the coordinator copies it, never the
+  key, to the vantage point for the client to pin.
 - **Confirmation**: a spec at a success rate of at least one half runs k
   more times at the second vantage point, with its own controls; its
   success rate is the lower of the two, so it counts as an elite only if
@@ -94,11 +99,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import harnesses  # noqa: E402
 import ladder  # noqa: E402
 import live  # noqa: E402
 import vantage as vp  # noqa: E402
 from glamour_spec import parse_runs  # noqa: E402
-from middlebox import go_duration  # noqa: E402
+from middlebox import check_cert, go_duration  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -110,18 +116,32 @@ LABELS = (NEGATIVE, POSITIVE, CANDIDATE)
 PROBE_S = 10.0
 # How long spawn() may take on the test server (its SSH timeout).
 SPAWN_S = 30.0
-# How long a stopped test-server glamour-loop is polled for before SIGKILL,
+# How long a stopped test-server harness is polled for before SIGKILL,
 # and again after it.
 STOP_WAIT_S = 5.0
 STOP_POLL_S = 0.5
 STOP_CHECK_MIN_S = 2.0
-# A test-server glamour-loop's lifetime beyond its batch's runs.
+# A test-server harness's lifetime beyond its batch's runs.
 SERVER_SLACK_S = 120
-# The line a test-server glamour-loop prints when its arrival log fails
-# (harness ArrivalsErrorPrefix).
+# The line a test-server harness prints when its arrival log fails (its
+# ArrivalsErrorPrefix).
 ARRIVALS_ERROR = "arrivals-error "
-# Starting the server and copying files, per spec of a batch.
+# Starting the server, copying files, its certificate among them, checking
+# it and cleaning up, per spec of a batch: a dozen round trips.
 SPEC_OVERHEAD_S = 30.0
+# How long removing a server's directory from a host may take.
+CLEANUP_S = 10.0
+# How long hashing the harness on a host, and moving it into place, may each
+# take.
+HASH_S = 60.0
+# Where the harness is deployed on a host, under its hash.
+BIN_DIR = "/tmp/qg-bin"
+
+
+def deploy_s(size: int) -> float:
+    """The longest deploying a harness of size bytes to one host may take:
+    the check for it, its upload, the check of the upload and the move."""
+    return vp.put_timeout(size) + 3 * HASH_S
 
 
 class LimitReached(Exception):
@@ -189,7 +209,7 @@ class PortTable:
     def try_lease(self, key: str, n: int, hold_s: float, server: str = "", owner: str = "") -> Optional[List[int]]:
         """Besides each key's cooldowns, a port in use on a server is taken
         for every key, vantage point and run sharing the table: all of a
-        server's glamour-loops bind 0.0.0.0. Each such hold carries its
+        server's harnesses bind 0.0.0.0. Each such hold carries its
         lease's owner token, so only that lease's release clears it."""
         with _flock(self.path):
             table = _read(self.path, {})
@@ -776,7 +796,8 @@ class Config:
     path_mtu: int
     ls: live.LiveSettings
     positive: bytes  # the framing builtin
-    remote_bin: bytes  # glamour-loop for linux
+    remote_bin: bytes  # the run's harness for linux
+    harness: harnesses.Harness = harnesses.HARNESSES[harnesses.LIVE]
 
     @property
     def k(self) -> int:
@@ -790,6 +811,9 @@ class Config:
         waits out its probes (Coordinator._batch), then two at late_after."""
         neg = max(late_after, PROBE_S + self.ls.late_margin_s)
         return (SPEC_OVERHEAD_S + self.k * self.per_run_s(neg)) + 2 * (SPEC_OVERHEAD_S + self.k * self.per_run_s(late_after))
+
+    def deploy_s(self) -> float:
+        return deploy_s(len(self.remote_bin))
 
     def worst_runs(self, vantages: int = 2) -> int:
         """The most runs one spec can dispatch: three specs, k runs each,
@@ -843,6 +867,8 @@ class Coordinator:
         self.stopped: Optional[str] = None
         self.root = f"/tmp/qg-{cfg.run_id}"
         self.server_prepared = False
+        self._bin_sha = hashlib.sha256(cfg.remote_bin).hexdigest()
+        self.binary = f"{BIN_DIR}/{cfg.harness.name}-{self._bin_sha[:16]}"
         # Provisions in flight, by ledger key: shutdown waits for them.
         self._inflight: set = set()
         self._inflight_cv = threading.Condition()
@@ -898,7 +924,7 @@ class Coordinator:
         try:
             stopped = self.kill_survivors()
             if stopped:
-                logger.warning("stopped test-server glamour-loops a crashed coordinator left: %s", stopped)
+                logger.warning("stopped test-server harnesses a crashed coordinator left: %s", stopped)
         except Exception as e:
             logger.error("stopping survivors: %s", e)
         for k in self.budget.open_keys():
@@ -1398,7 +1424,8 @@ class Coordinator:
         at most instance_window_h ahead and never past the teardown
         deadline, within what the approval leaves, shared by the vantage
         points still to provision. Its whole window is charged up front.
-        LimitReached when that is under Alibaba's 31-minute floor. Sized
+        LimitReached when that is under Alibaba's 31-minute floor, or too
+        short to deploy the harness and run one batch. Sized
         from the same start charge() uses: the earlier of our clock and the
         provider's."""
         now = min(self.clock(), provider_now) if provider_now is not None else self.clock()
@@ -1414,6 +1441,11 @@ class Coordinator:
         auto_s = release_by - now
         # The floor holds by both clocks: acquire() checks it against the
         # later one, which it is given (Coordinator._acquire).
+        need = self.cfg.batch_s(self.onsets.largest(v.name)) + self._deploy_left(None) + AUTO_RELEASE_MARGIN_S
+        if release_by - later >= floor and auto_s < need:
+            raise LimitReached(f"{v.name} could run only {auto_s / 60:.0f} more minutes within the run's VPS-hours, "
+                               f"window and teardown deadline, and deploying {self.cfg.harness.name} and one batch "
+                               f"may take {need / 60:.0f}")
         if release_by - later < floor:
             raise LimitReached(f"{v.name} could run only {max(auto_s, 0) / 60:.0f} more minutes within the run's "
                                f"VPS-hours and teardown deadline, under Alibaba Cloud's {floor / 60:.0f}-minute "
@@ -1428,7 +1460,8 @@ class Coordinator:
         with self._lock:
             h = self.held.get(v.name)
             if h is not None and not h.released:
-                if h.expires - self.mono() >= self.cfg.batch_s(self.onsets.largest(v.name)) + AUTO_RELEASE_MARGIN_S:
+                need = self.cfg.batch_s(self.onsets.largest(v.name)) + self._deploy_left(h) + AUTO_RELEASE_MARGIN_S
+                if h.expires - self.mono() >= need:
                     h.busy += 1
                     return h
                 stale = self._detach(v.name)
@@ -1588,7 +1621,7 @@ class Coordinator:
             if attempt:
                 self.sleep(self.cfg.ls.void_wait_s)
             late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
-            if deadline is not None and self.clock() + self.cfg.batch_s(late) > deadline:
+            if deadline is not None and self.clock() + self._batch_need(v, late) > deadline:
                 return {"void": "the evaluation's deadline leaves no time for a batch at " + v.name
                                 + (f" (earlier batches: {' | '.join(whys)})" if whys else "")}
             def check(need_s: float) -> None:
@@ -1603,7 +1636,7 @@ class Coordinator:
                     # or the client; and the batch ahead may have measured a
                     # longer onset, which this batch starts with.
                     late = self.onsets.largest(v.name) + self.cfg.ls.late_margin_s
-                    if deadline is not None and self.clock() + self.cfg.batch_s(late) > deadline:
+                    if deadline is not None and self.clock() + self._batch_need(v, late) > deadline:
                         return {"void": f"the evaluation's deadline passed while waiting for {v.name}"}
                     if not waiting():
                         return {"void": f"the client stopped waiting while {v.name} was busy"}
@@ -1622,17 +1655,66 @@ class Coordinator:
             return r
         return {"void": f"{v.name}: still void after {len(whys)} batches: " + " | ".join(whys)}
 
+    def _deploy_left(self, h: Optional[_Held]) -> float:
+        """The longest deploying the harness may still take before a batch
+        on h: to it, and to the test server, where either lacks it."""
+        return self.cfg.deploy_s() * ((h is None or not h.prepared) + (not self.server_prepared))
+
+    def _batch_need(self, v: vp.VantagePoint, late: float) -> float:
+        """The longest a batch at v can take, its deployments included."""
+        with self._lock:
+            h = self.held.get(v.name)
+            return self.cfg.batch_s(late) + self._deploy_left(None if h is None or h.released else h)
+
+    def _has_binary(self, host: vp.RemoteHost, path: str) -> Optional[bool]:
+        """Whether path on host is the run's harness, by its SHA-256; None
+        when the host can't say."""
+        r = host.run(["sha256sum", path], HASH_S)
+        return r.stdout.split()[:1] == [self._bin_sha] if r.code == 0 else None
+
     def _prepare(self, host: vp.RemoteHost) -> str:
-        """Deploys glamour-loop restart-safely: to a temporary name, then
-        renamed over the old one, which works while a survivor from a
-        crashed coordinator still runs it."""
-        path = f"{self.root}/glamour-loop"
+        """Deploys the harness under its hash, unless the host already has
+        it whole, from an earlier batch, coordinator or run: a standing
+        machine and the test server keep it, and it takes minutes over a
+        slow link. It goes to a temporary name, is checked, and is then
+        renamed into place, so an interrupted upload is never run."""
+        path = self.binary
+        if self._has_binary(host, path):
+            return path
         tmp = f"{path}.{uuid.uuid4().hex[:8]}"
-        host.put(tmp, self.cfg.remote_bin, 0o755)
-        r = host.run(["mv", "-f", tmp, path], 60)
-        if r.code != 0:
-            raise vp.RemoteError(f"deploying glamour-loop on {host.address}: {r.stderr.strip()[-300:]}")
+        try:
+            host.put(tmp, self.cfg.remote_bin, 0o755)
+            if not self._has_binary(host, tmp):
+                raise vp.RemoteError(f"deploying {self.cfg.harness.name} on {host.address}: the uploaded file's "
+                                     "SHA-256 isn't its own, or the host has no sha256sum")
+            r = host.run(["mv", "-f", tmp, path], HASH_S)
+            if r.code != 0:
+                raise vp.RemoteError(f"deploying {self.cfg.harness.name} on {host.address}: "
+                                     f"{r.stderr.strip()[-300:]}")
+        except vp.RemoteError:
+            self._remove(host, tmp)
+            raise
         return path
+
+    def _remove(self, host: vp.RemoteHost, path: str) -> None:
+        """Removes a path the coordinator made on a host. A host that won't
+        is only logged: the runs' results stand without it."""
+        try:
+            r = host.run(["rm", "-rf", path], CLEANUP_S)
+            why = "" if r.code == 0 else r.stderr.strip()[-200:]
+        except vp.RemoteError as e:
+            why = str(e)
+        if why:
+            logger.warning("removing %s on %s: %s", path, host.address, why)
+
+    def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost) -> None:
+        """Copies the certificate a ready server wrote, from the test server
+        to the same path on the vantage point. Its key stays where it is."""
+        cert = self.server.read(cert_path)
+        why = check_cert(cert)
+        if why:
+            raise vp.RemoteError(f"{label}: the test server's certificate {why}")
+        host.put(cert_path, cert)
 
     @property
     def _servers_path(self) -> str:
@@ -1648,8 +1730,8 @@ class Coordinator:
             live.write_json(self._servers_path, got)
 
     def kill_survivors(self) -> List[str]:
-        """Stops the test-server glamour-loops a crashed coordinator left
-        running, each only if its PID's command line is still that server's
+        """Stops the test-server harnesses a crashed coordinator left
+        running, and removes their directories, each only if its PID's command line is still that server's
         (a reused PID is left alone). Returns the PIDs stopped."""
         stopped = []
         for pid, info in _read(self._servers_path, {}).items():
@@ -1664,6 +1746,8 @@ class Coordinator:
                     if not self._stop_server(pid):
                         continue  # still tracked, for the next start
                     stopped.append(pid)
+                if str(info.get("dir", "")).startswith(f"{self.root}/b-"):
+                    self._remove(self.server, info["dir"])
             except vp.RemoteError as e:
                 logger.error("checking survivor %s: %s", pid, e)
                 continue
@@ -1743,7 +1827,10 @@ class Coordinator:
         d = f"{self.root}/b-{uuid.uuid4().hex[:12]}"
         tag = label.replace(" ", "-")
         spec_path, out_path, arr_path = f"{d}/{tag}.json", f"{d}/{tag}.out", f"{d}/{tag}.arrivals"
-        binary = f"{self.root}/glamour-loop"
+        cert_path, key_path = f"{d}/{tag}.crt", f"{d}/{tag}.key"
+        needs_cert = c.harness.needs_cert
+        binary = self.binary
+        copied = False
         stopped = True  # no server, nothing to stop
         try:
             self.server.put(spec_path, data)
@@ -1757,21 +1844,28 @@ class Coordinator:
             stopped = False
             handle = self.server.spawn(["timeout", f"{lifetime}s", binary, "server", "--spec", spec_path,
                                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", c.forbidden_domain,
-                                        "--arrivals", arr_path], out_path)
+                                        "--arrivals", arr_path]
+                                       + (["--cert", cert_path, "--cert-key", key_path] if needs_cert else []),
+                                       out_path)
             try:
                 self._track_server(handle, {"host": self.server.address, "binary": binary, "ports": plist,
-                                            "started": self.clock()})
+                                            "dir": d, "started": self.clock()})
                 # A spawn that stalled past the hold may have lost a port to
                 # another lease: the server just started is stopped (finally).
                 if not self.ports.hold(ports, server=self.server.address, owner=owner,
                                        until=self.clock() + lifetime):
                     raise vp.RemoteError(f"{label}: the server ports' lease was lost during the spawn")
                 self._wait_ready(out_path)
+                copied = True
                 h.lease.host.put(spec_path, data)
+                if needs_cert:
+                    self._copy_cert(cert_path, label, h.lease.host)
                 argv = [binary, "client", "--spec", spec_path, "--server", f"{self.server.address}:{ports[0]}",
                         "--ports", plist, "--sni", c.forbidden_domain, "--bytes", str(c.transfer_bytes),
                         "--timeout", go_duration(c.ls.run_timeout_s), "--late-after", go_duration(late_after),
                         "--late-timeout", go_duration(c.ls.late_timeout_s)]
+                if needs_cert:
+                    argv += ["--cert", cert_path]
                 if probe:
                     argv.append("--probe")
                 check(run_s)
@@ -1786,7 +1880,7 @@ class Coordinator:
                         raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
                     self.budget.spend(res, k)
                 r = h.lease.host.run(argv, run_s)
-                self._check_alive(handle, spec_path, label)
+                self._check_alive(handle, spec_path, out_path, label)
             finally:
                 stopped = self._stop_server(handle)
             arrivals = self.server.read(arr_path).decode("utf-8", "replace")
@@ -1794,6 +1888,11 @@ class Coordinator:
                           if l.startswith(ARRIVALS_ERROR)]
         finally:
             self.ports.release(key, ports, server=self.server.address, owner=owner, keep_active=not stopped)
+            # Nothing is kept: each server's certificate, key and logs are
+            # its own.
+            self._remove(self.server, d)
+            if copied:
+                self._remove(h.lease.host, d)
         if log_errors:
             # A line the log lost would read as a datagram the censor
             # dropped, and the onset as earlier than it is: void, not scored.
@@ -1801,11 +1900,11 @@ class Coordinator:
                                  f"({log_errors[0][len(ARRIVALS_ERROR):].strip()[:200]})")
         runs = parse_runs(r.stdout)
         if r.code not in (0, 1) or len(runs) != k:
-            raise vp.RemoteError(f"{label}: the client exited {r.code} after {len(runs)} of {k} runs: "
-                                 f"{r.stderr.strip()[-500:]}")
+            raise vp.RemoteError(f"{label}: the client exited {r.code}{harnesses.exit_why(r.code)} after {len(runs)} "
+                                 f"of {k} runs: {harnesses.last_failure(runs)}{r.stderr.strip()[-500:]}")
         return {"runs": runs, "ports": ports, "arrivals": arrivals}
 
-    def _check_alive(self, handle: str, spec_path: str, label: str) -> None:
+    def _check_alive(self, handle: str, spec_path: str, out_path: str, label: str) -> None:
         """Raises RemoteError, which voids the batch, unless the server
         spawned for spec_path still runs once its client is done (§19.4).
         Runs against a dead server time out as a censor's block does, so a
@@ -1816,10 +1915,11 @@ class Coordinator:
         line is empty, isn't taken for it."""
         r = self.server.run(["cat", f"/proc/{handle}/cmdline"], 30)
         if r.code != 0 or spec_path not in r.stdout.split("\x00"):
-            raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended")
+            said = self.server.read(out_path).decode("utf-8", "replace").strip()[-300:]
+            raise vp.RemoteError(f"{label}: the test server's process exited before its runs ended: {said}")
 
     def _stop_server(self, handle: str) -> bool:
-        """Kills a test-server glamour-loop and confirms it is gone (its
+        """Kills a test-server harness and confirms it is gone (its
         /proc entry missing). Unconfirmed, it stays tracked, for a restart
         to stop, and its ports stay held for its lifetime."""
         def gone_within(wait_s: float) -> bool:
@@ -1841,7 +1941,7 @@ class Coordinator:
                 self.server.kill(handle, force=True)
                 gone = gone_within(STOP_WAIT_S)
         except vp.RemoteError as e:
-            logger.error("stopping test-server glamour-loop %s: %s", handle, e)
+            logger.error("stopping test-server harness %s: %s", handle, e)
             return False
         if gone:
             self._track_server(handle, None)
@@ -1854,7 +1954,7 @@ class Coordinator:
             if any(l.startswith("ready ") for l in text.splitlines()):
                 return
             if self.clock() >= until:
-                raise vp.RemoteError(f"the test server's glamour-loop never got ready: {text.strip()[-300:]}")
+                raise vp.RemoteError(f"the test server's {self.cfg.harness.name} never got ready: {text.strip()[-300:]}")
             self.sleep(0.5)
 
     def report(self) -> dict:
@@ -2101,7 +2201,7 @@ class Client:
 def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
                   ssh: Optional[Callable[..., vp.RemoteHost]] = None) -> Coordinator:
     """The coordinator of a live run, from its frozen snapshot: settings,
-    hosts file, framing builtin and glamour-loop for linux."""
+    hosts file, framing builtin and its harness for linux."""
     import snapshot
     import yaml
 
@@ -2115,10 +2215,12 @@ def from_snapshot(run_dir: str, ecs: Optional[vp.EcsApi] = None,
     hosts = vp.load_hosts(hosts_cfg, s.country, ls.provision_timeout_s, ecs=ecs, ssh=ssh)
     with open(snap.live_file("positive.json"), "rb") as f:
         positive = f.read()
-    with open(snap.live_file("glamour-loop"), "rb") as f:
+    with open(snap.live_file(s.harness), "rb") as f:
         remote_bin = f.read()
+    if hashlib.sha256(remote_bin).hexdigest() != snap.manifest()["files"].get(f"live/{s.harness}"):
+        raise SystemExit(f"{run_dir}: the frozen {s.harness} for the live hosts isn't the one its manifest names")
     cfg = Config(s.run_id, snap.run_dir, s.country, s.forbidden_domain, s.transfer_bytes, s.path_mtu, ls,
-                 positive, remote_bin)
+                 positive, remote_bin, harnesses.get(s.harness))
     ports = PortTable(os.path.join(s.path(os.path.expanduser(ls.state_dir)), "ports.json"), ls.port_low, ls.port_high,
                       ls.cooldown(s.country))
     return Coordinator(cfg, hosts.server, hosts.primary, hosts.confirm, ports)

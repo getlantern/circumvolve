@@ -7,10 +7,11 @@ Containers on docker's bridge network, for one batch:
   queue, NAT the clients' traffic to the servers so replies come back
   through them, and log their verdicts per flow;
 - for each spec of the batch (the controls, then the candidate), a
-  glamour-loop server running it, normalizer included, listening on the
-  spec's own server ports, and a glamour-loop client making one run to
-  each port, with a host route sending its traffic to the server through
-  the middlebox.
+  server of the run's harness (harnesses.py) running it, listening on the
+  spec's own server ports, and a client of the same harness making one run
+  to each port, with a host route sending its traffic to the server
+  through the middlebox. A glamour-eval client gets a copy of its server's
+  certificate, never the key.
 
 Every run uses a fresh server port from a pool below the client's source
 ports (§19.9). The result feeds a separate, non-deployable archive (§19.3):
@@ -32,6 +33,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Dict, List, NamedTuple, Optional
 
+import harnesses
 from glamour_spec import parse_runs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +41,7 @@ OPENGFW_SETUP = os.path.join(HERE, "..", "QUIC-SNI-Blocking", "evaluator_setup",
 HARNESS_SETUP = os.path.join(HERE, "evaluator_setup", "harness")
 # Not opengfw:latest, which QUIC-SNI-Blocking rebuilds without the label.
 OPENGFW_IMAGE = "quic-glamour-opengfw:latest"
-HARNESS_IMAGE = "quic-glamour-harness:latest"
+HARNESS_IMAGES = {h.image: h for h in harnesses.HARNESSES.values()}
 CENSORLAB_IMAGE = "quic-glamour-censorlab:latest"
 
 # The CensorLab build every run uses: build.sh builds the flake's slim
@@ -89,13 +91,17 @@ def opengfw_rules(forbidden_domain: str) -> str:
 
 
 # SOURCE_LABEL ties an image to what it was built from: harness_source of
-# the harness image's Dockerfile and linux glamour-loop, the SHA-256 of
+# a harness image's Dockerfile and linux harness binary, the SHA-256 of
 # Dockerfile.opengfw for OpenGFW's, and CENSORLAB_SOURCE for CensorLab's.
 # build.sh sets it.
 SOURCE_LABEL = "org.circumvolve.quic-glamour.source"
-HARNESS_BINARY = os.path.join(HARNESS_SETUP, "glamour-loop")
 HARNESS_DOCKERFILE = os.path.join(HARNESS_SETUP, "Dockerfile.harness")
 OPENGFW_DOCKERFILE = os.path.join(OPENGFW_SETUP, "Dockerfile.opengfw")
+
+
+def harness_binary(h: harnesses.Harness) -> str:
+    """build.sh's linux build of the harness, for its image."""
+    return os.path.join(HARNESS_SETUP, h.name)
 
 
 def sha256_file(path: str) -> str:
@@ -107,16 +113,16 @@ def sha256_file(path: str) -> str:
 
 
 def harness_source(dockerfile: str, binary: str) -> str:
-    """The harness image's source label: the SHA-256 of its Dockerfile's
-    and its glamour-loop's digests, space-separated, as build.sh computes
+    """A harness image's source label: the SHA-256 of its Dockerfile's
+    and its harness binary's digests, space-separated, as build.sh computes
     it, so a change to either needs a rebuild."""
     return hashlib.sha256(f"{sha256_file(dockerfile)} {sha256_file(binary)}".encode()).hexdigest()
 
 
 def ensure_images(client, sources: Dict[str, str], harness_context: Optional[str] = None) -> None:
     """Builds the images a run needs when they're missing, labeled with
-    their sources. The harness image is built from harness_context, a
-    directory holding Dockerfile.harness and the linux glamour-loop, by
+    their sources. A harness image is built from harness_context, a
+    directory holding Dockerfile.harness and the linux harness binary, by
     default build.sh's evaluator_setup/harness; a snapshot passes its own
     copies, so the image holds exactly what it hashed. CensorLab's image
     takes minutes to build, so only build.sh builds it."""
@@ -124,7 +130,7 @@ def ensure_images(client, sources: Dict[str, str], harness_context: Optional[str
 
     builds = {
         OPENGFW_IMAGE: (OPENGFW_SETUP, "Dockerfile.opengfw"),
-        HARNESS_IMAGE: (harness_context or HARNESS_SETUP, "Dockerfile.harness"),
+        **{image: (harness_context or HARNESS_SETUP, "Dockerfile.harness") for image in HARNESS_IMAGES},
     }
     for tag in sources:
         try:
@@ -135,14 +141,15 @@ def ensure_images(client, sources: Dict[str, str], harness_context: Optional[str
         if tag not in builds:
             raise StageError(f"no {tag} image; run build.sh, which builds it from CensorLab {CENSORLAB_COMMIT}")
         context, dockerfile = builds[tag]
-        client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True,
+        args = {"HARNESS": HARNESS_IMAGES[tag].name} if tag in HARNESS_IMAGES else {}
+        client.images.build(path=context, dockerfile=dockerfile, tag=tag, rm=True, buildargs=args,
                             labels={SOURCE_LABEL: sources[tag]})
 
 
 def image_ids(sources: Dict[str, str], client=None, harness_context: Optional[str] = None) -> Dict[str, str]:
     """The IDs the image tags in sources name now, building any missing one
     that can be built, each of which must carry the source given for it: an
-    image built from other sources (an older glamour-loop, or CensorLab from
+    image built from other sources (an older harness, or CensorLab from
     another commit) is refused. A run's snapshot records the IDs once, and
     its batches start containers by them, so retagging an image mid-run
     changes nothing for it."""
@@ -340,6 +347,44 @@ def _tar(files: dict) -> bytes:
     return buf.getvalue()
 
 
+# A glamour-eval server's certificate and key, in its own container, and the
+# certificate's copy in its client's.
+CERT_PATH, CERT_KEY_PATH = "/server.crt", "/server.key"
+
+
+def check_cert(data: bytes) -> Optional[str]:
+    """Why data can't be the server's certificate for a client to pin, or
+    None: missing or empty, or anything but certificates, a key above
+    all."""
+    if not data.strip():
+        return "is missing or empty"
+    if b"PRIVATE KEY" in data:
+        return "holds a private key"
+    if b"-----BEGIN CERTIFICATE-----" not in data or b"-----END CERTIFICATE-----" not in data:
+        return "isn't a PEM certificate"
+    return None
+
+
+def _server_cert(server, label: str, deadline: Optional[float]) -> bytes:
+    """The certificate a ready server wrote, read from its container."""
+    import docker
+
+    def fetch():
+        try:
+            chunks, _ = server.get_archive(CERT_PATH)
+        except docker.errors.NotFound:
+            return b""
+        with tarfile.open(fileobj=io.BytesIO(b"".join(chunks))) as tar:
+            f = tar.extractfile(tar.getmembers()[0])
+            return f.read() if f else b""
+
+    data = _call(fetch, deadline)
+    why = check_cert(data)
+    if why:
+        raise StageError(f"{label}: the server's certificate {why}")
+    return data
+
+
 def _ip(container, deadline: Optional[float] = None) -> str:
     _call(container.reload, deadline)
     return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
@@ -354,7 +399,7 @@ def _check_deadline(deadline: Optional[float]) -> None:
 
 
 def wait_ready(server, label: str, deadline: Optional[float] = None) -> None:
-    """Waits for the glamour-loop server to print its ready line, which it
+    """Waits for the harness server to print its ready line, which it
     does once it listens on all its ports, so no client of the batch starts
     against a server that isn't there yet. A server that never gets ready
     is the stage failing: StageError, never the candidate's."""
@@ -452,12 +497,14 @@ def run_batch(
     proceed: Optional[Callable[[str, dict, List[Verdict]], bool]] = None,
     client=None,
     deadline: Optional[float] = None,
+    harness: harnesses.Harness = harnesses.GLAMOUR_LOOP,
 ) -> Batch:
     """Runs each spec through one middlebox, in order, runs times each,
     each run to a fresh server port of ports, with its own server and
     client. The controls and the candidate of one batch thus share the path.
     Containers start from the image IDs in images (by tag), and the
-    middlebox mounts config_dir, both from the run's snapshot. After each
+    middlebox mounts config_dir, both from the run's snapshot; harness
+    names the image and its binary. After each
     spec, proceed(label, result, verdicts so far) may stop the batch by
     returning False. Raises StageError when docker fails, and
     DeadlineExceeded, having removed every container, once deadline (a
@@ -515,10 +562,11 @@ def run_batch(
             mine = ports.take(runs)
             plist = ",".join(str(p) for p in mine)
             server = create(lambda: client.containers.create(
-                images[HARNESS_IMAGE],
+                images[harness.image],
                 name=f"qg-server-{uid}-{i}",
-                command=["glamour-loop", "server", "--spec", "/spec.json",
-                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", spec.sni],
+                command=[harness.name, "server", "--spec", "/spec.json",
+                         "--listen", "0.0.0.0:0", "--ports", plist, "--sni", spec.sni]
+                + (["--cert", CERT_PATH, "--cert-key", CERT_KEY_PATH] if harness.needs_cert else []),
                 network_mode="bridge",
                 labels=labels("server"),
             ), f"qg-server-{uid}-{i}")
@@ -526,17 +574,22 @@ def run_batch(
             _call(server.start, deadline)
             wait_ready(server, spec.label, deadline)
             srv_ip = _ip(server, deadline)
+            pin = ""
+            if harness.needs_cert:
+                archive = _tar({"spec.json": spec.data,
+                                CERT_PATH.lstrip("/"): _server_cert(server, spec.label, deadline)})
+                pin = f"--cert {CERT_PATH} "
 
             cl = create(lambda: client.containers.create(
-                images[HARNESS_IMAGE],
+                images[harness.image],
                 name=f"qg-client-{uid}-{i}",
                 command=[
                     "sh",
                     "-c",
                     f"ip route add {srv_ip}/32 via {mb_ip} && "
-                    f"exec glamour-loop client --spec /spec.json --server {srv_ip}:{mine[0]} --ports {plist} "
+                    f"exec {harness.name} client --spec /spec.json --server {srv_ip}:{mine[0]} --ports {plist} "
                     f"--sni {shlex.quote(spec.sni)} --bytes {transfer_bytes} --timeout {go_duration(run_timeout_s)} "
-                    f"{' '.join(late)}".rstrip(),
+                    f"{pin}{' '.join(late)}".rstrip(),
                 ],
                 cap_add=["NET_ADMIN"],
                 sysctls={"net.ipv4.conf.all.accept_redirects": "0"},
@@ -557,11 +610,13 @@ def run_batch(
             stderr = _call(lambda: cl.logs(stdout=False, stderr=True), deadline).decode("utf-8", errors="replace")
             results = parse_runs(stdout)
             code = status.get("StatusCode")
-            # glamour-loop client exits 0, or 1 when a run failed; anything
-            # else, a missing trial, or a server or middlebox that died, is
-            # the stage failing, never the spec.
+            # The client exits 0, or 1 when a run failed; anything else, a
+            # missing trial, or a server or middlebox that died, is the
+            # stage failing, never the spec: runs against a dead server time
+            # out as a block does (§19.4).
             if code not in (0, 1) or len(results) != runs:
-                raise StageError(f"{spec.label}: the client exited {code} after {len(results)} of {runs} runs: "
+                raise StageError(f"{spec.label}: the client exited {code}{harnesses.exit_why(code)} after "
+                                 f"{len(results)} of {runs} runs: {harnesses.last_failure(results)}"
                                  f"{stderr.strip()[-2000:]}")
             for c, role in ((server, "server"), (middlebox, "middlebox")):
                 _call(c.reload, deadline)

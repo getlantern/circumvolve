@@ -6,7 +6,7 @@
 # (ALIBABA_CLOUD_ACCESS_KEY_ID and _SECRET in the environment, or a
 # profile), never from this file.
 
-# The test server outside the country: runs glamour-loop's server, with its
+# The test server outside the country: runs glamour-eval's server, with its
 # arrival log, on the live port pool (20000-31999 UDP must be open).
 server:
   address: 203.0.113.10

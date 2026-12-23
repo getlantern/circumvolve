@@ -8,12 +8,13 @@ loopback could rank as an elite. Here the fitness is zero unless the last
 stage scored it.
 
 Every evaluation runs from its run's snapshot (snapshot.py): the glamour
-CLI, glamour-loop, the scenario base, the ladder's enabled rungs with their
-frozen scripts and configs, and the docker image IDs, frozen when the run
-starts, with the run's settings. make_config.py creates the run, with
-frozen copies of this code and the seeds; OpenEvolve loads the copy, which
-finds its run from its own place in it, or from QUIC_GLAMOUR_RUN. Nothing in
-the checkout or on the docker host changes under a run.
+CLI, the run's harness (harnesses.py), the scenario base, the ladder's
+enabled rungs with their frozen scripts and configs, and the docker image
+IDs, frozen when the run starts, with the run's settings. make_config.py
+creates the run, with frozen copies of this code and the seeds; OpenEvolve
+loads the copy, which finds its run from its own place in it, or from
+QUIC_GLAMOUR_RUN. Nothing in the checkout or on the docker host changes
+under a run.
 
 1. Parse and base check: strip the EVOLVE-BLOCK lines, parse the JSON
    (a repeated key is an error), and refuse a candidate whose sections
@@ -26,11 +27,13 @@ the checkout or on the docker host changes under a run.
    name) and fitness mode is reused. The evaluation only reads the cache:
    OpenEvolve's fork writes it, through accept_result, once it accepts a
    result that didn't time out (§19.9, "Voids and deadlines").
-4. Loopback: glamour-loop's in-process transfer, a full handshake and the
+4. Loopback: the harness's in-process transfer, a full handshake and the
    transfer echoed byte for byte, run several times; every run must pass.
    Its wire bytes against the empty spec's give the overhead penalty. A
    datagram larger than the path MTU allows fails every rung (§19.9, "No
-   IP fragments"). It needs no docker.
+   IP fragments"). It needs no docker. A spec glamour-eval refuses to run
+   scores zero here, with glamour-eval's reason as the artifact, once the
+   empty spec shows that the harness itself works.
 5. The censor ladder (ladder.py): the candidate's runs through each
    enabled rung, each rung its own middlebox batch with its own controls.
    The fitness is the mean success rate over the rungs; a candidate passes
@@ -77,6 +80,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import glamour_spec as gs  # noqa: E402
+import harnesses  # noqa: E402
 import coordinator  # noqa: E402
 import ladder  # noqa: E402
 import live  # noqa: E402
@@ -124,7 +128,10 @@ class Settings:
     # The allowed control's SNI: on no rung's list.
     allowed_domain: str = "allowed.example"
     glamour_bin: str = "bin/glamour"
-    harness_bin: str = "bin/glamour-loop"
+    # The harness every stage of the run uses (harnesses.py), and its
+    # binary for this host: empty means build.sh's.
+    harness: str = harnesses.DEFAULT
+    harness_bin: str = ""
     transfer_bytes: int = 64 * 1024
     loopback_runs: int = 3
     # k: the runs per spec in each rung's batch.
@@ -152,12 +159,12 @@ class Settings:
     def path(self, p: str) -> str:
         return p if os.path.isabs(p) else os.path.join(HERE, p)
 
+    def harness_path(self) -> str:
+        return self.path(self.harness_bin or harnesses.get(self.harness).host_bin)
+
 
 # The shortest late margin or timeout: the harness takes milliseconds.
 MIN_DURATION_S = 0.001
-# glamour-loop's server drops a connection idle for 5 minutes (serverIdle
-# in harness/main.go); a run, its late wait included, ends well before.
-MAX_CONNECTION_S = 240
 
 # Container start, the middlebox's readiness and a server's, per batch.
 BATCH_OVERHEAD_S = 45
@@ -195,14 +202,18 @@ UNCONFIRMED_SHARE = 0.5
 
 def live_s(s: Settings) -> float:
     """The longest the in-country stage can take: a batch at each vantage
-    point, every retry with its wait, provisioning, and the port cooldown
+    point, every retry with its wait, provisioning, deploying the harness
+    at its largest over a slow link, and the port cooldown
     a busy pool may make it wait, twice over for evaluations queued on the
     same vantage point."""
     ls = live.live_settings(s.live)
     per_run = ls.run_timeout_s + LIVE_ONSET_PLAN_S + ls.late_margin_s + ls.late_timeout_s + coordinator.PROBE_S + 5
     batch = 3 * (coordinator.SPEC_OVERHEAD_S + ls.runs * per_run)
-    per_vantage = (ls.void_retries + 1) * (batch + ls.void_wait_s) + ls.provision_timeout_s
-    return 2 * (2 * per_vantage + ls.cooldown(s.country))
+    # The harness is uploaded to each fresh vantage point, and once to the
+    # test server.
+    deploy = coordinator.deploy_s(harnesses.get(s.harness).max_remote_bytes)
+    per_vantage = (ls.void_retries + 1) * (batch + ls.void_wait_s) + ls.provision_timeout_s + deploy
+    return 2 * (2 * per_vantage + ls.cooldown(s.country)) + deploy
 
 
 def deadline_s(s: Settings) -> float:
@@ -230,6 +241,8 @@ def settings_from_dict(sc: dict) -> Settings:
         raise ValueError("transfer_bytes must be 50–100 KB (§17.7)")
     if s.fitness not in FITNESSES:
         raise ValueError(f"fitness must be one of {FITNESSES}, not {s.fitness!r}")
+    harness = harnesses.get(s.harness)
+    harnesses.check_fitness(s.harness, s.fitness)
     for k in ("ladder_runs", "loopback_runs"):
         if getattr(s, k) < 1:
             raise ValueError(f"{k} must be at least 1")
@@ -263,9 +276,9 @@ def settings_from_dict(sc: dict) -> Settings:
     # onsets.
     onset = max((ladder.RUNGS[n].onset_s for n in s.rungs), default=0.0) if s.fitness in LADDERED else 0.0
     longest = onset + s.late_margin_s + s.late_timeout_s + s.run_timeout_s
-    if s.fitness in LADDERED and longest >= MAX_CONNECTION_S:
+    if s.fitness in LADDERED and harness.max_connection_s is not None and longest >= harness.max_connection_s:
         raise ValueError(f"a run's transfer, late wait and late exchange ({longest:.0f}s) must end within "
-                         f"{MAX_CONNECTION_S}s, before glamour-loop's server drops an idle connection")
+                         f"{harness.max_connection_s}s, before {harness.name}'s server drops an idle connection")
     if s.allowed_domain == s.forbidden_domain or s.allowed_domain.endswith("." + s.forbidden_domain):
         raise ValueError("the allowed control's domain must not be the blocked one or under it, "
                          "or every rung would block it")
@@ -335,31 +348,78 @@ def compile_spec(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[flo
     return gs.parse_check(p.stdout, p.returncode, p.stderr)
 
 
+class SpecRefused(Exception):
+    """The harness won't run this spec, though glamour check passed it: the
+    candidate's own result, with the harness's reason."""
+
+
+def refusal(h: harnesses.Harness, run: dict) -> Optional[str]:
+    """The harness's reason for refusing a loopback's spec, or None.
+    glamour-eval checks the spec before it opens a socket, so a refusal is a
+    result at compile, or at serve, with no server address; once a run
+    starts it has one, so a client that then fails to start at compile is
+    the harness's failure."""
+    if h.refuses_specs and run.get("stage") in ("compile", "serve") and not run.get("server_addr"):
+        return run.get("error") or f"refused at {run['stage']}"
+    return None
+
+
+def loopback_run(s: Settings, binary: str, spec_path: str, deadline: Optional[float] = None) -> dict:
+    """One loopback transfer by a harness binary. A result at a stage the
+    spec reaches, passed or not, is the spec's; SpecRefused says the harness
+    won't run it; any other outcome raises InfraError."""
+    h = harnesses.get(s.harness)
+    try:
+        p = subprocess.run(
+            [binary, "loopback", "--spec", spec_path, "--sni", s.forbidden_domain,
+             "--bytes", str(s.transfer_bytes), "--timeout", middlebox.go_duration(s.run_timeout_s)],
+            capture_output=True, text=True, timeout=_within(s.run_timeout_s + 15, deadline),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise _timed_out(h.name, e, deadline) from e
+    except OSError as e:
+        raise InfraError(f"{h.name}: {e}") from e
+    got = gs.parse_runs(p.stdout)
+    if len(got) != 1 or p.returncode not in (0, 1):
+        raise InfraError(f"{h.name} exited {p.returncode}{harnesses.exit_why(p.returncode)} with {len(got)} "
+                         f"results: {p.stderr.strip()[-500:]}")
+    why = refusal(h, got[0])
+    if why:
+        raise SpecRefused(why)
+    if infra_stage(got[0]):
+        raise InfraError(f"{h.name} failed at {got[0].get('stage')}, before the candidate's traffic: "
+                         f"{got[0].get('error', '')}")
+    return got[0]
+
+
 def loopback(snap: snapshot.Snapshot, spec_path: str, deadline: Optional[float] = None) -> list:
-    """Runs glamour-loop's loopback transfer loopback_runs times. A run that
-    reports a stage the spec reaches, passed or not, is the candidate's;
-    any other outcome raises InfraError."""
-    s = snap.settings
-    runs = []
-    for _ in range(s.loopback_runs):
-        try:
-            p = subprocess.run(
-                [snap.harness, "loopback", "--spec", spec_path, "--sni", s.forbidden_domain,
-                 "--bytes", str(s.transfer_bytes), "--timeout", middlebox.go_duration(s.run_timeout_s)],
-                capture_output=True, text=True, timeout=_within(s.run_timeout_s + 15, deadline),
-            )
-        except subprocess.TimeoutExpired as e:
-            raise _timed_out("glamour-loop", e, deadline) from e
-        except OSError as e:
-            raise InfraError(f"glamour-loop: {e}") from e
-        got = gs.parse_runs(p.stdout)
-        if len(got) != 1 or p.returncode not in (0, 1):
-            raise InfraError(f"glamour-loop exited {p.returncode} with {len(got)} results: {p.stderr.strip()[-500:]}")
-        if infra_stage(got[0]):
-            raise InfraError(f"glamour-loop failed at {got[0].get('stage')}, before the candidate's traffic: "
-                             f"{got[0].get('error', '')}")
-        runs.append(got[0])
-    return runs
+    """The run's harness's loopback transfer, loopback_runs times."""
+    return [loopback_run(snap.settings, snap.harness, spec_path, deadline) for _ in range(snap.settings.loopback_runs)]
+
+
+def why_not_run(s: Settings, binary: str, data: bytes, must_pass: bool = False) -> Optional[str]:
+    """Why the harness binary refuses the spec, or None when it runs it: a
+    seed, a scenario's base or a control, checked before a run starts. With
+    must_pass, its transfer must complete too. A harness that can't run even
+    the empty spec raises InfraError."""
+    try:
+        run = _with_spec(data, lambda p: loopback_run(s, binary, p))
+        if must_pass and not passed([run]):
+            return f"its transfer fails with no censor ({_summary([run])})"
+    except SpecRefused as e:
+        _check_harness(lambda: _with_spec(EMPTY_SPEC, lambda p: loopback_run(s, binary, p)))
+        return str(e)
+    return None
+
+
+def _check_harness(run_empty):
+    """run_empty(), a run of the empty spec. A refusal of any other spec is
+    that spec's own only when the harness runs this one: a harness that
+    refuses it is broken."""
+    try:
+        return run_empty()
+    except SpecRefused as e:
+        raise InfraError(f"the harness refuses even the empty spec: {e}") from e
 
 
 def passed(runs: list) -> bool:
@@ -385,7 +445,7 @@ def baseline_wire(snap: snapshot.Snapshot, deadline: Optional[float] = None) -> 
     under its lock, and stored in its snapshot."""
 
     def measure():
-        runs = _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline))
+        runs = _check_harness(lambda: _with_spec(EMPTY_SPEC, lambda p: loopback(snap, p, deadline)))
         if not passed(runs):
             raise InfraError(f"the empty spec failed loopback: {_summary(runs)}")
         return {"wire_bytes": median_wire(runs), "runs": runs}
@@ -423,12 +483,13 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
     s = snap.settings
     rung = ladder.RUNGS[name]
     backend, config_dir = snap.backend(name)
+    harness = harnesses.get(s.harness)
     voids, infra = [], []
 
     def proceed(label, result, verdicts):
         bad = [r for r in result["runs"] if infra_stage(r)]
         if bad:
-            infra.append(f"{name}, {label}: glamour-loop failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
+            infra.append(f"{name}, {label}: {harness.name} failed at {bad[0].get('stage')}: {bad[0].get('error', '')}")
             return False
         why = ladder.control_void(label, result, s.ladder_runs, verdicts, s.path_mtu)
         if why:
@@ -442,7 +503,7 @@ def rung_batch(snap: snapshot.Snapshot, name: str, data: bytes, uses: list, port
          middlebox.Spec(CANDIDATE, data, s.forbidden_domain)],
         snap.images(), config_dir, ports, s.ladder_runs, s.transfer_bytes, s.run_timeout_s,
         late_after_s=rung.onset_s + s.late_margin_s, late_timeout_s=s.late_timeout_s,
-        proceed=proceed, deadline=deadline,
+        proceed=proceed, deadline=deadline, harness=harness,
     )
     if infra:
         raise InfraError(infra[0])
@@ -553,7 +614,12 @@ def _evaluate_spec(snap: snapshot.Snapshot, path: str, data: bytes, deadline: fl
     if hit:
         return EvaluationResult(metrics=hit["metrics"], artifacts={**hit["artifacts"], "cached": snap.run_dir})
 
-    runs = loopback(snap, path, deadline)
+    h = harnesses.get(s.harness)
+    try:
+        runs = loopback(snap, path, deadline)
+    except SpecRefused as e:
+        _check_harness(lambda: baseline_wire(snap, deadline))
+        return _zero("refused", f"{h.name}, this run's harness, can't run this spec: {e}", fam, harness=h.name, **info)
     if not passed(runs):
         return _zero("loopback", "the transfer didn't complete byte for byte with no censor", fam,
                      loopback=_summary(runs), **info)
@@ -667,7 +733,7 @@ def in_country(snap: snapshot.Snapshot, data: bytes, content_hash: str, results:
 
 
 # The stages whose result is the candidate's own, and is cached once
-# accepted: a compile error is cheap to find again.
+# accepted: a compile error, or a harness's refusal, is cheap to find again.
 CACHED_STAGES = ("loopback", "mtu", "ladder", "gate", "live")
 
 

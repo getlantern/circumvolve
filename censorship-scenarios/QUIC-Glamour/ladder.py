@@ -19,6 +19,7 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+import harnesses
 import middlebox
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -101,11 +102,14 @@ def render_script(rung: Rung, forbidden_domain: str) -> str:
     return text.replace("{{FORBIDDEN_DOMAIN}}", forbidden_domain.strip().lower().rstrip(".")).replace("{{ONSET_S}}", repr(float(rung.onset_s)))
 
 
-# Whose failure each glamour-loop stage is (harness/main.go). The harness
-# and host fail at args, compile (the spec already passed glamour check),
-# listen and dial, before the spec's traffic; the spec's server side fails
-# at serve, its connection at handshake and transfer. A stage not listed is
-# the harness's.
+# Whose failure each harness stage is (harness/main.go, and the same names in
+# glamour-eval). The harness and host fail at args, compile, listen and
+# dial, before the spec's traffic; the spec's server side fails at serve,
+# its connection at handshake and transfer. A stage not listed is the
+# harness's. compile is the harness's because the spec has already passed
+# glamour check and, for a harness that refuses some specs, the loopback
+# stage, which scores its refusal (evaluator.loopback): on the ladder or in
+# country, a spec that got this far is one the harness runs.
 INFRA, SPEC = "infra", "spec"
 STAGES = {
     "args": INFRA, "compile": INFRA, "listen": INFRA, "dial": INFRA,
@@ -154,8 +158,14 @@ _REFUSALS = ("refused", "unreachable")
 def drop_failure(run: dict) -> bool:
     """A run that sent traffic and then failed the way a censor's drop
     fails it: at the handshake, the transfer or the late exchange, by a
-    timeout, not a refusal."""
+    timeout, not a refusal. glamour-eval's connection, cut by a block,
+    idles out during a long late wait, and its late exchange then reports
+    the closed connection, not a timeout: that counts too, when the run
+    lasted long enough to idle out. The caller checks that the server
+    outlived the run (middlebox.run_batch, Coordinator._check_alive)."""
     err = (run.get("error") or "").lower()
+    if run.get("stage") == "late" and harnesses.ONE_FLOW in err:
+        return run.get("wire_bytes_out", 0) > 0 and run.get("elapsed_ms", 0) >= harnesses.HY2_IDLE_S * 1000
     return (
         run.get("stage") in ("handshake", "transfer", "late")
         and run.get("wire_bytes_out", 0) > 0

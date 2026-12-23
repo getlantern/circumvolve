@@ -177,7 +177,7 @@ def parse_check(stdout: str, returncode: int, stderr: str = "") -> CompileResult
 
 
 def parse_runs(stdout: str) -> List[dict]:
-    """glamour-loop's result lines, one per run; other lines are ignored."""
+    """A harness's result lines, one per run; other lines are ignored."""
     runs = []
     for line in stdout.splitlines():
         line = line.strip()
