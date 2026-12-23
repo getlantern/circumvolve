@@ -77,8 +77,9 @@ class RemoteHost(ABC):
         be run or doesn't finish."""
 
     @abstractmethod
-    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
-        """Writes data to path, creating its directory."""
+    def put(self, path: str, data: bytes, mode: int = 0o600) -> None:
+        """Writes data to path, creating its directory, for this user
+        alone."""
 
     @abstractmethod
     def read(self, path: str) -> bytes:
@@ -87,7 +88,8 @@ class RemoteHost(ABC):
     @abstractmethod
     def spawn(self, argv: List[str], stdout_path: str) -> str:
         """Starts argv in the background, its stdout and stderr to
-        stdout_path, and returns a handle for kill()."""
+        stdout_path, and returns a handle for kill(). What it writes is
+        this user's alone (umask 077)."""
 
     @abstractmethod
     def kill(self, handle: str, force: bool = False) -> None:
@@ -241,9 +243,9 @@ class SSHHost(RemoteHost):
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         return self._exec(shlex.join(argv), timeout)
 
-    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
+    def put(self, path: str, data: bytes, mode: int = 0o600) -> None:
         d = posixpath.dirname(path)
-        cmd = f"mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
+        cmd = f"umask 077; mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
         r = self._exec(cmd, put_timeout(len(data)), stdin=data)
         if r.code != 0:
             raise RemoteError(f"writing {path} on {self.address}: {r.stderr.strip()[-300:]}")
@@ -257,7 +259,7 @@ class SSHHost(RemoteHost):
         # mkdir runs in the foreground; only nohup is backgrounded, with all
         # its output redirected, so $! is the server's own PID and nothing
         # holds SSH's pipes open.
-        r = self._exec(f"mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
+        r = self._exec(f"umask 077; mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
                        f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", 30)
         pid = r.stdout.strip()
         if r.code != 0 or not pid.isdigit():

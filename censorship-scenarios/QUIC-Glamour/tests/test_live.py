@@ -83,6 +83,10 @@ class FakeHost(vp.RemoteHost):
         self.files, self.closed, self.alive = {}, 0, True
         self.killed, self.removed = [], []
         self.ever = []  # (path, bytes) of every put
+        self.modes = {}  # path -> the mode it was put with
+        self.home, self.uid = "/home/qg", "1000"
+        # What stat says of each directory: type, owner and mode.
+        self.stats = {self.home: ["directory", self.uid, "755"]}
 
     def run(self, argv, timeout):
         if not self.alive:
@@ -92,6 +96,16 @@ class FakeHost(vp.RemoteHost):
         if argv[0] == "mv":
             self.files[argv[3]] = self.files.pop(argv[2])
             return vp.CommandResult(0, "", "")
+        if argv[:2] == ["sh", "-c"]:
+            script, paths = argv[2], argv[4:]
+            if script == co.HOME_CMD:
+                return vp.CommandResult(0, f"{self.home}\n{self.uid}\n", "")
+            if script == co.DIRS_CMD:
+                for p in paths:
+                    self.stats.setdefault(p, ["directory", self.uid, "700"])
+            else:
+                assert script == co.HOME_STAT_CMD
+            return vp.CommandResult(0, "".join("|".join(self.stats[p]) + "\n" for p in paths), "")
         if argv[0] == "sha256sum":
             if argv[1] not in self.files:
                 return vp.CommandResult(1, "", "No such file or directory")
@@ -160,10 +174,11 @@ class FakeHost(vp.RemoteHost):
         code = 0 if all(r["stage"] == "done" for r in out) else 1
         return vp.CommandResult(code, "\n".join(json.dumps(r) for r in out) + "\n", "")
 
-    def put(self, path, data, mode=0o644):
+    def put(self, path, data, mode=0o600):
         if not self.alive:
             raise vp.RemoteError(f"{self.address} is gone")
         self.ever.append((path, data))
+        self.modes[path] = mode
         self.files[path] = data
 
     def read(self, path):
@@ -913,7 +928,7 @@ def test_ssh_host_commands_without_a_network():
     assert execd[1] == ("exec", "glamour-loop client --spec '/tmp/a b.json'")
     h.put("/tmp/qg/x.json", b"{}", 0o755)
     put = [e for e in execd if e[0] == "exec"][-1][1]
-    assert put.startswith("mkdir -p /tmp/qg && cat > /tmp/qg/x.json && chmod 755")
+    assert put.startswith("umask 077; mkdir -p /tmp/qg && cat > /tmp/qg/x.json && chmod 755")
     assert [e for e in execd if e[0] == "stdin"][-1][1].channel.sent == b"{}"
     assert h.spawn(["glamour-loop", "server"], "/tmp/qg/o") == "4242"
     h.kill("4242")
@@ -2749,7 +2764,7 @@ def test_spawn_backgrounds_only_the_server():
     h = vp.SSHHost("203.0.113.5", "root", "/k", host_key="ssh-ed25519 AAAAPinned", client_factory=fake_ssh_client(execd))
     assert h.spawn(["glamour-loop", "server", "--ports", "1,2"], "/tmp/qg/b/out") == "4242"
     cmd = [e[1] for e in execd if e[0] == "exec"][-1]
-    assert cmd.startswith("mkdir -p /tmp/qg/b || exit 1; nohup glamour-loop server --ports 1,2 > /tmp/qg/b/out 2>&1")
+    assert cmd.startswith("umask 077; mkdir -p /tmp/qg/b || exit 1; nohup glamour-loop server --ports 1,2 > /tmp/qg/b/out 2>&1")
     assert "&& nohup" not in cmd and cmd.endswith("< /dev/null & echo $!")
 
 
@@ -2998,26 +3013,36 @@ def test_a_restart_kills_survivors_whose_cmdline_still_matches(tmp_path):
     t.server.put("/s", b"{}")
     # A batch's server left running by a crashed coordinator, and a record
     # whose PID has since gone to another process.
-    live_h = t.server.spawn(["timeout", "300s", f"{t.c.root}/glamour-loop", "server", "--spec", "/s", "--ports",
+    # As a coordinator from before ~/.quic-glamour recorded it: under /tmp,
+    # its directory only in its command line.
+    root = "/tmp/qg-r1"
+    old = f"{root}/b-0123456789ab"
+    t.server.put(f"{old}/s.json", b"{}")
+    live_h = t.server.spawn(["timeout", "300s", f"{root}/glamour-loop", "server", "--spec", f"{old}/s.json", "--ports",
                              "20001,20002", "--sni", "b", "--arrivals", "/a"], "/o")
-    t.c._track_server(live_h, {"host": t.server.address, "binary": f"{t.c.root}/glamour-loop",
+    t.c._track_server(live_h, {"host": t.server.address, "binary": f"{root}/glamour-loop",
                                "ports": "20001,20002", "started": 0})
     other = t.server.spawn(["timeout", "300s", "/usr/bin/other", "server", "--spec", "/s", "--ports", "1",
                             "--sni", "b", "--arrivals", "/a"], "/o2")
-    t.c._track_server(other, {"host": t.server.address, "binary": f"{t.c.root}/glamour-loop",
+    t.c._track_server(other, {"host": t.server.address, "binary": f"{root}/glamour-loop",
                               "ports": "20005", "started": 0})
     c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
                         mono=t.clock)
     c2.start()
     assert not w.servers[live_h]["live"] and w.servers[other]["live"]
+    assert t.server.removed == [old] and f"{old}/s.json" not in t.server.files
     assert json.load(open(c2._servers_path)) == {}
+
+
+def binary_of(c, home="/home/qg"):
+    return f"{home}/.quic-glamour/bin/{c.bin_name}"
 
 
 def test_binaries_are_deployed_restart_safely(tmp_path):
     t = make(tmp_path)
     t.c.evaluate(CANDIDATE, "h")
-    binary = t.c.binary
-    assert binary.startswith("/tmp/qg-bin/glamour-eval-")
+    binary = binary_of(t.c)
+    assert binary.startswith("/home/qg/.quic-glamour/bin/glamour-eval-")
     puts = [p for p, _ in t.server.ever]
     # To a temporary name, then renamed: a running one is never written over.
     assert binary not in puts and len([p for p in puts if p.startswith(binary + ".")]) == 1
@@ -3026,7 +3051,7 @@ def test_binaries_are_deployed_restart_safely(tmp_path):
 
 
 def _uploads(host, c):
-    return [p for p, _ in host.ever if p.startswith(c.binary)]
+    return [p for p, _ in host.ever if p.startswith(binary_of(c))]
 
 
 def test_a_binary_the_host_has_isnt_uploaded_again(tmp_path):
@@ -3042,22 +3067,22 @@ def test_a_binary_the_host_has_isnt_uploaded_again(tmp_path):
     assert "success_rate" in c2.evaluate(CANDIDATE, "h2")
     assert len(_uploads(t.server, t.c)) == len(_uploads(host, t.c)) == 1
     # One that isn't whole, or isn't this harness, is replaced.
-    host.files[t.c.binary] = b"EL"
+    host.files[binary_of(t.c)] = b"EL"
     c3 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
                         mono=t.clock)
     c3.start()
     assert "success_rate" in c3.evaluate(CANDIDATE, "h3")
-    assert len(_uploads(host, t.c)) == 2 and len(_uploads(t.server, t.c)) == 1 and host.files[t.c.binary] == b"ELF"
+    assert len(_uploads(host, t.c)) == 2 and len(_uploads(t.server, t.c)) == 1 and host.files[binary_of(t.c)] == b"ELF"
 
 
 def test_a_truncated_upload_is_never_run(tmp_path):
     t = make(tmp_path, country="ru", settings=ls(void_retries=0))
     host = t.c.primary.host
     real = host.put
-    host.put = lambda path, data, mode=0o644: real(path, data[:1] if path.startswith(t.c.binary) else data, mode)
+    host.put = lambda path, data, mode=0o600: real(path, data[:1] if path.startswith(binary_of(t.c)) else data, mode)
     out = t.c.evaluate(CANDIDATE, "h")
     assert "SHA-256" in out["void"] and t.world.clients == []
-    assert not [p for p in host.files if p.startswith(t.c.binary)], "the partial upload is removed"
+    assert not [p for p in host.files if p.startswith(binary_of(t.c))], "the partial upload is removed"
 
 
 def test_deadlines_cover_deploying_the_harness(tmp_path):
@@ -3108,7 +3133,7 @@ def test_each_client_pins_its_own_servers_certificate(tmp_path):
             assert b"PRIVATE KEY" not in data and not path.endswith(".key"), path
     # And nothing of a spec's is left on either side.
     for h in hosts:
-        assert set(h.files) == {t.c.binary}, h.address
+        assert set(h.files) == {binary_of(t.c)}, h.address
 
 
 @pytest.mark.parametrize("cert, why", [
@@ -3149,16 +3174,134 @@ def test_the_harness_exit_codes_void(tmp_path, code, why):
 
 def test_a_restart_removes_a_survivors_directory(tmp_path):
     t = make(tmp_path)
-    d = f"{t.c.root}/b-1234"
+    d = "/home/qg/.quic-glamour/runs/r1/b-1234"
     t.server.put(f"{d}/s.json", b"{}")
-    h = t.server.spawn(["timeout", "300s", t.c.binary, "server", "--spec", f"{d}/s.json", "--ports", "20001",
+    h = t.server.spawn(["timeout", "300s", binary_of(t.c), "server", "--spec", f"{d}/s.json", "--ports", "20001",
                         "--sni", "b", "--arrivals", f"{d}/a", "--cert", f"{d}/c.crt", "--cert-key", f"{d}/c.key"],
                        f"{d}/o")
-    t.c._track_server(h, {"host": t.server.address, "binary": t.c.binary, "ports": "20001", "dir": d, "started": 0})
+    t.c._track_server(h, {"host": t.server.address, "binary": binary_of(t.c), "ports": "20001", "dir": d, "started": 0})
     c2 = co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports, clock=t.clock, sleep=t.clock.sleep,
                         mono=t.clock)
     c2.start()
     assert not t.world.servers[h]["live"] and not [p for p in t.server.files if p.startswith(d)]
+
+
+# The coordinator's directories on a host.
+
+BASE = "/home/qg/.quic-glamour"
+
+
+def test_everything_on_a_host_is_under_its_private_directory(tmp_path):
+    t = make(tmp_path)
+    t.server.home = "/root"  # each host its own
+    t.server.stats["/root"] = ["directory", "0", "700"]
+    t.server.uid = "0"
+    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == 1.0
+    vantage = t.c.held["cn-primary"].lease.host
+    for h, base in ((t.server, "/root/.quic-glamour"), (vantage, BASE)):
+        assert h.ever and all(p.startswith(base + "/") for p, _ in h.ever)
+        assert [h.stats[f"{base}{d}"][2] for d in ("", "/bin", "/runs", "/runs/r1")] == ["700"] * 4
+        # For this user alone, the certificate's copy among them.
+        assert all(m & 0o077 == 0 for m in h.modes.values())
+    for srv in t.world.servers.values():
+        a = srv["argv"]
+        assert a[2].startswith("/root/.quic-glamour/bin/")
+        for flag in ("--spec", "--cert", "--cert-key", "--arrivals"):
+            assert a[a.index(flag) + 1].startswith("/root/.quic-glamour/runs/r1/b-"), flag
+    assert all(a[0].startswith(BASE + "/bin/") for a in t.world.clients)
+
+
+@pytest.mark.parametrize("path", ["/home/qg", BASE, BASE + "/bin", BASE + "/runs", BASE + "/runs/r1"])
+@pytest.mark.parametrize("stat, why", [
+    (["directory", "1001", "700"], "belongs to uid 1001"),
+    (["directory", "1000", "770"], "writable by its group or others"),
+    (["directory", "1000", "702"], "writable by its group or others"),
+    (["directory", "1000", "1777"], "writable by its group or others"),
+    (["symbolic link", "1000", "777"], "is a symbolic link"),
+    (["regular file", "1000", "600"], "is a regular file"),
+])
+@pytest.mark.parametrize("which", ["server", "vantage"])
+def test_a_directory_another_user_could_change_is_refused(tmp_path, path, stat, why, which):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    host = t.server if which == "server" else t.c.primary.host
+    host.stats[path] = list(stat)
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out and why in out["void"] and path in out["void"]
+    # Nothing is uploaded to it or run on it, and it is left as it was.
+    assert host.ever == [] and t.world.clients == [] and t.world.servers == {}
+    assert host.stats[path] == stat and host.removed == []
+    if path in ("/home/qg", BASE):
+        assert BASE + "/bin" not in host.stats, "nothing is made in it"
+
+
+def test_a_root_owned_home_is_fine_but_not_a_root_owned_directory():
+    assert co.not_private("directory|0|755", "1000", "0") is None
+    assert "uid 0" in co.not_private("directory|0|700", "1000")
+
+
+@pytest.mark.parametrize("home", ["", "home/qg", "~", "/", "//"])
+def test_a_home_that_isnt_an_absolute_path_is_refused(tmp_path, home):
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    t.c.primary.host.home = home
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "isn't an absolute path" in out["void"] and t.c.primary.host.ever == [] and t.world.clients == []
+
+
+@pytest.mark.parametrize("run_id", ["", "..", "a/b", "../x"])
+def test_a_run_id_that_leaves_its_directory_is_refused(tmp_path, run_id):
+    t = make(tmp_path)
+    t.c.cfg.run_id = run_id
+    with pytest.raises(ValueError, match="names a directory"):
+        co.Coordinator(t.c.cfg, t.server, t.c.primary, t.c.confirm, t.c.ports)
+
+
+@pytest.mark.parametrize("path, mine", [
+    ("/tmp/qg-r1/b-0123456789ab", True), (BASE + "/runs/r1/b-0123456789ab", True),
+    ("/root/.quic-glamour/runs/r1/b-0a", True), ("/tmp/qg-r2/b-0a", False), (BASE + "/runs/r2/b-0a", False),
+    (BASE + "/runs/r1", False), (BASE + "/runs/r1/b-0a/../..", False), ("/tmp/qg-r1/b-", False), ("", False),
+    ("/home/../.quic-glamour/runs/r1/b-0a/x", False),
+])
+def test_only_this_runs_own_directories_are_removed(path, mine):
+    assert co.own_dir(path, "r1") is mine
+
+
+@pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
+@pytest.mark.parametrize("image", ["ubuntu:22.04", harnesses.GLAMOUR_EVAL.image])
+def test_the_directory_checks_on_real_linux(tmp_path, image):
+    import docker
+
+    box = docker.from_env().containers.run(image, ["sleep", "300"], detach=True)
+    try:
+        t = make(tmp_path)
+
+        class Box:
+            address = "box"
+
+            def run(self, argv, timeout):
+                code, (out, err) = box.exec_run(argv, demux=True, user="1000", environment={"HOME": "/home/qg"})
+                return vp.CommandResult(code, (out or b"").decode(), (err or b"").decode())
+
+        def sh(cmd):
+            code, out = box.exec_run(["sh", "-c", cmd])
+            assert code == 0, out
+            return out.decode().strip()
+
+        reset = f"rm -rf /home/qg /tmp/evil; mkdir -p /home/qg /tmp/evil; chown 1000 /home/qg; chmod 755 /home/qg"
+        sh(reset)
+        assert t.c._dirs(Box()) == co.HostDirs(BASE + "/bin", BASE + "/runs/r1")
+        assert sh(f"stat -c '%u %a' {BASE} {BASE}/bin {BASE}/runs {BASE}/runs/r1").splitlines() == ["1000 700"] * 4
+        t.c._dirs(Box())  # and again, as after a restart
+        for setup, why in ((f"ln -s /tmp/evil {BASE}", "symbolic link"),
+                           (f"mkdir {BASE}", "belongs to uid 0"),
+                           (f"mkdir {BASE}; chown 1000 {BASE}; chmod 777 {BASE}", "writable"),
+                           ("chmod 777 /home/qg", "writable"),
+                           (f"touch {BASE}", "file")):
+            sh(f"{reset}; {setup}")
+            with pytest.raises(vp.RemoteError, match=why):
+                t.c._dirs(Box())
+            assert sh(f"ls -A /tmp/evil; [ -d {BASE} ] && ls -A {BASE} || true") == "", setup
+    finally:
+        box.remove(force=True)
 
 
 # The real glamour-eval, driven by the coordinator as on the live hosts, with
@@ -3173,10 +3316,20 @@ class LocalHost(vp.RemoteHost):
 
     address = "127.0.0.1"
 
-    def __init__(self):
-        self.procs, self.on_client = {}, lambda: None
+    def __init__(self, home):
+        self.home, self.procs, self.on_client = str(home), {}, lambda: None
 
     def run(self, argv, timeout):
+        if argv[:2] == ["sh", "-c"]:
+            if argv[2] == co.HOME_CMD:
+                return vp.CommandResult(0, f"{self.home}\n{os.getuid()}\n", "")
+            out = ""
+            for p in argv[4:]:
+                if argv[2] == co.DIRS_CMD and not os.path.exists(p):
+                    os.mkdir(p, 0o700)
+                st = os.lstat(p)
+                out += f"{'directory' if os.path.isdir(p) else 'other'}|{st.st_uid}|{st.st_mode & 0o7777:o}\n"
+            return vp.CommandResult(0, out, "")
         if argv[0] == "sha256sum":
             if not os.path.exists(argv[1]):
                 return vp.CommandResult(1, "", "no such file")
@@ -3189,7 +3342,7 @@ class LocalHost(vp.RemoteHost):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
         return vp.CommandResult(p.returncode, p.stdout, p.stderr)
 
-    def put(self, path, data, mode=0o644):
+    def put(self, path, data, mode=0o600):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
@@ -3213,24 +3366,20 @@ class LocalHost(vp.RemoteHost):
 
 
 @pytest.mark.skipif(not os.path.exists(EVAL), reason="run build.sh first, without SKIP_GLAMOUR_EVAL")
-def test_the_coordinator_drives_the_real_glamour_eval(tmp_path, monkeypatch):
-    monkeypatch.setattr(co, "BIN_DIR", str(tmp_path / "bin"))
+def test_the_coordinator_drives_the_real_glamour_eval(tmp_path):
     s = ls(void_retries=0, runs=2, run_timeout_s=10, late_timeout_s=3)
     with open(os.path.join(HERE, "seeds", s.positive_control, "00-builtin-salamander-compat.json")) as f:
         positive = gs.strip_markers(f.read()).encode()
     with open(EVAL, "rb") as f:
         cfg = co.Config("r1", str(tmp_path / "run"), "ru", "blocked.example", 65536, 1500, s, positive, f.read())
     co.approve(cfg.run_dir, 100, 1.0, "tester")
-    # The vantage point has its own directory, so a file only the server has
-    # isn't there for the client.
-    server, vantage = LocalHost(), LocalHost()
-    there = lambda a: a.replace(str(tmp_path / "root"), str(tmp_path / "vantage"))  # noqa: E731
-    run, put = vantage.run, vantage.put
-    vantage.run = lambda argv, t: run([there(a) for a in argv], t)
-    vantage.put = lambda path, data, mode=0o644: put(there(path), data, mode)
+    # Each host has its own home, so a file only the server has isn't there
+    # for the client.
+    (tmp_path / "server").mkdir(mode=0o700)
+    (tmp_path / "vantage").mkdir(mode=0o700)
+    server, vantage = LocalHost(tmp_path / "server"), LocalHost(tmp_path / "vantage")
     ports = co.PortTable(str(tmp_path / "ports.json"), s.port_low, s.port_high, s.cooldown("ru"))
     c = co.Coordinator(cfg, server, vp.StandingVantage("ru-primary", "ru", vantage), None, ports)
-    c.root = str(tmp_path / "root")
     c.start()
     h = c._acquire(c.primary)
     for host in (server, vantage):
@@ -3248,7 +3397,8 @@ def test_the_coordinator_drives_the_real_glamour_eval(tmp_path, monkeypatch):
         # reads: nothing was lost for good.
         assert co.batch_onset(got["runs"], got["arrivals"]) is None and co.arrived_by_port(got["arrivals"])
     # Nothing of a spec's is left on either side.
-    assert os.listdir(tmp_path / "root") == [] and os.listdir(tmp_path / "vantage") == []
+    for h_ in ("server", "vantage"):
+        assert os.listdir(tmp_path / h_ / ".quic-glamour" / "runs" / "r1") == []
 
     # The server dies under the client: void, not a run the censor blocked.
     vantage.on_client = lambda: [p.kill() for p in server.procs.values()]
@@ -3905,7 +4055,7 @@ def test_port_holds_count_from_the_spawn(tmp_path):
     real_put, real_spawn, real_hold = t.server.put, t.server.spawn, t.c.ports.hold
     spawned, held = [], []
 
-    def slow_put(path, data, mode=0o644):
+    def slow_put(path, data, mode=0o600):
         t.clock.t += 100  # a slow upload before the spawn
         return real_put(path, data, mode)
 
@@ -4033,7 +4183,7 @@ def test_a_lost_spawn_reply_keeps_the_ports_held(tmp_path):  # 4974974276
 def test_a_failed_upload_frees_the_ports(tmp_path):
     t = make(tmp_path, settings=ls(void_retries=0))
     real = t.server.put
-    t.server.put = lambda path, data, mode=0o644: (_ for _ in ()).throw(vp.RemoteError("disk full")) \
+    t.server.put = lambda path, data, mode=0o600: (_ for _ in ()).throw(vp.RemoteError("disk full")) \
         if path.endswith(".json") else real(path, data, mode)
     t.c.evaluate(CANDIDATE, "h")
     assert not json.load(open(t.c.ports.path)).get(f"active|{t.server.address}")
@@ -4083,7 +4233,7 @@ def test_a_stalled_lease_is_not_spawned_on(tmp_path):  # 4975911321
     real_put = t.server.put
     stolen = []
 
-    def stall(path, data, mode=0o644):
+    def stall(path, data, mode=0o600):
         real_put(path, data, mode)
         if path.endswith(".json") and not stolen:
             t.clock.t += 10_000  # the coordinator stalls past its hold, and another run takes the ports

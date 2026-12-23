@@ -28,6 +28,9 @@ socket (Client). It owns:
   vantage point's controls of the last onset_window_s, plus a margin.
   The harness counts that wait from the end of the transfer, which is
   after the Initial, so the exchange is never before the onset.
+- **The hosts' files**: under ~/.quic-glamour on each host, in the SSH
+  user's own home, 0700 and checked before anything is written or run
+  there (_dirs), since /tmp is anyone's on a standing machine.
 - **The harness** (harnesses.py): the run's frozen one, deployed under its
   hash, so a host that has it isn't sent it again. Each server process has
   a directory of its own, removed after its runs. A glamour-eval server
@@ -79,7 +82,9 @@ import json
 import logging
 import math
 import os
+import posixpath
 import random
+import re
 import signal
 import socket
 import socketserver
@@ -90,6 +95,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -134,14 +140,56 @@ CLEANUP_S = 10.0
 # How long hashing the harness on a host, and moving it into place, may each
 # take.
 HASH_S = 60.0
-# Where the harness is deployed on a host, under its hash.
-BIN_DIR = "/tmp/qg-bin"
+# How long each command preparing a host's directories may take, and how
+# many there are.
+SETUP_S, SETUP_CALLS = 30.0, 4
+# The coordinator's directory on a host, in the SSH user's home: bin/ holds
+# the harnesses, under their hashes, and runs/<run_id>/ the run's files.
+HOST_DIR = ".quic-glamour"
+# The SSH user's home and uid, a line each. The paths under it are absolute:
+# every argument is quoted, so ~ wouldn't expand.
+HOME_CMD = 'printf "%s\\n" "$HOME" && id -u'
+# Makes each directory for this user alone, unless it exists, and reports
+# what is there, never following a symlink: type, owner and mode.
+DIRS_CMD = 'umask 077; for d do mkdir "$d" 2>/dev/null; LC_ALL=C stat -c "%F|%u|%a" "$d" || exit 1; done'
+# The same report on the home itself, which may be a symlink an admin made.
+HOME_STAT_CMD = 'LC_ALL=C stat -L -c "%F|%u|%a" "$1"'
+
+
+@dataclass(frozen=True)
+class HostDirs:
+    """The coordinator's directories on one host, made and checked."""
+
+    bin: str
+    run: str
+
+
+def not_private(report: str, *owners: str) -> Optional[str]:
+    """Why a directory, as DIRS_CMD reports it, could be changed by a user
+    other than its owners (uids), or None."""
+    kind, _, rest = report.partition("|")
+    owner, _, mode = rest.partition("|")
+    if kind != "directory":
+        return f"is a {kind or 'thing that cannot be read'}, not a directory"
+    if owner not in owners:
+        return f"belongs to uid {owner}, not {owners[0]}"
+    if not re.fullmatch(r"[0-7]+", mode) or int(mode, 8) & 0o022:
+        return f"is writable by its group or others (mode {mode})"
+    return None
 
 
 def deploy_s(size: int) -> float:
     """The longest deploying a harness of size bytes to one host may take:
-    the check for it, its upload, the check of the upload and the move."""
-    return vp.put_timeout(size) + 3 * HASH_S
+    its directories, the check for it, its upload, the check of the upload
+    and the move."""
+    return SETUP_CALLS * SETUP_S + vp.put_timeout(size) + 3 * HASH_S
+
+
+# A server's own directory on the test server, as this run made it: under
+# its private directory, or under /tmp by a coordinator from before it.
+def own_dir(path: str, run_id: str) -> bool:
+    rid = re.escape(run_id)
+    return re.fullmatch(rf"(/tmp/qg-{rid}|/(?:[^/]+/)*{re.escape(HOST_DIR)}/runs/{rid})/b-[0-9a-f]+", path) is not None
 
 
 class LimitReached(Exception):
@@ -865,10 +913,13 @@ class Coordinator:
         self._vp_locks = {n: threading.Lock() for n in self.vps}
         # Why no more instances may be provisioned, once one applies.
         self.stopped: Optional[str] = None
-        self.root = f"/tmp/qg-{cfg.run_id}"
+        if cfg.run_id in ("", ".", "..") or "/" in cfg.run_id:
+            raise ValueError(f"the run ID names a directory on each host: {cfg.run_id!r} can't")
         self.server_prepared = False
         self._bin_sha = hashlib.sha256(cfg.remote_bin).hexdigest()
-        self.binary = f"{BIN_DIR}/{cfg.harness.name}-{self._bin_sha[:16]}"
+        self.bin_name = f"{cfg.harness.name}-{self._bin_sha[:16]}"
+        # Each host's directories, once checked: a new instance is a new host.
+        self._host_dirs: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
         # Provisions in flight, by ledger key: shutdown waits for them.
         self._inflight: set = set()
         self._inflight_cv = threading.Condition()
@@ -1666,6 +1717,48 @@ class Coordinator:
             h = self.held.get(v.name)
             return self.cfg.batch_s(late) + self._deploy_left(None if h is None or h.released else h)
 
+    def _dirs(self, host: vp.RemoteHost) -> HostDirs:
+        """The coordinator's directories on host, made 0700 and checked
+        before anything is written or run there. One that exists but is a
+        symlink, another user's or writable by others is refused, never
+        repaired: whoever can change it could swap the harness between its
+        check and its run, or read the test server's key. So is a home
+        another user, root aside, could replace it in, as sshd's StrictModes
+        has it."""
+        with self._lock:
+            got = self._host_dirs.get(host)
+        if got is not None:
+            return got
+
+        def sh(script: str, *args: str) -> List[str]:
+            r = host.run(["sh", "-c", script, "sh", *args], SETUP_S)
+            if r.code != 0:
+                raise vp.RemoteError(f"preparing {host.address}: {r.stderr.strip()[-300:] or f'exit {r.code}'}")
+            return r.stdout.splitlines()
+
+        def check(paths: List[str], reports: List[str], *owners: str) -> None:
+            for i, path in enumerate(paths):
+                why = not_private(reports[i] if i < len(reports) else "", *owners)
+                if why:
+                    raise vp.RemoteError(f"{host.address}: {path} {why}; nothing is written or run there")
+
+        lines = sh(HOME_CMD)
+        home, uid = lines if len(lines) == 2 else ("", "")
+        if not home.startswith("/") or not posixpath.normpath(home).strip("/") or not uid.isdigit():
+            raise vp.RemoteError(f"{host.address}: the SSH user's home {home!r} (uid {uid!r}) isn't an absolute "
+                                 "path to keep files under")
+        home = posixpath.normpath(home)
+        check([home], sh(HOME_STAT_CMD, home), uid, "0")
+        base = f"{home}/{HOST_DIR}"
+        # The base is checked before anything is made in it.
+        check([base], sh(DIRS_CMD, base), uid)
+        paths = [f"{base}/bin", f"{base}/runs", f"{base}/runs/{self.cfg.run_id}"]
+        check(paths, sh(DIRS_CMD, *paths), uid)
+        got = HostDirs(paths[0], paths[2])
+        with self._lock:
+            self._host_dirs[host] = got
+        return got
+
     def _has_binary(self, host: vp.RemoteHost, path: str) -> Optional[bool]:
         """Whether path on host is the run's harness, by its SHA-256; None
         when the host can't say."""
@@ -1678,12 +1771,12 @@ class Coordinator:
         machine and the test server keep it, and it takes minutes over a
         slow link. It goes to a temporary name, is checked, and is then
         renamed into place, so an interrupted upload is never run."""
-        path = self.binary
+        path = f"{self._dirs(host).bin}/{self.bin_name}"
         if self._has_binary(host, path):
             return path
         tmp = f"{path}.{uuid.uuid4().hex[:8]}"
         try:
-            host.put(tmp, self.cfg.remote_bin, 0o755)
+            host.put(tmp, self.cfg.remote_bin, 0o700)
             if not self._has_binary(host, tmp):
                 raise vp.RemoteError(f"deploying {self.cfg.harness.name} on {host.address}: the uploaded file's "
                                      "SHA-256 isn't its own, or the host has no sha256sum")
@@ -1707,14 +1800,14 @@ class Coordinator:
         if why:
             logger.warning("removing %s on %s: %s", path, host.address, why)
 
-    def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost) -> None:
+    def _copy_cert(self, cert_path: str, label: str, host: vp.RemoteHost, to: str) -> None:
         """Copies the certificate a ready server wrote, from the test server
-        to the same path on the vantage point. Its key stays where it is."""
+        to a path on the vantage point. Its key stays where it is."""
         cert = self.server.read(cert_path)
         why = check_cert(cert)
         if why:
             raise vp.RemoteError(f"{label}: the test server's certificate {why}")
-        host.put(cert_path, cert)
+        host.put(to, cert)
 
     @property
     def _servers_path(self) -> str:
@@ -1741,13 +1834,16 @@ class Coordinator:
             try:
                 r = self.server.run(["cat", f"/proc/{pid}/cmdline"], 30)
                 cmdline = r.stdout.replace("\x00", " ")
+                # An older record has no directory: its server's spec is in it.
+                d = info.get("dir") or posixpath.dirname(
+                    (r.stdout.split("\x00--spec\x00", 1) + [""])[1].split("\x00")[0])
                 if r.code == 0 and info["binary"] in cmdline and " server " in f" {cmdline} " \
                         and info["ports"] in cmdline:
                     if not self._stop_server(pid):
                         continue  # still tracked, for the next start
                     stopped.append(pid)
-                if str(info.get("dir", "")).startswith(f"{self.root}/b-"):
-                    self._remove(self.server, info["dir"])
+                if own_dir(d, self.cfg.run_id):
+                    self._remove(self.server, d)
             except vp.RemoteError as e:
                 logger.error("checking survivor %s: %s", pid, e)
                 continue
@@ -1824,12 +1920,16 @@ class Coordinator:
                                  until=self.clock() + 2 * c.ls.cooldown(c.country), server=self.server.address,
                                  owner=owner)
         plist = ",".join(str(p) for p in ports)
-        d = f"{self.root}/b-{uuid.uuid4().hex[:12]}"
+        mine = f"b-{uuid.uuid4().hex[:12]}"
+        host = h.lease.host
+        # The same names on both hosts, each under its own home.
+        d, vd = f"{self._dirs(self.server).run}/{mine}", f"{self._dirs(host).run}/{mine}"
         tag = label.replace(" ", "-")
         spec_path, out_path, arr_path = f"{d}/{tag}.json", f"{d}/{tag}.out", f"{d}/{tag}.arrivals"
         cert_path, key_path = f"{d}/{tag}.crt", f"{d}/{tag}.key"
+        v_spec, v_cert = f"{vd}/{tag}.json", f"{vd}/{tag}.crt"
         needs_cert = c.harness.needs_cert
-        binary = self.binary
+        binary = f"{self._dirs(self.server).bin}/{self.bin_name}"
         copied = False
         stopped = True  # no server, nothing to stop
         try:
@@ -1857,15 +1957,15 @@ class Coordinator:
                     raise vp.RemoteError(f"{label}: the server ports' lease was lost during the spawn")
                 self._wait_ready(out_path)
                 copied = True
-                h.lease.host.put(spec_path, data)
+                host.put(v_spec, data)
                 if needs_cert:
-                    self._copy_cert(cert_path, label, h.lease.host)
-                argv = [binary, "client", "--spec", spec_path, "--server", f"{self.server.address}:{ports[0]}",
-                        "--ports", plist, "--sni", c.forbidden_domain, "--bytes", str(c.transfer_bytes),
+                    self._copy_cert(cert_path, label, host, v_cert)
+                argv = [f"{self._dirs(host).bin}/{self.bin_name}", "client", "--spec", v_spec,
+                        "--server", f"{self.server.address}:{ports[0]}", "--ports", plist, "--sni", c.forbidden_domain, "--bytes", str(c.transfer_bytes),
                         "--timeout", go_duration(c.ls.run_timeout_s), "--late-after", go_duration(late_after),
                         "--late-timeout", go_duration(c.ls.late_timeout_s)]
                 if needs_cert:
-                    argv += ["--cert", cert_path]
+                    argv += ["--cert", v_cert]
                 if probe:
                     argv.append("--probe")
                 check(run_s)
@@ -1879,7 +1979,7 @@ class Coordinator:
                     if h.released:
                         raise vp.RemoteError(f"{label}: {h.lease.vantage} was released mid-batch")
                     self.budget.spend(res, k)
-                r = h.lease.host.run(argv, run_s)
+                r = host.run(argv, run_s)
                 self._check_alive(handle, spec_path, out_path, label)
             finally:
                 stopped = self._stop_server(handle)
@@ -1892,7 +1992,7 @@ class Coordinator:
             # its own.
             self._remove(self.server, d)
             if copied:
-                self._remove(h.lease.host, d)
+                self._remove(host, vd)
         if log_errors:
             # A line the log lost would read as a datagram the censor
             # dropped, and the onset as earlier than it is: void, not scored.
