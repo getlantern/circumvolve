@@ -3554,6 +3554,32 @@ def test_a_damaged_record_is_reported_and_kept(tmp_path, capsys, name, how):
     assert clean.sweep_run()["servers_left"] == []
 
 
+@pytest.mark.parametrize("lost", ["host", "binary", "ports", "dir", "dir's type"])
+def test_a_server_record_that_cant_name_its_process_isnt_dropped(tmp_path, lost):
+    """Without what is_server compares, a live server looks like another's
+    process: its record is set aside, not taken as done with."""
+    t = make(tmp_path)
+    d = f"{BASE}/runs/r1/b-0a"
+    t.server.put(f"{d}/s.json", b"{}")
+    pid = t.server.spawn(["timeout", "300s", "/b", "server", "--spec", f"{d}/s.json", "--ports", "20001", "--sni", "b",
+                          "--arrivals", f"{d}/a", "--cert", f"{d}/c.crt", "--cert-key", f"{d}/c.key"], f"{d}/o")
+    info = {"host": t.server.address, "binary": "/b", "ports": "20001", "dir": d}
+    if lost == "dir's type":
+        info["dir"] = 5
+    else:
+        info.pop(lost)
+    path = os.path.join(t.run_dir, "live", "servers.json")
+    live.write_json(path, {pid: info})
+    t.c.kill_survivors()
+    if lost == "dir":  # as in an older record: its server is still found
+        assert not t.world.servers[pid]["live"] and co._damaged(path) == []
+        return
+    (aside,) = co._damaged(path)
+    with open(aside) as f:
+        assert json.load(f) == {pid: info}
+    assert t.c._sweep_servers() == [f"damaged record {aside}"]
+
+
 @pytest.mark.parametrize("name", ["servers.json", "dirs.json"])
 def test_a_run_goes_on_past_a_damaged_record_without_losing_it(tmp_path, name):
     t = make(tmp_path)

@@ -167,8 +167,10 @@ HASH_S = 60.0
 # How long each command preparing a host's directories may take, and how
 # many there are.
 SETUP_S, SETUP_CALLS = 30.0, 5
-# What each entry of the records of what is left on the hosts must hold.
-RECORD_FIELDS = {"servers.json": ("host",), "dirs.json": ("host", "dir")}
+# What each entry of the records of what is left on the hosts must hold: for
+# a server, what tells its process from another (is_server), whether or not
+# the entry is old enough to have no directory.
+RECORD_FIELDS = {"servers.json": ("host", "binary", "ports"), "dirs.json": ("host", "dir")}
 # How long a shutdown waits for the evaluations it stopped to clean up after
 # themselves: past a spawn (SPAWN_S) and stopping its server.
 DRAIN_S = 60.0
@@ -308,8 +310,9 @@ def _read_or_set_aside(path: str, fields: tuple = ()) -> Dict[str, dict]:
     try:
         with open(path, encoding="utf-8") as f:
             got = json.load(f)
-        if isinstance(got, dict) and all(isinstance(e, dict) and all(isinstance(e.get(k), str) for k in fields)
-                                         for e in got.values()):
+        if isinstance(got, dict) and all(
+                isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k] for k in fields)
+                and isinstance(e.get("dir", ""), str) for e in got.values()):
             return got
         why = "not a record"
     except FileNotFoundError:
