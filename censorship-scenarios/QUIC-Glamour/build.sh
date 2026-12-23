@@ -26,7 +26,7 @@ fi
 
 # LANTERN_BOX_PIN: the lantern-box commit glamour-eval is built from. This
 # is the only place it is set.
-lantern_box_commit=751970ae9d370878ee970af08e7a765139e4842d
+lantern_box_commit=64311be3474020f7dd136c9fc2a8cd5d861e099c
 lantern_box_repo=https://github.com/getlantern/lantern-box
 eval_images=
 [ "${SKIP_GLAMOUR_EVAL:-}" = 1 ] || eval_images=1

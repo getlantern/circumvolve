@@ -950,7 +950,7 @@ class Onsets:
 
 # Judging a batch.
 
-def control_void(label: str, runs: List[dict], k: int, mtu: int, late_after_s: float) -> Optional[str]:
+def control_void(label: str, runs: List[dict], k: int, mtu: int) -> Optional[str]:
     """Why a control voids its batch, or None. A real censor keeps no log we
     can read, so the blocked control must only fail as a drop fails a run;
     the framing builtin must pass every run (§19.4)."""
@@ -960,7 +960,7 @@ def control_void(label: str, runs: List[dict], k: int, mtu: int, late_after_s: f
         for r in runs:
             if ladder.succeeded(r, mtu):
                 return "the empty spec passed: the censor isn't blocking this path now"
-            if not ladder.drop_failure(r, late_after_s):
+            if not ladder.drop_failure(r):
                 return (f"the empty spec didn't fail as a drop fails it ({ladder.summary([r])}): something "
                         "other than the censor stopped it")
         return None
@@ -2183,7 +2183,7 @@ class Coordinator:
             # block that begins within them is seen, not missed.
             neg_late = max(self.onsets.largest(v.name), PROBE_S) + c.ls.late_margin_s
             neg = self._run_spec(h, key, NEGATIVE, EMPTY_SPEC, neg_late, True, res, check)
-            why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu, neg_late)
+            why = control_void(NEGATIVE, neg["runs"], c.k, c.path_mtu)
             if why:
                 return {"void": f"{v.name}: {why}"}
             onset = batch_onset(neg["runs"], neg["arrivals"])
@@ -2191,17 +2191,17 @@ class Coordinator:
                 self.onsets.add(v.name, onset)
             late = self.onsets.largest(v.name) + c.ls.late_margin_s
             pos = self._run_spec(h, key, POSITIVE, c.positive, late, False, res, check)
-            why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu, late)
+            why = control_void(POSITIVE, pos["runs"], c.k, c.path_mtu)
             if why:
                 return {"void": f"{v.name}: {why}"}
             cand = self._run_spec(h, key, CANDIDATE, spec, late, False, res, check)
             bad = [r for r in cand["runs"] if ladder.infra_stage(r)]
             if bad:
                 return {"void": f"{v.name}: the candidate's run failed at {bad[0].get('stage')}, before its traffic"}
-            early = [r for r in cand["runs"] if ladder.closed_early(r, late)]
-            if early:
-                return {"void": f"{v.name}: a candidate's connection closed, not by a drop "
-                                f"({ladder.summary(early[:1])})"}
+            unexplained = [r for r in cand["runs"] if ladder.closed_unexplained(r)]
+            if unexplained:
+                return {"void": f"{v.name}: a candidate's connection closed for an unknown cause "
+                                f"({ladder.summary(unexplained[:1])})"}
             rate = ladder.success_rate(cand["runs"], c.k, c.path_mtu)
             out.update({
                 "success_rate": rate,

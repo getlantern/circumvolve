@@ -159,8 +159,10 @@ class FakeHost(vp.RemoteHost):
                 out.append({**base, "stage": "done", "byte_exact": True})
             elif verdict == "block":
                 out.append({**base, "stage": "handshake", "byte_exact": False, "error": TIMEOUT})
-            elif verdict == "closed":
+            elif verdict.startswith("closed"):
+                cause = verdict[len("closed "):]
                 out.append({**base, "stage": "late", "byte_exact": True, "elapsed_ms": 45009,
+                            **({"closed": cause, "closed_error": "why"} if cause else {}),
                             "error": "late exchange: the run's connection closed, and a run is one flow: a second "
                                      "socket is refused"})
             elif verdict == "refused":
@@ -4114,18 +4116,28 @@ def test_a_stop_ends_the_wait_between_batches(tmp_path):
     assert sum(slept) == 2.5
 
 
-# Connections closed early.
+# Connections that closed under a run.
 
 @pytest.mark.parametrize("spec, label", [(co.EMPTY_SPEC, "the empty spec"), (CANDIDATE, "a candidate's connection")])
-def test_a_connection_closed_early_voids_the_batch(tmp_path, spec, label):
+@pytest.mark.parametrize("cause", ["", *co.harnesses.CUT, *co.harnesses.ENDED])
+def test_a_closed_connection_is_scored_by_its_cause(tmp_path, spec, label, cause):
     t = make(tmp_path, country="ru", settings=ls(void_retries=0))
-    t.world.policy = lambda s: "closed" if s == spec else "block" if s == co.EMPTY_SPEC else "pass"
+    t.world.policy = lambda s: f"closed {cause}" if s == spec else "block" if s == co.EMPTY_SPEC else "pass"
     out = t.c.evaluate(CANDIDATE, "h")
-    assert "success_rate" not in out and label in out["void"] and "one flow" in out["void"]
-    # After a wait a cut connection idles out in, it is a drop.
-    t = make(tmp_path / "long", country="ru", settings=ls(void_retries=0, late_margin_s=40.0))
-    t.world.policy = lambda s: "closed" if s == spec else "block" if s == co.EMPTY_SPEC else "pass"
-    assert t.c.evaluate(CANDIDATE, "h")["success_rate"] == (0.0 if spec == CANDIDATE else 1.0)
+    if not cause or (cause in co.harnesses.ENDED and spec == co.EMPTY_SPEC):
+        assert "success_rate" not in out and label in out["void"] and "one flow" in out["void"]
+    else:
+        assert out["success_rate"] == (0.0 if spec == CANDIDATE else 1.0)
+
+
+@pytest.mark.parametrize("cause", co.harnesses.CUT)
+def test_a_dead_server_voids_a_run_it_cut(tmp_path, cause):
+    # A server that died cuts a connection as a censor does.
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    t.world.policy = lambda s: f"closed {cause}" if s == CANDIDATE else "block" if s == co.EMPTY_SPEC else "pass"
+    t.world.dies = {CANDIDATE: "exits"}
+    out = t.c.evaluate(CANDIDATE, "h")
+    assert "success_rate" not in out and "exited before its runs ended" in out["void"], out
 
 
 # Instances' lifetimes against what a batch needs.
