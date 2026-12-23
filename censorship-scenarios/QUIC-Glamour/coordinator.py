@@ -178,7 +178,7 @@ class HostDirs:
 def above(path: str) -> List[str]:
     """The directories above an absolute path, up to /."""
     out = []
-    while path != "/":
+    while posixpath.dirname(path) != path:
         path = posixpath.dirname(path)
         out.append(path)
     return out
@@ -1849,7 +1849,8 @@ class Coordinator:
                                  "path to keep files under")
         # Used by its real path from here on, so no symlink on it can be
         # changed under the run.
-        named, home = posixpath.normpath("/" + home.lstrip("/")), posixpath.normpath(real)
+        # normpath keeps a leading //, so each is given one slash first.
+        named, home = (posixpath.normpath("/" + p.lstrip("/")) for p in (home, real))
         parents = list(dict.fromkeys(above(home) + above(named)))
         reports = sh(HOME_STAT_CMD, home, *parents)
         check([home], reports[:1], uid, "0", home=True)

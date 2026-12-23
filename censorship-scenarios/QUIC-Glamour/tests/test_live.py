@@ -3297,6 +3297,15 @@ def test_a_home_another_user_could_replace_is_refused(tmp_path, home, real, pare
         assert host.ever and all(p.startswith("/data/u/qg/.quic-glamour/") for p, _ in host.ever)
 
 
+def test_a_home_reported_with_two_slashes_is_walked_to_the_end(tmp_path):
+    # normpath keeps a leading //, whose parent is itself.
+    assert co.above("//data/qg") == ["//data", "//"] and co.above("/data/qg") == ["/data", "/"]
+    t = make(tmp_path, country="ru", settings=ls(void_retries=0))
+    t.server.home, t.server.real = "//data/qg", "//data/qg"
+    t.server.stats = {"/data/qg": ["directory", "1000", "700"]}
+    assert t.c._dirs(t.server).bin == "/data/qg/.quic-glamour/bin"
+
+
 def test_preparing_a_host_takes_the_calls_its_allowance_counts(tmp_path):
     t = make(tmp_path)
     calls, real = [], t.server.run
