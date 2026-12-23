@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import evaluator  # noqa: E402
 import families  # noqa: E402
 import glamour_spec as gs  # noqa: E402
+import harnesses  # noqa: E402
 import make_config  # noqa: E402
 import ladder  # noqa: E402
 import middlebox  # noqa: E402
@@ -23,7 +24,10 @@ import snapshot  # noqa: E402
 
 GLAMOUR = os.path.join(HERE, "bin", "glamour")
 LOOP = os.path.join(HERE, "bin", "glamour-loop")
+EVAL = os.path.join(HERE, "bin", "glamour-eval")
 built = pytest.mark.skipif(not (os.path.exists(GLAMOUR) and os.path.exists(LOOP)), reason="run build.sh first")
+built_eval = pytest.mark.skipif(not (os.path.exists(GLAMOUR) and os.path.exists(EVAL)),
+                                reason="run build.sh first, without SKIP_GLAMOUR_EVAL")
 
 RULES = [{"on": {"unit": "quic.initial", "dir": "out"}, "do": [{"tamper": {"field": "header.reserved_bits", "value": 3}}]}]
 
@@ -182,7 +186,7 @@ def test_ladder_positions():
 @pytest.mark.parametrize("rate, passed", [(0.0, False), (1 / 3, False), (0.5, True), (2 / 3, True), (1.0, True)])
 def test_a_rung_is_passed_by_half_its_runs(rate, passed):
     k = 6 if rate == 0.5 else 3
-    got = ladder.judge(ladder.RUNGS["tspu-2026"], og_result(rate, k=k), [], k, 1500, [])
+    got = ladder.judge(ladder.RUNGS["tspu-2026"], og_result(rate, k=k), [], k, 1500, [], 2.0)
     assert got["passed"] is passed and got["success_rate"] == pytest.approx(rate)
 
 
@@ -199,6 +203,7 @@ def test_family_table_covers_vocab():
 
 IMAGES = {"quic-glamour-opengfw:latest": "sha256:aaa", "quic-glamour-harness:latest": "sha256:bbb",
           "quic-glamour-censorlab:latest": "sha256:ccc"}
+EVAL_IMAGES = {**IMAGES, harnesses.GLAMOUR_EVAL.image: "sha256:eee"}
 
 
 @pytest.fixture(autouse=True)
@@ -211,7 +216,7 @@ def fake_images(request, tmp_path_factory):
     linux = tmp_path_factory.mktemp("harness") / "glamour-loop"
     linux.write_bytes(b"glamour-loop for linux")
     with mock.patch.object(middlebox, "image_ids", return_value=dict(IMAGES)) as m, \
-            mock.patch.object(middlebox, "HARNESS_BINARY", str(linux)):
+            mock.patch.object(middlebox, "harness_binary", return_value=str(linux)):
         yield m
 
 
@@ -613,7 +618,7 @@ class FakeBatch:
         self.results = {evaluator.NEGATIVE: negative or og_result(0.0), evaluator.POSITIVE: positive or og_result(1.0)}
         self.logged = logged
         self.extra_verdicts = []
-        self.calls, self.executed, self.ports = [], [], []
+        self.calls, self.executed, self.ports, self.harnesses = [], [], [], []
 
     def result(self, rung, label):
         r = self.results.get((rung, label)) or self.results.get(label)
@@ -623,8 +628,9 @@ class FakeBatch:
         return {"runs": [dict(x) for x in r["runs"]]}
 
     def __call__(self, backend, specs, images, config_dir, ports, runs, nbytes, timeout, late_after_s=0.0,
-                 late_timeout_s=5.0, proceed=None, client=None, deadline=None):
+                 late_timeout_s=5.0, proceed=None, client=None, deadline=None, harness=None):
         rung = rung_of(backend)
+        self.harnesses.append(harness.name)
         self.calls.append(SimpleNamespace(rung=rung, specs=specs, images=images, config_dir=config_dir,
                                           late_after_s=late_after_s, deadline=deadline, runs=runs))
         out, verdicts = {}, []
@@ -897,27 +903,27 @@ def test_allowed_control_must_pass(tmp_path):
 
 
 def test_drop_failure():
-    assert ladder.drop_failure(CUT)
-    assert ladder.drop_failure({**CUT, "error": "context deadline exceeded"})
-    assert ladder.drop_failure({**CUT, "stage": "transfer"})
-    assert ladder.drop_failure(LATE_CUT)
-    assert not ladder.drop_failure({**CUT, "stage": "dial"})
-    assert not ladder.drop_failure({**CUT, "stage": "done"})
-    assert not ladder.drop_failure({**CUT, "wire_bytes_out": 0})
-    assert not ladder.drop_failure({**CUT, "error": "connection refused"})
-    assert not ladder.drop_failure({**CUT, "error": "timeout: port unreachable"})
-    assert not ladder.drop_failure({**CUT, "error": ""})
+    assert ladder.drop_failure(CUT, 2.0)
+    assert ladder.drop_failure({**CUT, "error": "context deadline exceeded"}, 2.0)
+    assert ladder.drop_failure({**CUT, "stage": "transfer"}, 2.0)
+    assert ladder.drop_failure(LATE_CUT, 2.0)
+    assert not ladder.drop_failure({**CUT, "stage": "dial"}, 2.0)
+    assert not ladder.drop_failure({**CUT, "stage": "done"}, 2.0)
+    assert not ladder.drop_failure({**CUT, "wire_bytes_out": 0}, 2.0)
+    assert not ladder.drop_failure({**CUT, "error": "connection refused"}, 2.0)
+    assert not ladder.drop_failure({**CUT, "error": "timeout: port unreachable"}, 2.0)
+    assert not ladder.drop_failure({**CUT, "error": ""}, 2.0)
 
 
 def test_blocked_by_needs_the_rungs_own_block_on_the_flow():
     run = {**CUT, "local_addr": "10.0.0.9:40001", "server_addr": "10.0.0.8:20001"}
     block = middlebox.Verdict(middlebox.BLOCK, "10.0.0.9:40001", "10.0.0.8:20001", middlebox.MEASURED, "trigger")
-    assert ladder.blocked_by(run, ladder.by_flow([block]))
+    assert ladder.blocked_by(run, ladder.by_flow([block]), 2.0)
     # Another flow's block, or a pass on this one, isn't this run's block.
     other = block._replace(dst="10.0.0.8:20002")
-    assert not ladder.blocked_by(run, ladder.by_flow([other]))
-    assert not ladder.blocked_by(run, ladder.by_flow([block._replace(kind=middlebox.PASS)]))
-    assert not ladder.blocked_by({**run, "error": "connection refused"}, ladder.by_flow([block]))
+    assert not ladder.blocked_by(run, ladder.by_flow([other]), 2.0)
+    assert not ladder.blocked_by(run, ladder.by_flow([block._replace(kind=middlebox.PASS)]), 2.0)
+    assert not ladder.blocked_by({**run, "error": "connection refused"}, ladder.by_flow([block]), 2.0)
 
 
 def test_evaluate_compile_error_scores_zero(tmp_path):
@@ -1152,7 +1158,8 @@ def _checkout_copy(tmp_path):
     root = tmp_path / "censorship-scenarios"
     co = root / "QUIC-Glamour"
     shutil.copytree(HERE, co, ignore=shutil.ignore_patterns("runs", "cache", "harness", "tests", "__pycache__",
-                                                           "evaluator_setup", ".pytest_cache"))
+                                                           "evaluator_setup", ".pytest_cache", ".lantern-box",
+                                                           "*-linux-amd64"))
     os.symlink(os.path.join(HERE, "..", "QUIC-SNI-Blocking"), root / "QUIC-SNI-Blocking")
     os.symlink(os.path.join(HERE, "..", "..", "openevolve"), tmp_path / "openevolve")
     return co
@@ -1314,7 +1321,7 @@ def test_opengfw_batch_shares_one_middlebox(tmp_path):
     mb = client.containers.run.call_args
     # By image ID, never by tag, with the snapshot's config, left in place.
     assert mb.args[0] == IMAGES[middlebox.OPENGFW_IMAGE]
-    assert all(c.args[0] == IMAGES[middlebox.HARNESS_IMAGE] for c in client.containers.create.call_args_list)
+    assert all(c.args[0] == IMAGES[harnesses.GLAMOUR_LOOP.image] for c in client.containers.create.call_args_list)
     assert mb.kwargs["volumes"] == {str(cfg): {"bind": "/etc/opengfw", "mode": "ro"}}
     assert (cfg / "rules.yaml").exists()
     assert mb.kwargs["sysctls"]["net.ipv4.ip_forward"] == "1"
@@ -1414,7 +1421,7 @@ def test_a_server_that_never_gets_ready_is_the_stage_failing(stopped):
         c.remove.assert_called_once_with(force=True)
 
 
-SOURCES = {middlebox.OPENGFW_IMAGE: "f" * 64, middlebox.HARNESS_IMAGE: "h" * 64,
+SOURCES = {middlebox.OPENGFW_IMAGE: "f" * 64, harnesses.GLAMOUR_LOOP.image: "h" * 64,
            middlebox.CENSORLAB_IMAGE: middlebox.CENSORLAB_SOURCE}
 
 
@@ -1435,7 +1442,7 @@ def test_image_ids():
         middlebox.image_ids(SOURCES, client)
 
 
-@pytest.mark.parametrize("tag", [middlebox.HARNESS_IMAGE, middlebox.OPENGFW_IMAGE, middlebox.CENSORLAB_IMAGE])
+@pytest.mark.parametrize("tag", [harnesses.GLAMOUR_LOOP.image, middlebox.OPENGFW_IMAGE, middlebox.CENSORLAB_IMAGE])
 def test_image_ids_refuses_an_image_built_from_other_sources(tag):
     client = labeled_client({**SOURCES, tag: "0" * 64})
     with mock.patch.object(middlebox, "ensure_images"), pytest.raises(middlebox.StageError, match=f"{tag}.*run build.sh"):
@@ -1467,7 +1474,7 @@ def test_image_ids_the_snapshot_wants(tmp_path):
     linux = tmp_path / "glamour-loop-linux"
     linux.write_bytes(b"linux build")
     got = {}
-    with mock.patch.object(middlebox, "HARNESS_BINARY", str(linux)), \
+    with mock.patch.object(middlebox, "harness_binary", return_value=str(linux)), \
             mock.patch.object(middlebox, "image_ids", side_effect=lambda s, harness_context=None: got.update(s) or dict(IMAGES)):
         snap = snapshot.ensure(settings(tmp_path))
     with open(snap.dir + "/bin/glamour-loop-linux", "rb") as f:
@@ -1475,13 +1482,13 @@ def test_image_ids_the_snapshot_wants(tmp_path):
     # The harness label covers its Dockerfile too, as kept in the snapshot.
     dockerfile_sha = middlebox.sha256_file(middlebox.HARNESS_DOCKERFILE)
     binary_sha = hashlib.sha256(b"linux build").hexdigest()
-    assert got == {middlebox.HARNESS_IMAGE: hashlib.sha256(f"{dockerfile_sha} {binary_sha}".encode()).hexdigest(),
+    assert got == {harnesses.GLAMOUR_LOOP.image: hashlib.sha256(f"{dockerfile_sha} {binary_sha}".encode()).hexdigest(),
                    middlebox.OPENGFW_IMAGE: middlebox.sha256_file(middlebox.OPENGFW_DOCKERFILE),
                    middlebox.CENSORLAB_IMAGE: middlebox.CENSORLAB_SOURCE}
     files = snap.manifest()["files"]
     assert files["bin/glamour-loop-linux"] == binary_sha and files["Dockerfile.harness"] == dockerfile_sha
     # With no linux build at all, an OpenGFW run isn't created.
-    with mock.patch.object(middlebox, "HARNESS_BINARY", str(tmp_path / "none")), \
+    with mock.patch.object(middlebox, "harness_binary", return_value=str(tmp_path / "none")), \
             pytest.raises(middlebox.StageError, match="run build.sh"):
         snapshot.ensure(settings(tmp_path, run="other"))
 
@@ -1507,6 +1514,9 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
     log = tmp_path / "log"
     qlog = shlex.quote(str(log))
     (fake / "go").write_text('#!/bin/sh\n'
+                             'if [ "$1" = list ]; then case $PWD in */harness) echo "${FAKE_OURS:-v1}";; '
+                             '*) echo "${FAKE_THEIRS:-v1}";; esac; exit 0; fi\n'
+                             f'echo "in $PWD: go $*" >> {qlog}.go\n'
                              'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
                              f'echo "go GOOS=${{GOOS:-}} GOARCH=${{GOARCH:-}} $out" >> {qlog}\n'
                              'printf "binary for %s" "${GOARCH:-host}" > "$out"\n')
@@ -1521,11 +1531,20 @@ def _run_build_sh(tmp_path, daemon_arch, platform=None, env_extra=None):
                                  'if [ "$1" = build ] && [ "$last" = - ]; then cat > '
                                  + shlex.quote(str(tmp_path / "stdin")) + '; fi\n'
                                  'if [ "$1" = load ]; then echo "Loaded image: censorlab-live:built"; fi\n')
-    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\nexit 1\n')
+    # git: init makes the repository, a fetch may fail, and HEAD is what was
+    # checked out, or FAKE_HEAD.
+    (fake / "git").write_text(f'#!/bin/sh\necho git >> {qlog}\necho "$*" >> {qlog}.git\n'
+                              'case "$*" in\n'
+                              'init*) for d; do :; done; mkdir -p "$d/.git";;\n'
+                              '*fetch*) [ -z "${FAKE_FETCH_FAILS:-}" ] || exit 128;;\n'
+                              f'*checkout*) for c; do :; done; echo "${{FAKE_HEAD:-$c}}" > {qlog}.head;;\n'
+                              f'*rev-parse*) cat {qlog}.head 2>/dev/null || exit 1;;\n'
+                              'esac\n')
     for f in ("go", "docker", "git"):
         (fake / f).chmod((fake / f).stat().st_mode | stat.S_IEXEC)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE")}
+           if k not in ("DOCKER_DEFAULT_PLATFORM", "GLAMOUR", "SKIP_DOCKER", "SKIP_CENSORLAB", "CENSORLAB_IMAGE", "LANTERN_BOX")}
+    env["SKIP_GLAMOUR_EVAL"] = "1"  # but where its build is tested
     env["PATH"] = f"{fake}:{env['PATH']}"
     env.update(env_extra if env_extra is not None else {"SKIP_CENSORLAB": "1"})
     if platform:
@@ -1573,13 +1592,13 @@ def test_build_sh_labels_the_images_as_the_snapshot_checks(tmp_path):
         labels[tag] = value
     harness_dir = co / "evaluator_setup" / "harness"
     assert labels == {
-        middlebox.HARNESS_IMAGE: middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")),
+        harnesses.GLAMOUR_LOOP.image: middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")),
         middlebox.OPENGFW_IMAGE: middlebox.sha256_file(str(og / "Dockerfile.opengfw")),
     }
     # A Dockerfile change alone changes the harness label.
     with open(harness_dir / "Dockerfile.harness", "a") as f:
         f.write("# changed\n")
-    assert middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")) != labels[middlebox.HARNESS_IMAGE]
+    assert middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / "glamour-loop")) != labels[harnesses.GLAMOUR_LOOP.image]
 
 
 @built
@@ -1620,6 +1639,77 @@ def test_fake_harness_exits_as_the_real_one(tmp_path):
         stage = json.loads(real.stdout)["stage"]
         assert real.returncode == (0 if stage == "done" else 1)
         assert fake(argv).returncode == real.returncode, path
+
+
+# glamour-eval, built from lantern-box.
+
+def _pin():
+    import re
+
+    with open(os.path.join(HERE, "build.sh")) as f:
+        pins = re.findall(r"^lantern_box_commit=([0-9a-f]{40})$", f.read(), re.M)
+    (pin,) = pins
+    return pin
+
+
+def _eval_build(tmp_path, **env):
+    p, builds, _, tree, _ = _run_build_sh(tmp_path, "arm64", env_extra={
+        "SKIP_CENSORLAB": "1", "SKIP_GLAMOUR_EVAL": "", **env})
+    read = lambda n: (tmp_path / n).read_text().splitlines() if (tmp_path / n).exists() else []  # noqa: E731
+    return p, builds, tree, [l for l in read("log.go") if "cmd/glamour-eval" in l], read("log.git")
+
+
+def test_build_sh_builds_glamour_eval_from_the_pinned_lantern_box(tmp_path):
+    p, builds, tree, evals, git = _eval_build(tmp_path)
+    assert p.returncode == 0, p.stderr
+    # The exact commit, and built in lantern-box's own module, which its
+    # replace directives need.
+    assert any(l.endswith(f"https://github.com/getlantern/lantern-box {_pin()}") and " fetch " in l for l in git)
+    assert len(evals) == 3 and all(l.startswith(f"in {tree}/.lantern-box: go build -tags with_quic") for l in evals)
+    assert (tree / "bin" / "glamour-eval").read_text() == "binary for host"
+    assert (tree / "bin" / "glamour-eval-linux-amd64").read_text() == "binary for amd64"
+    harness_dir = tree / "evaluator_setup" / "harness"
+    assert (harness_dir / "glamour-eval").read_text() == "binary for arm64"
+    # An image per harness, each labeled as the snapshot checks.
+    for h in harnesses.HARNESSES.values():
+        (b,) = [b for b in builds if h.image in b]
+        want = middlebox.harness_source(str(harness_dir / "Dockerfile.harness"), str(harness_dir / h.name))
+        assert f"{middlebox.SOURCE_LABEL}={want}" in b and f"HARNESS={h.name}" in b
+
+
+@pytest.mark.parametrize("env, why", [
+    ({"FAKE_FETCH_FAILS": "1"}, "can't fetch lantern-box"),
+    ({"FAKE_HEAD": "0" * 40}, "not lantern-box"),
+    ({"LANTERN_BOX": "/nonexistent"}, "no cmd/glamour-eval"),
+    # `glamour check` and glamour-eval must be the same glamour.
+    ({"FAKE_THEIRS": "v2"}, "harness/go.mod pins glamour v1, and lantern-box pins v2: they must match"),
+])
+def test_build_sh_refuses_the_wrong_lantern_box(tmp_path, env, why):
+    p, builds, _, evals, _ = _eval_build(tmp_path, **env)
+    assert p.returncode != 0 and why in p.stderr and evals == [] and builds == []
+
+
+def test_build_sh_takes_a_lantern_box_checkout(tmp_path):
+    lb = tmp_path / "lb"
+    (lb / "cmd" / "glamour-eval").mkdir(parents=True)
+    p, _, _, evals, git = _eval_build(tmp_path, LANTERN_BOX=str(lb))
+    assert p.returncode == 0, p.stderr
+    assert git == [] and len(evals) == 3 and all(l.startswith(f"in {lb}:") for l in evals)
+    assert "not the pinned" in p.stderr
+
+
+def _built_glamour(binary):
+    """The glamour version in a Go binary's build info."""
+    out = subprocess.run(["go", "version", "-m", binary], capture_output=True, text=True, check=True).stdout
+    (v,) = [l.split()[2] for l in out.splitlines() if l.split()[:2] == ["dep", "github.com/getlantern/glamour"]]
+    return v
+
+
+@built_eval
+def test_the_built_glamour_eval_runs_the_glamour_the_cli_is(tmp_path):
+    with open(os.path.join(HERE, "harness", "go.mod")) as f:
+        (pinned,) = [l.split()[1] for l in f if l.strip().startswith("github.com/getlantern/glamour ")]
+    assert _built_glamour(EVAL) == _built_glamour(LOOP) == pinned
 
 
 def test_make_seeds_keeps_outputs_when_loading_fails(tmp_path):
@@ -1817,7 +1907,7 @@ def test_ensure_images_builds_the_harness_from_the_given_context():
     middlebox.ensure_images(client, {t: v for t, v in SOURCES.items() if t != middlebox.CENSORLAB_IMAGE},
                             "/snap/harness-build")
     paths = {c.kwargs["tag"]: c.kwargs["path"] for c in client.images.build.call_args_list}
-    assert paths[middlebox.HARNESS_IMAGE] == "/snap/harness-build"
+    assert paths[harnesses.GLAMOUR_LOOP.image] == "/snap/harness-build"
     assert paths[middlebox.OPENGFW_IMAGE] == middlebox.OPENGFW_SETUP
 
 
@@ -2049,7 +2139,7 @@ def test_gfw_blocks_of_strategies_its_parser_sees_through_are_approximations(tmp
 
 def test_a_strategy_that_passes_is_no_approximation():
     runs = og_result(1.0)
-    got = ladder.judge(ladder.RUNGS["gfw-2025"], runs, [], 3, 1500, ["ack", "before_crypto", "insert", "quic.initial"])
+    got = ladder.judge(ladder.RUNGS["gfw-2025"], runs, [], 3, 1500, ["ack", "before_crypto", "insert", "quic.initial"], 2.0)
     assert got["passed"] and "approximation" not in got
 
 
@@ -2063,7 +2153,7 @@ def test_assumed_verdicts_are_labeled_in_the_rungs_result(tmp_path):
     # A measured pass isn't labeled.
     got = ladder.judge(ladder.RUNGS["gfw-2025"], {"runs": [{**DONE, "local_addr": "a:1", "server_addr": "b:2"}]},
                        [middlebox.Verdict(middlebox.PASS, "a:1", "b:2", middlebox.MEASURED, "reserved bits")],
-                       1, 1500, [])
+                       1, 1500, [], 2.0)
     assert "assumed" not in got
 
 
@@ -2538,7 +2628,7 @@ def test_settings_keep_zero_deadline_as_the_derived_budget():
 def test_the_connection_limit_fits_the_harness_servers_idle_timeout():
     with open(os.path.join(HERE, "harness", "main.go")) as f:
         assert "const serverIdle = 5 * time.Minute" in f.read()
-    assert evaluator.MAX_CONNECTION_S < 5 * 60
+    assert harnesses.GLAMOUR_LOOP.max_connection_s < 5 * 60
 
 
 def test_domains_are_compared_as_the_scripts_compare_snis(tmp_path):
@@ -2707,3 +2797,362 @@ def test_the_late_cap_uses_the_enabled_rungs_onsets():
     with pytest.raises(ValueError, match="idle connection"):
         evaluator.settings_from_dict({**near, "rungs": ["gfw-2025"]})
     evaluator.settings_from_dict({**near, "late_margin_s": 500.0, "fitness": "loopback"})
+
+
+# The run's harness.
+
+def compile_refusal(**kw):
+    return {"stage": "compile", "byte_exact": False, "error": "outbound eval: spec class engine needs a server", **kw}
+
+
+class EvalFake(Fake):
+    """glamour-eval's loopback: refused(spec) names the reason it refuses a
+    spec, or None."""
+
+    def __init__(self, refused, **kw):
+        super().__init__(**kw)
+        self.refused = refused
+
+    def __call__(self, argv, **kw):
+        if argv[1] == "loopback":
+            with open(argv[argv.index("--spec") + 1]) as f:
+                r = self.refused(json.load(f))
+            if r:
+                self.calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(r) + "\n", returncode=1, stderr="")
+        return super().__call__(argv, **kw)
+
+
+def eval_settings(tmp_path, **kw):
+    return settings(tmp_path, harness="glamour-eval", **kw)
+
+
+def test_a_spec_glamour_eval_refuses_scores_zero_with_its_reason(tmp_path):
+    fake = EvalFake(lambda spec: compile_refusal() if spec.get("rules") else None)
+    batch = FakeBatch()
+    with mock.patch("subprocess.run", fake), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path))
+    assert r.artifacts["stage"] == "refused" and "spec class engine needs a server" in r.artifacts["error"]
+    assert r.metrics["combined_score"] == 0 and evaluator.VOID not in r.metrics and batch.calls == []
+    # The model sees what it is, so it can stay in the class that runs.
+    assert r.artifacts["class"] == "engine" and r.metrics["family"] == families.FAMILY_OF["tamper"]
+
+
+@pytest.mark.parametrize("refused, why", [
+    # Even the empty spec refused: the harness is broken, not the spec.
+    (lambda spec: compile_refusal(), "refuses even the empty spec"),
+    # A run had started, so the client itself failed to.
+    (lambda spec: compile_refusal(server_addr="127.0.0.1:4433") if spec.get("rules") else None, "failed at compile"),
+    (lambda spec: {"stage": "listen", "error": "too many open files"} if spec.get("rules") else None, "at listen"),
+])
+def test_a_harness_fault_is_void_not_a_refusal(tmp_path, refused, why):
+    with mock.patch("subprocess.run", EvalFake(refused)), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path))
+    assert r.artifacts["stage"] == "void" and why in r.artifacts["error"] and r.metrics[evaluator.VOID]
+
+
+@pytest.mark.parametrize("broken, why", [
+    (compile_refusal(), "refuses even the empty spec"), (loop_run(1, "handshake"), "fails even the empty spec"),
+])
+def test_a_harness_that_breaks_mid_run_is_void_whatever_the_baseline(tmp_path, broken, why):
+    # The baseline was measured while it worked. A refusal later is checked
+    # against the harness as it is now.
+    s = eval_settings(tmp_path)
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", FakeBatch()):
+        assert evaluator.evaluate(candidate(tmp_path), s).artifacts["stage"] == "ladder"
+    assert os.path.exists(tmp_path / "run" / "snapshot" / "baseline.json")
+    path = candidate(tmp_path, rules=RULES + RULES)
+    fake = EvalFake(lambda spec: compile_refusal() if spec.get("rules") else broken)
+    with mock.patch("subprocess.run", fake):
+        r = evaluator.evaluate(path, s)
+        assert r.metrics.get(evaluator.VOID) and why in r.artifacts["error"], r.artifacts
+        with pytest.raises(evaluator.InfraError, match=why):
+            evaluator.why_not_run(s, "x", json.dumps({"shaping": 1, "rules": RULES}).encode())
+    # With the harness working, it is the spec's own, and the baseline stays.
+    with mock.patch("subprocess.run", EvalFake(lambda spec: compile_refusal() if spec.get("rules") else None)):
+        assert evaluator.evaluate(path, s).artifacts["stage"] == "refused"
+
+
+@pytest.mark.parametrize("code, why", [(3, "couldn't write its output"), (2, "bad arguments")])
+def test_loopback_exit_codes_are_infrastructure(tmp_path, code, why):
+    def run(argv, **kw):
+        r = Fake()(argv, **kw)
+        if argv[1] == "loopback":
+            r.returncode = code
+        return r
+
+    with mock.patch("subprocess.run", run):
+        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path))
+    assert r.artifacts["stage"] == "void" and why in r.artifacts["error"]
+
+
+def test_the_ladder_runs_the_runs_harness(tmp_path):
+    for name in harnesses.HARNESSES:
+        batch = FakeBatch()
+        with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+            r = evaluator.evaluate(candidate(tmp_path), settings(tmp_path, run=name, harness=name))
+        assert r.artifacts["stage"] == "ladder" and batch.harnesses == [name] * 3
+
+
+def test_the_snapshot_freezes_its_harness(tmp_path, fake_images):
+    snap = snapshot.ensure(eval_settings(tmp_path))
+    m = snap.manifest()
+    assert m["harness"] == "glamour-eval" and snap.harness.endswith("/bin/glamour-eval")
+    assert {"bin/glamour-eval", "bin/glamour-eval-linux", "harness-build/glamour-eval"} <= set(m["files"])
+    assert not any("glamour-loop" in f for f in m["files"])
+    sources = fake_images.call_args.args[0]
+    assert harnesses.GLAMOUR_EVAL.image in sources and harnesses.GLAMOUR_LOOP.image not in sources
+    # The config changing its mind mid-run changes nothing.
+    assert snapshot.ensure(settings(tmp_path)).settings.harness == "glamour-eval"
+    # Settings and manifest that disagree are refused, and a run from before
+    # the setting is glamour-loop's.
+    path = os.path.join(snap.dir, "settings.json")
+    with open(path) as f:
+        s = json.load(f)
+    with open(path, "w") as f:
+        json.dump({**s, "harness": "glamour-loop"}, f)
+    with pytest.raises(snapshot.NoRun, match="froze glamour-eval, but its settings say glamour-loop"):
+        snapshot.open_run(snap.run_dir)
+    old = snapshot.ensure(settings(tmp_path, run="old"))
+    m = old.manifest()
+    del m["harness"]
+    with open(os.path.join(old.dir, "manifest.json"), "w") as f:
+        json.dump(m, f)
+    assert snapshot.open_run(old.run_dir).harness.endswith("/bin/glamour-loop")
+
+
+def test_a_run_refuses_another_harnesss_binary(tmp_path):
+    s = eval_settings(tmp_path)
+    (tmp_path / "loop").write_bytes(f"\x00path\t{harnesses.GLAMOUR_LOOP.package}\nmod".encode())
+    with pytest.raises(snapshot.NoRun, match="is glamour-loop, not glamour-eval"):
+        snapshot.ensure(s)
+    s.harness = "glamour-loop"
+    snapshot.ensure(s)
+
+
+@built_eval
+@built
+def test_the_built_binaries_are_told_apart():
+    harnesses.check_binary(harnesses.GLAMOUR_EVAL, EVAL)
+    harnesses.check_binary(harnesses.GLAMOUR_LOOP, LOOP)
+    for h, other in ((harnesses.GLAMOUR_EVAL, LOOP), (harnesses.GLAMOUR_LOOP, EVAL)):
+        with pytest.raises(ValueError, match="this run's harness"):
+            harnesses.check_binary(h, other)
+
+
+def test_harness_settings():
+    assert evaluator.settings_from_dict({}).harness == "glamour-loop"
+    with pytest.raises(ValueError, match="harness must be one of"):
+        evaluator.settings_from_dict({"harness": "curl"})
+    # Keepalives hold a hysteria2 connection through a wait glamour-loop's
+    # server would drop it in.
+    evaluator.settings_from_dict({"harness": "glamour-eval", "late_margin_s": 360.0})
+
+
+def test_an_idled_out_connection_is_a_drop():
+    # glamour-eval's client, cut by a block, idles out within 40 s, a
+    # keepalive's 10 and the timeout's 30, and its late exchange then finds
+    # the connection closed.
+    run = {"stage": "late", "byte_exact": True, "wire_bytes_out": 72177, "elapsed_ms": 45009,
+           "error": "late exchange: the run's connection closed, and a run is one flow: a second socket is refused"}
+    assert ladder.drop_failure(run, 45.0) and not ladder.closed_early(run, 45.0)
+    assert not ladder.drop_failure({**run, "wire_bytes_out": 0}, 45.0)
+    # A shorter wait: something closed it, however long the run took. It had
+    # exchanged data less than an idle timeout before.
+    for wait in (2.0, 12.0, 39.9):
+        assert not ladder.drop_failure(run, wait) and ladder.closed_early(run, wait), wait
+    assert not ladder.closed_early(LATE_CUT, 2.0) and not ladder.closed_early(DONE, 2.0)
+
+
+ONE_FLOW_CUT = {**LATE_CUT, "elapsed_ms": 45009, "error": "late exchange: the run's connection closed, and a run is "
+                                                         "one flow: a second socket is refused"}
+
+
+@pytest.mark.parametrize("label", [evaluator.NEGATIVE, evaluator.CANDIDATE])
+def test_a_connection_closed_early_voids_the_rung(tmp_path, label):
+    # Neither a block nor the spec's failure: the control isn't believed, and
+    # the candidate isn't scored as blocked.
+    batch = FakeBatch(candidate=1.0)
+    batch.results[("tspu-2026", label)] = og_result(0.0, fail=ONE_FLOW_CUT)
+    with mock.patch("subprocess.run", Fake()), mock.patch.object(middlebox, "run_batch", batch):
+        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path))
+        assert r.metrics.get(evaluator.VOID) and "one flow" in r.artifacts["error"], r.artifacts
+        # After a wait long enough to idle out in, it is a drop: a control's
+        # holds, and a candidate's is scored.
+        r = evaluator.evaluate(candidate(tmp_path), eval_settings(tmp_path, run="long", late_margin_s=50.0))
+    assert r.artifacts["stage"] == "ladder" and evaluator.VOID not in r.metrics, r.artifacts
+    assert r.metrics["rate_tspu_2026"] == (0.0 if label == evaluator.CANDIDATE else 1.0)
+
+
+def eval_client(certs, logs, exit_code=1):
+    """docker_client with servers whose /server.crt is the next of certs, or
+    missing (None)."""
+    import docker
+
+    client, made = docker_client(logs, [f"10.0.0.{n}" for n in range(2, 12)], exit_code=exit_code)
+    certs = iter(certs)
+    real = client.containers.create.side_effect
+
+    def create(*a, **k):
+        c = real(*a, **k)
+        if c.kind == "server":
+            cert = next(certs)
+            if cert is None:
+                c.get_archive.side_effect = docker.errors.NotFound("no such file")
+            else:
+                c.get_archive.side_effect = lambda path: (iter([middlebox._tar({os.path.basename(path): cert})]), {})
+        return c
+
+    client.containers.create.side_effect = create
+    return client, made
+
+
+CERTS = [f"-----BEGIN CERTIFICATE-----\n{n}\n-----END CERTIFICATE-----\n".encode() for n in range(2)]
+
+
+def _archive(container):
+    import io
+    import tarfile
+
+    (_, data), _ = container.put_archive.call_args
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers()}
+
+
+def test_a_glamour_eval_batch_copies_each_servers_certificate():
+    client, made = eval_client(CERTS, [ONE, ONE], exit_code=0)
+    with mock.patch.dict(IMAGES, EVAL_IMAGES):
+        batch(client, [("a", b"{}"), ("b", b"{}")], 1, harness=harnesses.GLAMOUR_EVAL)
+    created = client.containers.create.call_args_list
+    assert all(c.args[0] == EVAL_IMAGES[harnesses.GLAMOUR_EVAL.image] for c in created)
+    cmds = [c.kwargs["command"] for c in created]
+    assert cmds[0][0] == "glamour-eval" and cmds[0][-4:] == ["--cert", "/server.crt", "--cert-key", "/server.key"]
+    assert "exec glamour-eval client" in cmds[1][2] and "--cert /server.crt" in cmds[1][2]
+    servers, clients = ([c for c in made if c.kind == k] for k in ("server", "client"))
+    # Each client gets its own server's, and only the certificate is read.
+    assert [_archive(c) for c in clients] == [{"spec.json": b"{}", "server.crt": cert} for cert in CERTS]
+    assert all(s.get_archive.call_args_list == [mock.call("/server.crt")] for s in servers)
+    assert all(_archive(s) == {"spec.json": b"{}"} for s in servers)
+
+
+@pytest.mark.parametrize("cert, why", [(None, "missing or empty"), (b"", "missing or empty"),
+                                       (CERTS[0] + b"-----BEGIN " + b"PRIVATE KEY-----", "holds a private key")])
+def test_a_glamour_eval_batch_without_a_certificate_is_the_stage_failing(cert, why):
+    client, made = eval_client([cert], [ONE])
+    with mock.patch.dict(IMAGES, EVAL_IMAGES), pytest.raises(middlebox.StageError, match=why):
+        batch(client, [("a", b"{}")], 1, harness=harnesses.GLAMOUR_EVAL)
+    assert [c.kind for c in made] == ["middlebox", "server"], "no client starts"
+
+
+def test_a_batch_reports_why_the_harness_stopped():
+    line = (json.dumps(compile_refusal()) + "\n").encode()
+    client, _ = eval_client(CERTS, [line])
+    with mock.patch.dict(IMAGES, EVAL_IMAGES), pytest.raises(middlebox.StageError, match="1 of 3 runs: compile: .*engine"):
+        batch(client, [("a", b"{}")], 3, harness=harnesses.GLAMOUR_EVAL)
+
+
+# What a glamour-eval run is configured with.
+
+def config_args(**kw):
+    return SimpleNamespace(**{**dict(scenario="rules-only", country="cn", max_level=6, fitness="ladder", run_id="r",
+                                     score_seeds=False, seed_results=None, harness="glamour-eval"), **kw})
+
+
+def test_the_prompt_says_what_the_harness_runs(tmp_path):
+    with mock.patch.object(make_config, "vocab", return_value="{}"), \
+            mock.patch.object(evaluator, "why_not_run", return_value=None):
+        ev = make_config.build(config_args())[0]
+        loop = make_config.build(config_args(harness=None))[0]
+    msg = ev["prompt"]["system_message"]
+    assert harnesses.GLAMOUR_EVAL.accepts in msg and "stock Hysteria2 server" in msg and "normalizer" not in msg
+    assert ev["scenario_config"]["harness"] == "glamour-eval"
+    msg = loop["prompt"]["system_message"]
+    assert harnesses.GLAMOUR_LOOP.accepts in msg and "normalizer included" in msg
+    assert loop["scenario_config"]["harness"] == "glamour-loop"
+    assert "{stack}" not in msg and "{accepts}" not in msg
+
+
+@built_eval
+def test_seeds_glamour_eval_refuses_are_left_out(capsys):
+    cfg, initial, _ = make_config.build(config_args())
+    names = [os.path.basename(p)[:2] for p in cfg["database"]["seed_programs_paths"]]
+    assert names == ["00", "01", "02", "03", "06"]
+    err = capsys.readouterr().err
+    for n in ("04-builtin-initial-decoy", "05-cv-reserved-bits", "07-cv-ack-before-crypto", "08-cv-decoy-high-offset"):
+        assert f"left out seed {n}.json: glamour-eval can't run it" in err
+    assert err.count("spec class engine") == 4
+
+
+@built_eval
+@pytest.mark.parametrize("scenario, why", [
+    ("punycode-hex", "transport knobs"), ("punycode-keyword", "transport knobs"), ("dual-client-hello", "class engine|transport"),
+    ("framing-h3-tagged", "class engine"), ("framing-utp-bt", "class engine"), ("framing-webrtc-dtls", "class engine"),
+])
+def test_scenarios_glamour_eval_refuses_are_refused(scenario, why):
+    with pytest.raises(SystemExit, match=f"scenario {scenario} can't run on glamour-eval: its base.*({why})"):
+        make_config.build(config_args(scenario=scenario))
+
+
+def test_a_scenario_with_every_seed_refused_is_refused():
+    with mock.patch.object(evaluator, "why_not_run", side_effect=lambda s, b, data: "no" if b"rules" in data else None), \
+            pytest.raises(SystemExit, match="refuses every seed"):
+        make_config.build(config_args())
+
+
+def test_a_broken_harness_at_config_time_isnt_a_refusal(tmp_path):
+    with mock.patch.object(evaluator.Settings, "harness_path", return_value=str(tmp_path / "none")), \
+            pytest.raises(SystemExit, match="run build.sh first"):
+        make_config.build(config_args())
+
+
+# With the real glamour-eval.
+
+@built_eval
+def test_glamour_eval_through_the_loopback_stage(tmp_path):
+    def score(scenario, seed):
+        s = evaluator.Settings(scenario=scenario, harness="glamour-eval", fitness="loopback", loopback_runs=2,
+                               run_dir=str(tmp_path / scenario), run_id=scenario)
+        return evaluator.evaluate(os.path.join(HERE, "seeds", scenario, seed), s)
+
+    for scenario, seed in (("rules-only", "00-empty.json"), ("rules-only", "03-builtin-initial-split.json"),
+                           ("framing-salamander-compat", "00-builtin-salamander-compat.json"),
+                           ("framing-gecko-compat", "00-builtin-gecko-compat.json")):
+        r = score(scenario, seed)
+        assert r.artifacts["stage"] == "loopback" and r.metrics["combined_score"] >= 0.8, (seed, r.artifacts)
+    r = score("rules-only", "05-cv-reserved-bits.json")
+    assert r.artifacts["stage"] == "refused" and "class engine" in r.artifacts["error"], r.artifacts
+    assert r.metrics["combined_score"] == 0 and evaluator.VOID not in r.metrics
+    r = score("punycode-hex", "00-cv-punycode-hex.json")
+    assert r.artifacts["stage"] == "refused" and "transport knobs" in r.artifacts["error"], r.artifacts
+
+
+@built_eval
+def test_the_configured_passing_control_runs_on_glamour_eval():
+    import live
+
+    name = live.LiveSettings().positive_control
+    (path,) = glob.glob(os.path.join(HERE, "seeds", name, "*.json"))
+    with open(path) as f:
+        assert evaluator.why_not_run(evaluator.Settings(harness="glamour-eval"), EVAL, gs.strip_markers(f.read()).encode(),
+                                     must_pass=True) is None
+    # One that runs, but whose transfer breaks, is no control.
+    drop = b'{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"drop":{}}]}]}'
+    s = evaluator.Settings(harness="glamour-eval", run_timeout_s=1.0)
+    assert evaluator.why_not_run(s, EVAL, drop) is None
+    assert "fails with no censor" in evaluator.why_not_run(s, EVAL, drop, must_pass=True)
+
+
+@built_eval
+@pytest.mark.skipif(os.environ.get("QUIC_GLAMOUR_DOCKER") != "1", reason="set QUIC_GLAMOUR_DOCKER=1")
+def test_ladder_in_docker_with_glamour_eval(tmp_path):
+    s = evaluator.Settings(run_dir=str(tmp_path / "run"), run_id="docker-eval", harness="glamour-eval")
+    seeds = os.path.join(HERE, "seeds", "rules-only")
+    # The controls hold on every rung, and the empty candidate is blocked as
+    # the blocked control is.
+    empty = evaluator.evaluate(os.path.join(seeds, "00-empty.json"), s)
+    assert empty.artifacts["stage"] == "ladder" and empty.metrics["success_rate"] == 0.0, empty.artifacts
+    # A datagram before the Initial exempts a flow from the GFW, not the TSPU
+    # (§4.7).
+    junk = evaluator.evaluate(os.path.join(seeds, "01-builtin-pre-initial-junk.json"), s)
+    rungs = _per_rung(junk)
+    assert rungs["gfw-2025"]["success_rate"] == 1.0 and rungs["tspu-2026"]["success_rate"] == 0.0, junk.artifacts

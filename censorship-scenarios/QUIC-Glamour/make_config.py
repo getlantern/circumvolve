@@ -28,6 +28,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import harnesses  # noqa: E402
 from families import NUM_FAMILIES  # noqa: E402
 from ladder import LADDER_BINS, RUNGS  # noqa: E402
 from live import GATE_RUNG  # noqa: E402
@@ -139,6 +140,8 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
         "{max_level}": str(sc["max_level"]),
         "{transfer_kb}": str(round(sc.get("transfer_bytes", 65536) / 1024)),
         "{fitness}": fitness,
+        "{stack}": harnesses.get(sc.get("harness", harnesses.DEFAULT)).stack,
+        "{accepts}": harnesses.get(sc.get("harness", harnesses.DEFAULT)).accepts,
         "{censor}": censor.strip(),
         "{seeds}": seeds_md,
         "{vocab}": vocab_json,
@@ -149,7 +152,7 @@ def system_message(sc: dict, base: dict, censor: str, vocab_json: str, seeds_md:
 
 # The modules the evaluator OpenEvolve loads needs; a run holds copies.
 CODE = ("evaluator.py", "glamour_spec.py", "ladder.py", "middlebox.py", "snapshot.py", "families.py",
-        "live.py", "coordinator.py", "vantage.py")
+        "live.py", "coordinator.py", "vantage.py", "harnesses.py")
 
 
 def freeze_run_files(out: str, seeds: list) -> list:
@@ -182,6 +185,37 @@ def freeze_prompts(out: str) -> str:
     return dst
 
 
+def usable_seeds(settings, paths: list) -> list:
+    """The seeds the run's harness runs, each left out printed with the
+    harness's reason. Refuses a scenario whose base, or whose every seed, it
+    refuses: every candidate shares the base."""
+    import evaluator
+    import glamour_spec as gs
+
+    h, binary = harnesses.get(settings.harness), settings.harness_path()
+    if not h.refuses_specs:
+        return paths
+
+    def why_not(path):
+        with open(path, encoding="utf-8") as f:
+            return evaluator.why_not_run(settings, binary, gs.strip_markers(f.read()).encode())
+
+    try:
+        why = why_not(os.path.join(HERE, "scenarios", settings.scenario + ".json"))
+        if why:
+            raise SystemExit(f"scenario {settings.scenario} can't run on {h.name}: its base is refused: {why}")
+        whys = [(p, why_not(p)) for p in paths]
+    except evaluator.InfraError as e:
+        raise SystemExit(f"checking the seeds with {h.name}: {e} (run build.sh first)")
+    for p, why in whys:
+        if why:
+            print(f"left out seed {os.path.basename(p)}: {h.name} can't run it: {why}", file=sys.stderr)
+    left = [p for p, why in whys if not why]
+    if not left:
+        raise SystemExit(f"scenario {settings.scenario} can't run on {h.name}: it refuses every seed")
+    return left
+
+
 def build(args) -> tuple:
     if args.fitness == "live" and getattr(args, "score_seeds", False):
         raise SystemExit("--score-seeds can't score a live run's seeds: they would run in country before "
@@ -199,6 +233,11 @@ def build(args) -> tuple:
         if args.fitness not in ("ladder", "live"):
             raise SystemExit("--rungs applies only to a ladder or live run")
         sc["rungs"] = [r.strip() for r in args.rungs.split(",") if r.strip()]
+    if getattr(args, "harness", None):
+        if args.harness != sc.get("harness"):
+            # Whatever the config names is the other harness's binary.
+            sc["harness_bin"] = ""
+        sc["harness"] = args.harness
     if args.fitness not in FITNESS:
         raise SystemExit(f"fitness must be one of {sorted(FITNESS)}")
     import evaluator
@@ -214,6 +253,8 @@ def build(args) -> tuple:
         settings = evaluator.settings_from_dict(sc)
     except ValueError as e:
         raise SystemExit(str(e))
+    if approval is not None:
+        check_covers(settings, *approval[:2])
     # The scenario's deadline, frozen in the run's settings, and OpenEvolve's
     # timeout beyond it, both from the ladder's size.
     sc["deadline_s"] = evaluator.deadline_s(settings)
@@ -222,7 +263,7 @@ def build(args) -> tuple:
         base = json.load(f)
     with open(os.path.join(HERE, "censors", args.country + ".md"), encoding="utf-8") as f:
         censor = f.read()
-    paths = seed_paths(args.scenario)
+    paths = usable_seeds(settings, seed_paths(args.scenario))
     if len(paths) > cfg["database"]["num_islands"]:
         raise SystemExit(f"{len(paths)} seeds for {cfg['database']['num_islands']} islands")
     glamour_bin = sc["glamour_bin"] if os.path.isabs(sc["glamour_bin"]) else os.path.join(HERE, sc["glamour_bin"])
@@ -234,7 +275,10 @@ def build(args) -> tuple:
         import snapshot
 
         sc["run_dir"] = out = os.path.abspath(args.out)
-        snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness in ("ladder", "live"))
+        try:
+            snap = snapshot.create(evaluator.settings_from_dict(sc), freeze_images=args.fitness in ("ladder", "live"))
+        except (snapshot.NoRun, evaluator.InfraError) as e:
+            raise SystemExit(str(e))
         if approval is not None:
             import coordinator
 
@@ -281,6 +325,28 @@ def live_approval(args) -> tuple:
     return runs, hours, who
 
 
+def check_covers(settings, runs: int, hours: float) -> None:
+    """Refuses an approval the coordinator could dispatch nothing under:
+    every spec would come back void, and the search would spend its model
+    calls and ladder runs for nothing."""
+    import coordinator
+    import live
+
+    ls = live.live_settings(settings.live)
+    hosts, remote = (settings.path(p) for p in (ls.hosts_file, ls.remote_bin or
+                                                harnesses.get(settings.harness).remote_bin))
+    if not (os.path.exists(hosts) and os.path.exists(remote)):
+        return  # the snapshot refuses the run, and says why
+    try:
+        least_runs, least_hours = coordinator.run_minimum(settings, hosts, remote)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if runs < least_runs or hours < least_hours:
+        raise SystemExit(f"the approval of {runs} runs and {hours:g} VPS-hours can't cover this run's first spec: with "
+                         f"its settings, hosts and harness it needs at least {least_runs} runs and {least_hours:g} "
+                         "VPS-hours")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Write the OpenEvolve config for one QUIC-Glamour search")
     ap.add_argument("--scenario", default="rules-only", help="a base in scenarios/")
@@ -290,6 +356,9 @@ def main(argv=None):
     ap.add_argument("--approve-runs", type=int, help="live: the approved limit of in-country runs")
     ap.add_argument("--approve-vps-hours", type=float, help="live: the approved limit of VPS-hours")
     ap.add_argument("--approver", help="live: who approved the limit")
+    ap.add_argument("--harness", choices=sorted(harnesses.HARNESSES),
+                    help="what carries the transfers, in every stage; default the config's. A live run must use "
+                         + harnesses.LIVE)
     ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--run-id", help="scopes the result cache; default a fresh one")
     ap.add_argument("--score-seeds", action="store_true", help="evaluate the seeds and put their results in the prompt")

@@ -74,20 +74,22 @@ class RemoteHost(ABC):
     @abstractmethod
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         """Runs argv to completion within timeout; RemoteError if it can't
-        be run or doesn't finish."""
+        be run, doesn't finish, or its exit code never arrives."""
 
     @abstractmethod
-    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
-        """Writes data to path, creating its directory."""
+    def put(self, path: str, data: bytes, mode: int = 0o600, timeout: Optional[float] = None) -> None:
+        """Writes data to path, creating its directory, for this user
+        alone, within timeout (put_timeout by default)."""
 
     @abstractmethod
-    def read(self, path: str) -> bytes:
+    def read(self, path: str, timeout: float = 60.0) -> bytes:
         """The file's bytes, or b"" when it doesn't exist."""
 
     @abstractmethod
     def spawn(self, argv: List[str], stdout_path: str) -> str:
         """Starts argv in the background, its stdout and stderr to
-        stdout_path, and returns a handle for kill()."""
+        stdout_path, and returns a handle for kill(). What it writes is
+        this user's alone (umask 077)."""
 
     @abstractmethod
     def kill(self, handle: str, force: bool = False) -> None:
@@ -108,9 +110,13 @@ def norm_key(line: str) -> str:
 
 
 # A put()'s allowance: a base, and enough for a slow link to carry the file
-# (the glamour-loop binary is megabytes).
+# (glamour-eval is 66 MB).
 PUT_BASE_S = 120.0
 PUT_BYTES_PER_S = 128 * 1024
+
+
+# How long starting a process, and signalling one, may each take.
+SPAWN_S, KILL_S = 30.0, 10.0
 
 
 def put_timeout(size: int) -> float:
@@ -230,6 +236,10 @@ class SSHHost(RemoteHost):
                 if not drained:
                     time.sleep(0.05)
             code = ch.recv_exit_status()
+            if code < 0:
+                # paramiko's -1: the channel closed with no exit status, so
+                # the command's outcome is unknown.
+                raise RemoteError(f"ssh {self.address}: {command[:80]}: the connection dropped before it exited")
         except RemoteError:
             self.close()
             raise
@@ -241,15 +251,15 @@ class SSHHost(RemoteHost):
     def run(self, argv: List[str], timeout: float) -> CommandResult:
         return self._exec(shlex.join(argv), timeout)
 
-    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
+    def put(self, path: str, data: bytes, mode: int = 0o600, timeout: Optional[float] = None) -> None:
         d = posixpath.dirname(path)
-        cmd = f"mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
-        r = self._exec(cmd, put_timeout(len(data)), stdin=data)
+        cmd = f"umask 077; mkdir -p {shlex.quote(d)} && cat > {shlex.quote(path)} && chmod {mode:o} {shlex.quote(path)}"
+        r = self._exec(cmd, put_timeout(len(data)) if timeout is None else timeout, stdin=data)
         if r.code != 0:
             raise RemoteError(f"writing {path} on {self.address}: {r.stderr.strip()[-300:]}")
 
-    def read(self, path: str) -> bytes:
-        r = self._exec(f"cat {shlex.quote(path)} 2>/dev/null || true", 60)
+    def read(self, path: str, timeout: float = 60.0) -> bytes:
+        r = self._exec(f"cat {shlex.quote(path)} 2>/dev/null || true", timeout)
         return r.stdout.encode("utf-8")
 
     def spawn(self, argv: List[str], stdout_path: str) -> str:
@@ -257,8 +267,8 @@ class SSHHost(RemoteHost):
         # mkdir runs in the foreground; only nohup is backgrounded, with all
         # its output redirected, so $! is the server's own PID and nothing
         # holds SSH's pipes open.
-        r = self._exec(f"mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
-                       f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", 30)
+        r = self._exec(f"umask 077; mkdir -p {shlex.quote(posixpath.dirname(stdout_path))} || exit 1; "
+                       f"nohup {shlex.join(argv)} > {q} 2>&1 < /dev/null & echo $!", SPAWN_S)
         pid = r.stdout.strip()
         if r.code != 0 or not pid.isdigit():
             raise RemoteError(f"starting {argv[0]} on {self.address}: {r.stderr.strip()[-300:]}")
@@ -269,7 +279,7 @@ class SSHHost(RemoteHost):
             # The handle is timeout's PID: its child, the server, is
             # signalled too, rather than left to timeout's forwarding.
             sig = "KILL" if force else "TERM"
-            self._exec(f"pkill -{sig} -P {handle} 2>/dev/null; kill -{sig} {handle} 2>/dev/null; true", 30)
+            self._exec(f"pkill -{sig} -P {handle} 2>/dev/null; kill -{sig} {handle} 2>/dev/null; true", KILL_S)
 
     def close(self) -> None:
         if self._client is not None:

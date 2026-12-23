@@ -2,8 +2,10 @@ bin/
 cache/
 runs/
 evaluator_setup/harness/glamour-loop
+evaluator_setup/harness/glamour-eval
 __pycache__/
 .pytest_cache/
 .censorlab/
+.lantern-box/
 live-hosts.yaml
 harness/harness

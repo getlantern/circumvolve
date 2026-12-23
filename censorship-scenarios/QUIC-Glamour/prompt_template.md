@@ -13,7 +13,7 @@ Scenario: `{scenario}`. Its base, which you must leave as it is:
 ## How a candidate is scored
 
 1. It must compile with glamour at client level {max_level} or below. A compile error scores zero and comes back as an artifact; each compile note or warning lowers the score.
-2. It must complete a real QUIC handshake and echo {transfer_kb} KB byte for byte through glamour's client and server, normalizer included, with no censor. A spec that breaks the connection scores zero.
+2. It must complete a real QUIC handshake and echo {transfer_kb} KB byte for byte through {stack}, with no censor. A spec that breaks the connection scores zero. {accepts}
 3. {fitness}
 4. Shaping that puts more bytes on the wire than the unshaped connection costs a little, so prefer the cheaper of two specs that work equally well.
 

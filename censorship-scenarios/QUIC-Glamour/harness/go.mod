@@ -3,7 +3,7 @@ module github.com/getlantern/circumvolve/censorship-scenarios/QUIC-Glamour/harne
 go 1.26.0
 
 require (
-	github.com/getlantern/glamour v0.0.0-20261215211008-5e9439fbfe43
+	github.com/getlantern/glamour v0.0.0-20261220143608-56b0da46bbd0
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7
 )
 

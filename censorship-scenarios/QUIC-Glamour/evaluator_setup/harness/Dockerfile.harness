@@ -2,6 +2,6 @@ FROM alpine:3.20
 
 RUN apk add --no-cache iproute2
 
-COPY glamour-loop /usr/local/bin/glamour-loop
-
-CMD ["glamour-loop"]
+# One image per harness (harnesses.py): HARNESS names its linux binary.
+ARG HARNESS=glamour-loop
+COPY ${HARNESS} /usr/local/bin/${HARNESS}

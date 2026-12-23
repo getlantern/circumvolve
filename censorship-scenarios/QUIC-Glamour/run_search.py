@@ -21,6 +21,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import harnesses  # noqa: E402
 import make_config  # noqa: E402
 
 
@@ -42,6 +43,9 @@ def main():
     ap.add_argument("--approve-runs", type=int, help="live: the approved limit of in-country runs")
     ap.add_argument("--approve-vps-hours", type=float, help="live: the approved limit of VPS-hours")
     ap.add_argument("--approver", help="live: who approved the limit")
+    ap.add_argument("--harness", choices=sorted(harnesses.HARNESSES),
+                    help="what carries the transfers, in every stage; default the config's. A live run must use "
+                         + harnesses.LIVE)
     ap.add_argument("--rungs", help="the ladder's rungs, comma-separated; default the config's")
     ap.add_argument("--iterations", type=int)
     ap.add_argument("--score-seeds", action="store_true")
@@ -53,6 +57,8 @@ def main():
             "--fitness", a.fitness, "--out", out]
     if a.score_seeds:
         argv.append("--score-seeds")
+    if a.harness:
+        argv += ["--harness", a.harness]
     if a.rungs:
         argv += ["--rungs", a.rungs]
     if a.fitness == "live":
